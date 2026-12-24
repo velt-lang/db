@@ -1,7 +1,7 @@
 import type { Package } from "velt/package";
 
-// The benchmark's program on the repository's sqlite package (its native library is built with
-// cargo the first time).
+// The benchmark's program on the repository's sqlite package (its C sources are compiled by the
+// pinned zig the first time).
 export const pkg: Package = {
   name: "sqlite-bench",
   version: "0.1.0",

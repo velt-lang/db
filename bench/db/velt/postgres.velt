@@ -33,7 +33,7 @@ function pointId(i: i64, rows: i64): i64 {
 }
 
 // One prepared INSERT per row inside one transaction. The values differ in type, so they bind
-// by name (std rewrites `:id` to `$1` once per statement).
+// by name (the package rewrites `:id` to `$1` once per statement).
 async function insertTx(c: Client, table: string, n: i64) {
   const sql = `INSERT INTO ${table} (id, name, score) VALUES (:id, :name, :score)`;
   const t0 = performance.now();
