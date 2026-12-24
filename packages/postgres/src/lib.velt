@@ -11,13 +11,13 @@
 // syntax for anything else (`uuid`, `date`, `timestamptz`, arrays like "{1,2}" …). Use
 // `{}` or the `select` / `selectOne` / `run` forms for statements without parameters.
 //
-// Rows are decoded by velt/db's `readRows`, as `JSON.parse<T[]>` would: each column fills the
-// field of the same name (rename with `AS`). int2/int4/int8 → exact integers, float4/float8 → `f64`, numeric → its
+// In a row, each column fills the field of the same name (rename with `AS`), read straight from the
+// reply. int2/int4/int8 → exact integers, float4/float8 → `f64`, numeric → its
 // exact digits as a `string` (cast `::float8` for a number), bool → `bool`, text types, enums
 // and uuid → `string`, date/time/timestamp/timestamptz → ISO 8601 `string` (timestamptz in UTC
-// with "Z"), interval, inet/cidr and macaddr → PostgreSQL's text form as a `string`, money →
+// with "Z"), timestamp/timestamptz also → `Date` (a timestamp taken as UTC), interval, inet/cidr and macaddr → PostgreSQL's text form as a `string`, money →
 // its exact amount as a `string`, json/jsonb → the document (any matching `T`), bytea → `u8[]`,
-// arrays → `T[]`, domains → as their base type, NULL → `T | null` fields. Other types (ranges,
+// arrays → `T[]`, domains → as their base type, NULL → `T | null` and `a?: T` fields. Other types (ranges,
 // composites, geometric types …) throw "ENOTSUP": cast them.
 //
 // `batchQuery` / `batchQueryOne` / `batchExecute` run one statement with many parameter sets

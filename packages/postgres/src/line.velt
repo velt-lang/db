@@ -167,7 +167,7 @@ export class Line {
     }
   }
 
-  /** Sends one execution of `sql`; `text` is the values' JSON when `writeParams` can't take them. */
+  /** Sends one execution of `sql`; `text` is the values' JSON when they can't go one by one. */
   run<P>(generation: i64, sql: string, params: P, text: string | null, rows: bool): Sent {
     const why = this.unusable(generation);
     if (why != null) {

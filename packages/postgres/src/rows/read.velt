@@ -1,0 +1,18 @@
+// postgres (internal): typed rows. Each column fills the field of its name, read from the reply's
+// bytes as the field's type by code generated for the row type (rows/generated.velt).
+
+import { Input } from "../input";
+import { rowInto, rowsInto } from "./generated";
+
+/**
+ * Every remaining row of `src`'s current execution as a `T`. Throws, with what is wrong, for a row
+ * that does not fit.
+ */
+export function readRows<T>(src: Input): T[] throws Error {
+  return rowsInto<T>(src);
+}
+
+/** The next row of `src` as a `T`, or null when there is none. Throws as `readRows` does. */
+export function readRow<T>(src: Input): T | null throws Error {
+  return src.next() ? rowInto<T>(src) : null;
+}

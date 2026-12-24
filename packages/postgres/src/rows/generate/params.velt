@@ -1,0 +1,140 @@
+// postgres (internal): the generator of `bindValues<P>` (rows/generated.velt), run at compile time: a
+// statement's parameters handed to the `Encoder` value by value. An array or a tuple gives its values
+// in order, an object each member's name and value (an `a?: T` that is absent gives none), a lone
+// value itself. A type with anything but scalars, fixed strings, `T | null` of those and `u8[]` in it
+// isn't handed over: the function returns false, having done nothing.
+
+import { InstanceRequest, Model, Output, Type } from "velt/generate";
+import { isBytes, isFloat, isHidden, isScalar, member, wordsOf } from "./fields";
+
+/** The generator of `bindValues<P>(to: Encoder, params: P): bool`. */
+export function bindValues(req: InstanceRequest, out: Output): void {
+  const binding = new Binding(req, out);
+  const t = req.model.type(req.args[0]);
+  if (!binding.binds(t)) {
+    out.line(`return false;`);
+    return;
+  }
+  binding.write(t, req.params[1]);
+  out.line(`return true;`);
+}
+
+class Binding {
+  out: Output;
+  model: Model;
+  to: string;
+
+  constructor(req: InstanceRequest, out: Output) {
+    this.out = out;
+    this.model = req.model;
+    this.to = req.params[0];
+  }
+
+  // A value one parameter takes; `undefined` only as a member (`optional`), which is then left out.
+  private isValue(t: Type, optional: bool): bool {
+    if (t.kind == "option") {
+      const missing = t.literal != "null";
+      return (!missing || optional) && this.isValue(this.model.type(t.args[0]), false);
+    }
+    return isScalar(t) || isBytes(this.model, t) || wordsOf(this.out, this.model, t).length > 0;
+  }
+
+  /** Are parameters of type `t` handed over value by value? */
+  binds(t: Type): bool {
+    if (t.kind == "array") {
+      // A lone `u8[]` is a list of numbers, not a blob.
+      return t.literal != "rest" && this.isValue(this.model.type(t.args[0]), false);
+    }
+    if (t.kind == "tuple") {
+      return t.args.every((a) => this.isValue(this.model.type(a), false));
+    }
+    if (!(t.kind == "object" || t.kind == "struct" || t.kind == "class")) {
+      return this.isValue(t, false);
+    }
+    // An instance of a subclass has fields, or a `toJSON`, that `t` doesn't show.
+    if (t.subclasses.length + t.genericSubclasses.length > 0) {
+      return false;
+    }
+    if (t.dynamic || t.hasProperties || t.methods.some((m) => m.name == "toJSON")) {
+      return false;
+    }
+    for (const f of t.fields) {
+      if (isHidden(f)) {
+        continue;
+      }
+      if (f.isGetter || f.stdPrivate || f.via >= 0) {
+        return false;
+      }
+      if (!this.isValue(this.model.type(f.type), true)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Writes the code that hands over `v`, of type `t`. */
+  write(t: Type, v: string): void {
+    const out = this.out;
+    if (t.kind == "array") {
+      out.line(`for (const e of ${v}) {`);
+      this.value(this.model.type(t.args[0]), "e");
+      out.line(`}`);
+    } else if (t.kind == "tuple") {
+      for (let i: i64 = 0; i < (t.args.length as i64); i++) {
+        this.value(this.model.type(t.args[i]), `${v}[${i}]`);
+      }
+    } else if (t.kind == "object" || t.kind == "struct" || t.kind == "class") {
+      out.line(`${this.to}.object();`);
+      for (const f of t.fields) {
+        if (!isHidden(f)) {
+          this.member(this.model.type(f.type), f.optional, f.name, member(out, v, f.name));
+        }
+      }
+    } else {
+      this.value(t, v);
+    }
+  }
+
+  // The code that hands over the member `name`, whose value is `v`.
+  private member(t: Type, optional: bool, name: string, v: string): void {
+    const out = this.out;
+    const named = `${this.to}.name(${out.literal(name)});`;
+    if (!optional && !(t.kind == "option" && t.literal != "null")) {
+      out.line(named);
+      this.value(t, v);
+      return;
+    }
+    const m = out.fresh("m");
+    out.line(`const ${m} = ${v};`);
+    out.line(`if (${m} !== undefined) {`);
+    out.line(named);
+    this.value(t.kind == "option" && t.literal == "undefined" ? this.model.type(t.args[0]) : t, m);
+    out.line(`}`);
+  }
+
+  // The code that hands over the value `v`.
+  private value(t: Type, v: string): void {
+    const out = this.out;
+    const to = this.to;
+    if (t.kind == "option") {
+      const x = out.fresh("x");
+      out.line(`const ${x} = ${v};`);
+      out.line(`if (${x} == null) { ${to}.null(); } else {`);
+      this.value(this.model.type(t.args[0]), x);
+      out.line(`}`);
+    } else if (isBytes(this.model, t)) {
+      out.line(`${to}.blob(${v});`);
+    } else if (t.kind == "boolean") {
+      out.line(`${to}.bool(${v});`);
+    } else if (t.kind != "number") {
+      // A string, or an enum's member as the string it is.
+      out.line(`${to}.text(${t.kind == "enum" ? `\`\${${v}}\`` : v});`);
+    } else if (isFloat(t)) {
+      out.line(`${to}.float(${v} as f64);`);
+    } else if (t.repr.startsWith("u")) {
+      out.line(`${to}.uint(${v} as u64);`);
+    } else {
+      out.line(`${to}.int(${v} as i64);`);
+    }
+  }
+}

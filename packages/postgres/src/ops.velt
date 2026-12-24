@@ -1,7 +1,6 @@
 // postgres (internal): the statements a `Client` and a `Pool` run, on a connection they hold. Number
 // `generation` is the client's (connection.velt, line.velt); 0 is a pool's own borrow.
 
-import { readRow, readRows } from "velt/db";
 import { errorOf, PgError } from "./errors";
 import { Failure, failure } from "./failure";
 import { finish, noted, refused, replyTo } from "./connection";
@@ -10,6 +9,7 @@ import { Input } from "./input";
 import { counts } from "./reply";
 import { NEEDS_JSON, NOT_PREPARED, SENT } from "./builder";
 import { Conn } from "./line";
+import { readRow, readRows } from "./rows/read";
 import { Sent } from "./sent";
 
 // Puts one execution of `sql` with `params` on its way. What it returns says whether it went
@@ -74,7 +74,7 @@ function allRows<T>(conn: Conn, input: Input): T[] {
   let out: T[] = [];
   let wrong: string | null = null;
   try {
-    out = readRows<T, Input>(input);
+    out = readRows<T>(input);
   } catch (e) {
     wrong = e.message;
   }
@@ -93,7 +93,7 @@ function firstRow<T>(conn: Conn, input: Input): T | null {
   let out: T | null = null;
   let wrong: string | null = null;
   try {
-    out = readRow<T, Input>(input);
+    out = readRow<T>(input);
   } catch (e) {
     wrong = e.message;
   }
@@ -230,7 +230,7 @@ export async function batchAll<T, P>(
   let wrong: string | null = null;
   try {
     for (let i: usize = 0; i < sets.length; i++) {
-      out.push(readRows<T, Input>(input));
+      out.push(readRows<T>(input));
     }
   } catch (e) {
     wrong = e.message;
@@ -262,7 +262,7 @@ export async function batchFirst<T, P>(
   let wrong: string | null = null;
   try {
     for (let i: usize = 0; i < sets.length; i++) {
-      const row: T | null = readRow<T, Input>(input);
+      const row: T | null = readRow<T>(input);
       out.push(row);
       // `readRow` stops at the execution's first row, unless it had none.
       if (row != null) {

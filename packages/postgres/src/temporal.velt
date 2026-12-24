@@ -20,6 +20,8 @@ import { i16At, i32At, i64At, u16At } from "./backend";
 const MICROS_PER_DAY: i64 = 86400000000;
 // Days from 1970-01-01 to PostgreSQL's epoch 2000-01-01.
 const PG_EPOCH_DAYS: i64 = 10957;
+// The most milliseconds from 1970 a `Date` holds.
+const MAX_DATE: i64 = 8640000000000000;
 const I64_MAX: i64 = 9223372036854775807;
 const I64_MIN: i64 = -9223372036854775807 - 1;
 
@@ -167,6 +169,18 @@ export function timestamp(b: u8[], from: i64, len: i64, utc: bool): Rendered {
   const day = dateText(fdiv(m, MICROS_PER_DAY));
   const clock = timeText(fmod(m, MICROS_PER_DAY));
   return ok(utc ? `${day}T${clock}Z` : `${day}T${clock}`);
+}
+
+/**
+ * The point in time `micros` microseconds after 2000-01-01 00:00 UTC, to the millisecond below: null
+ * for `infinity`, `-infinity` and one past what a `Date` holds.
+ */
+export function instant(micros: i64): Date | null {
+  if (micros == I64_MAX || micros == I64_MIN) {
+    return null;
+  }
+  const ms = fdiv(micros, 1000) + PG_EPOCH_DAYS * 86400000;
+  return ms >= -MAX_DATE && ms <= MAX_DATE ? new Date(ms as f64) : null;
 }
 
 /** `money`: cents as an `i64`. */

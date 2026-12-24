@@ -163,7 +163,7 @@ export async function test_decoding_problems() {
   }
   assertEq(
     mismatch,
-    "EMISMATCH row does not match the requested type: expected string at $[0].name",
+    'EMISMATCH row does not match the requested type: column "name": expected string (row 0)',
   );
 
   // Still usable.

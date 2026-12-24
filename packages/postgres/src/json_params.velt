@@ -1,5 +1,5 @@
-// postgres (internal): parameters as JSON text, for the types `writeParams` can't hand over value by
-// value (a union, an optional member, an `i64[]` for a `bytea`): `JSON.stringify(params)` read into the
+// postgres (internal): parameters as JSON text, for the types `bindValues` can't hand over value by
+// value (a union of a number and a string, an `i64[]` for a `bytea`): `JSON.stringify(params)` read into the
 // same `Encoder`, so the values bind alike either way. `JSON.stringify` wrote the text, so it is well
 // formed. An object binds by name, an array by position, anything else as one value.
 
