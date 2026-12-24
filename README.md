@@ -30,7 +30,7 @@ released.
 
 ```sh
 scripts/services.sh start        # PostgreSQL, Redis and Redis over TLS, in target/services
-scripts/check.sh                 # formatting and every package's tests
+scripts/check.sh                 # formatting and every package's tests and programs
 scripts/check.sh sqlite          # one package
 scripts/services.sh stop
 ```

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# The repository's checks: formatting, every package's tests, and the programs that must not
-# compile (tests/errors/<name>.velt, whose errors must hold every line of <name>.err).
+# The repository's checks: formatting, every package's tests, the programs that must not compile
+# (tests/errors/<name>.velt, whose errors must hold every line of <name>.err), and the programs that
+# must end by themselves (tests/ends/<name>.velt, which print "closed" as the last thing they do and
+# then have 30 seconds to end: `velt test` can't tell, since it ends its process itself).
 #
 #   scripts/check.sh [--release] [package ...]     (default: every package)
 #
@@ -42,6 +44,22 @@ needs() {
     fi
 }
 
+# Runs a program for at most 30 seconds, its output to the file $2: its exit status, or 124 if it had
+# to be killed. (macOS has no `timeout`.)
+run_limited() {
+    "$1" >"$2" 2>&1 &
+    local pid=$! deadline=$((SECONDS + 30))
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            kill -9 "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            return 124
+        fi
+        sleep 0.1
+    done
+    wait "$pid"
+}
+
 failed=0
 "$velt" fmt --check packages bench || failed=1
 for p in "${packages[@]}"; do
@@ -65,6 +83,31 @@ for p in "${packages[@]}"; do
                 failed=1
             fi
         done <"${program%.velt}.err"
+    done
+    for program in tests/ends/*.velt; do
+        [ -f "$program" ] || continue
+        # Built first, so that the limit is on the program alone.
+        mkdir -p target/ends
+        exe="target/ends/$(basename "$program" .velt).exe"
+        if ! "$velt" build ${release[@]+"${release[@]}"} -o "$exe" "$program"; then
+            echo "FAILED $program: it does not compile" >&2
+            failed=1
+            continue
+        fi
+        status=0
+        run_limited "$exe" "$exe.out" || status=$?
+        if [ "$status" = 124 ]; then
+            echo "FAILED $program: still running after 30 seconds; its output:" >&2
+        elif [ "$status" != 0 ]; then
+            echo "FAILED $program: exit status $status; its output:" >&2
+        elif ! tr -d '\r' <"$exe.out" | grep -qx closed; then
+            echo "FAILED $program: it ended without printing \"closed\"; its output:" >&2
+        else
+            echo "ok $program"
+            continue
+        fi
+        cat "$exe.out" >&2
+        failed=1
     done
     cd "$root"
 done

@@ -118,6 +118,7 @@ WebAssembly.
   (`redis://host:6379`), and for TLS `VELT_TEST_REDISS_URL` and `VELT_TEST_REDISS_CA` (a PEM
   file); without them those tests do nothing. The repository's `scripts/services.sh start`
   starts both servers. `reconnect.test.velt`, `client_edges.test.velt`,
-  `resp.test.velt` and `url.test.velt` need none.
+  `resp.test.velt` and `url.test.velt` need none. `tests/ends/closed_client.velt` is a program that
+  must end once it has closed its client; `scripts/check.sh` runs it.
 
 The package uses only public std APIs (velt/net, velt/sync, velt/encoding, velt/task, velt/io).
