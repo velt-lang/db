@@ -1,6 +1,6 @@
 // The Redis client against a real server ($VELT_TEST_REDIS_URL; every test returns at once
 // without it): connecting, strings, expiry, counters, mget/mset, call() and database selection.
-import { connect } from "../src/lib";
+import { connect, RedisClient, RedisError } from "../src/lib";
 import { redisUrl, freshPrefix, cleanup } from "./support/redis";
 
 export async function test_ping_and_strings() {
@@ -149,5 +149,36 @@ export async function test_duplicate() {
   assertEq(await d.get(`${p}a`), "1");
   d.close();
   assertEq(await cleanup(c, p), 1);
+  c.close();
+}
+
+// Every task gets the replies of its own commands, however the client gathers them.
+async function ownValues(c: RedisClient, prefix: string, task: i64): Promise<i64> {
+  let right: i64 = 0;
+  for (let i: i64 = 0; i < 40; i++) {
+    const key = `${prefix}${task}:${i % 3}`;
+    await c.set(key, `${task}-${i}`);
+    if (await c.get(key) == `${task}-${i}`) {
+      right++;
+    }
+  }
+  return right;
+}
+
+export async function test_many_tasks_on_one_client() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const c = await connect(url);
+  const prefix = freshPrefix();
+  const tasks: Promise<i64, RedisError>[] = [];
+  for (let t: i64 = 0; t < 100; t++) {
+    tasks.push(spawn(ownValues(c, prefix, t)));
+  }
+  for (const right of await Promise.all(tasks)) {
+    assertEq(right, 40);
+  }
+  await cleanup(c, prefix);
   c.close();
 }

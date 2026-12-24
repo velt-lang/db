@@ -3,8 +3,10 @@
 //
 // A command takes no hop through another task. Under a short lock it queues its bytes on the socket
 // and its place in the line for replies, in the same order; its own task sends them when it next
-// waits, so commands waiting together go out in one write. The connection's one task, the reader,
-// parses replies and completes the line in order (Redis answers in request order).
+// waits. The connection's one task, the reader, parses replies and completes the line in order
+// (Redis answers in request order). When one read answered several commands, the tasks it wakes
+// would make a system call each for their next ones: those are gathered, and go out in one write
+// (`Line.pop`).
 //
 // When the connection fails, the requests already written fail with that error (they may have run;
 // resending could run them twice), and the socket is gone. The next request finds no connection and
@@ -23,7 +25,7 @@ import { open, reconnect } from "./connection";
 import { Endpoint } from "./endpoint";
 import { closedHandle, errorOf, RedisError } from "./errors";
 import { closedFailure, Failure, ioFailure } from "./failure";
-import { CLOSED, Client, Line, MAX_QUEUED, WAITS_AND_RECONNECTS } from "./line";
+import { CLOSED, Client, Line, MAX_QUEUED, WAITS_AND_RECONNECTS, WAITS_AND_RELEASES } from "./line";
 import { Outcome } from "./outcome";
 import { RawReply } from "./raw_reply";
 import { Reader } from "./reader";
@@ -61,6 +63,9 @@ export async function send(
   }
   if (r == WAITS_AND_RECONNECTS) {
     spawn(reconnecting(client));
+  } else if (r == WAITS_AND_RELEASES) {
+    // A task of its own: this one may be cancelled, and others wait for the write too.
+    spawn(releasing(client));
   } else if (submitted.crowded != null) {
     // A failure is the reader's to report.
     try {
@@ -99,6 +104,12 @@ export function endpointOf(client: Client): Endpoint throws RedisError {
     throw closedHandle();
   }
   return ep;
+}
+
+// Sends the requests gathered (line.velt `pop`), after the tasks that are ready now added theirs.
+async function releasing(client: Client) {
+  await yieldNow();
+  client.with((l) => l.release());
 }
 
 // Opens a replacement for a lost connection (see the module header).
