@@ -41,6 +41,19 @@ scripts/services.sh stop
 `bench/db` compares the clients with Node's and Rust's, and `bench/sqlite` SQLite's rows with
 Rust's.
 
+## Releasing sqlite
+
+`sqlite` is published with SQLite built for its six targets: the files of the release `sqlite-v<version>`,
+where `native.prebuilt` in its `package.velt` points. The workflow
+[release sqlite](.github/workflows/release-sqlite.yml) makes them, started by hand on `main`. As it is
+it only builds and lists the files. With `publish` it creates the tag and the release and then runs
+`velt publish`, unless the commit's CI has not passed or the tag or a release exists.
+
+- `VELT_REGISTRY_TOKEN`, a secret of the environment `release`: a token for
+  <https://registry.veltpm.com> of a user who may publish `sqlite`.
+- A released file is never replaced, and every published version keeps its release: installs download
+  from it. A change is a new `version` in `package.velt`.
+
 ## License
 
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. SQLite's sources, in

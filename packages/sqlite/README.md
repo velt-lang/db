@@ -26,6 +26,11 @@ every target (`velt native headers`, run with `tests/errors/` moved aside). SQLi
 authors put the amalgamation in the public domain (the notice at the top of `sqlite3.c` and
 `sqlite3.h`), so using or shipping it carries no licence terms.
 
+From a registry, the package comes with SQLite built: velt downloads the library for the program's
+target from this repository's release `sqlite-v<version>`, checks it against the checksum the package
+was published with and keeps it for every project. No C is compiled, except for a target without a
+library there. (The package is not in the public registry yet.)
+
 A git dependency builds the package's C sources only when you allow it with
 `VELT_NATIVE_FROM_SOURCE=1` (it compiles code it fetched): `VELT_NATIVE_FROM_SOURCE=1 velt install`.
 A path dependency (this repository's examples use one) builds them the first time, into

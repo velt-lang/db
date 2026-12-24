@@ -1,0 +1,158 @@
+# Releases packages/sqlite: SQLite's library built for every target, as the files `native.prebuilt` in
+# its package.velt points to, then the package itself. By hand only (Actions, "release sqlite").
+#
+# As it starts, it is a dry run: it builds the libraries, lists them and keeps them as an artifact of the
+# run, and publishes nothing. With `publish` it goes on, if scripts/release-check.sh agrees:
+#
+#   build      the libraries, with no rights
+#   release    the tag and the public release with the files; the only job that may write here
+#   registry   `velt publish`: downloads the release's files, compares them with those `build` made, and
+#              publishes the package with their checksums
+#
+# If `registry` fails, run the failed job again: the release is there, and a new run would refuse it.
+# A released file is never replaced: a new build is a new version.
+name: release sqlite
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release and the package (otherwise a dry run)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-sqlite
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.names.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/velt
+      - name: the release's name and files, from package.velt
+        id: names
+        working-directory: packages/sqlite
+        run: |
+          "$VELT" manifest --json > "$RUNNER_TEMP/manifest.json"
+          version=$(jq -er .version "$RUNNER_TEMP/manifest.json")
+          url=$(jq -er .native.prebuilt.url "$RUNNER_TEMP/manifest.json")
+          here="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/"
+          case "$url" in
+            "$here"*) ;;
+            *) echo "error: $url is not a release of this repository" >&2; exit 1 ;;
+          esac
+          rest=${url#"$here"}
+          rest=${rest//'{version}'/$version}
+          echo "tag=${rest%%/*}" | tee -a "$GITHUB_OUTPUT"
+          jq -er '.native.targets[]' "$RUNNER_TEMP/manifest.json" | while read -r triple; do
+            file=${rest#*/}
+            echo "${file//'{triple}'/$triple}"
+          done | sort > "$RUNNER_TEMP/files.txt"
+          cat "$RUNNER_TEMP/files.txt"
+      # Before the long part.
+      - name: may it be published?
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.names.outputs.tag }}
+        run: scripts/release-check.sh "$TAG" "$GITHUB_SHA"
+      - name: build the libraries
+        working-directory: packages/sqlite
+        run: '"$VELT" native build --archive dist'
+      - name: list them
+        working-directory: packages/sqlite/dist
+        env:
+          TAG: ${{ steps.names.outputs.tag }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          ls | sort | diff "$RUNNER_TEMP/files.txt" -
+          {
+            echo "### $TAG, commit $GITHUB_SHA"
+            echo
+            if [ "$PUBLISH" != true ]; then echo "Dry run: nothing is published."; echo; fi
+            echo "| file | bytes | SHA-256 |"
+            echo "|---|---:|---|"
+            for file in *; do
+              echo "| $file | $(stat -c %s "$file") | $(sha256sum "$file" | cut -d' ' -f1) |"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundles
+          path: packages/sqlite/dist/*.bundle
+          if-no-files-found: error
+          compression-level: 1
+      # What `velt publish` compares the release's files with.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velt-native
+          path: packages/sqlite/target/velt-native
+          if-no-files-found: error
+          compression-level: 1
+
+  release:
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundles
+          path: dist
+      # Again: the build took a while, and somebody may have had to approve this job.
+      - name: create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          scripts/release-check.sh "$TAG" "$GITHUB_SHA"
+          # A draft until every file is there; only then does it get its tag and become public.
+          gh release create "$TAG" dist/*.bundle --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --latest=false --title "$TAG" --notes \
+            "SQLite's library for each target of packages/sqlite, which velt downloads and checks when a program uses the package. Nothing here needs to be downloaded by hand."
+
+  registry:
+    if: inputs.publish
+    needs: [build, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/velt
+      - uses: actions/download-artifact@v4
+        with:
+          name: velt-native
+          path: packages/sqlite/target/velt-native
+      - name: velt publish
+        working-directory: packages/sqlite
+        env:
+          # The token is sent only to the registry this variable names.
+          VELT_REGISTRY: https://registry.veltpm.com
+          VELT_REGISTRY_TOKEN: ${{ secrets.VELT_REGISTRY_TOKEN }}
+        run: |
+          [ -n "$VELT_REGISTRY_TOKEN" ] || { echo "error: the secret VELT_REGISTRY_TOKEN is not set" >&2; exit 1; }
+          "$VELT" publish --native-artifacts target/velt-native

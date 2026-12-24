@@ -1,0 +1,68 @@
+name: velt
+description: >-
+  The `velt` command, with the package commands that cargo's `velt` lacks (`native build --archive`,
+  `publish`), of the commit .github/workflows/ci.yml pins: as VELT for the later steps, with VELT_ZIG.
+  The compiler comes from the cache ci.yml keeps, or is built. Once velt 0.7.0 is released, that
+  release takes this action's place.
+runs:
+  using: composite
+  steps:
+    - name: the pinned commit
+      id: pin
+      shell: bash
+      run: |
+        commit=$(sed -n 's/^  VELT_COMMIT: \([0-9a-f]\{40\}\)$/\1/p' .github/workflows/ci.yml)
+        [ -n "$commit" ] || { echo "error: no VELT_COMMIT in ci.yml" >&2; exit 1; }
+        echo "commit=$commit" >> "$GITHUB_OUTPUT"
+    - uses: actions/checkout@v7
+      with:
+        repository: velt-lang/velt
+        ref: ${{ steps.pin.outputs.commit }}
+        path: velt
+        persist-credentials: false
+    # The paths and the key are ci.yml's: a cache is found by both.
+    - name: the compiler, from the cache
+      id: cache
+      uses: actions/cache/restore@v6
+      with:
+        path: |
+          velt/Cargo.toml
+          velt/std
+          velt/share
+          velt/target/debug/velt
+          velt/target/debug/velt.exe
+          velt/target/debug/libvelt_support.a
+          velt/target/debug/velt_support.lib
+          velt/.zig
+        key: velt-${{ steps.pin.outputs.commit }}-${{ runner.os }}-${{ runner.arch }}
+    - name: build velt and its support archive
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: velt
+      env:
+        CARGO_INCREMENTAL: "0"
+        CARGO_PROFILE_DEV_DEBUG: "0"
+      run: |
+        rustup toolchain install
+        cargo build --locked -p veltc -p velt_support
+        scripts/fetch-zig.sh "$PWD/.zig"
+    - name: build the velt command
+      shell: bash
+      working-directory: velt
+      run: |
+        root=$(pwd -W 2>/dev/null || pwd)
+        exe=
+        if [ "$RUNNER_OS" = Windows ]; then exe=.exe; fi
+        zig=$(echo .zig/cache/zig/*/zig-*/zig$exe)
+        export VELT_ZIG="$root/$zig"
+        "$VELT_ZIG" version
+        mkdir -p target/velt-cli
+        "target/debug/velt$exe" build packages/velt-cli/src/main.velt -o "target/velt-cli/velt$exe"
+        {
+          echo "VELT=$root/target/velt-cli/velt$exe"
+          echo "VELT_COMPILER=$root/target/debug/velt$exe"
+          echo "VELT_SHARE=$root/share/velt"
+          echo "VELT_ZIG=$VELT_ZIG"
+        } >> "$GITHUB_ENV"
+        VELT_COMPILER="$root/target/debug/velt$exe" VELT_SHARE="$root/share/velt" \
+          "target/velt-cli/velt$exe" --version
