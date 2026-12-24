@@ -1,0 +1,30 @@
+// A program that closes its client ends. The connection's reader always has a read pending on the
+// socket: if `close()` left it waiting, the process would stay alive after `main` returned.
+// Against a fake server of its own, so no Redis is needed; that one stops listening after the first
+// connection and is done when the client leaves, so it keeps nothing alive itself.
+import { connect } from "../../src/lib";
+import { listen, TcpListener } from "velt/net";
+
+async function serve(l: TcpListener) {
+  const s = await l.accept();
+  l.close();
+  try {
+    // One command per read: the client sends one `PING` and waits for its reply.
+    while ((await s.read()).length > 0) {
+      await s.write("+PONG\r\n");
+    }
+  } catch (e) {
+    // The client's `close()` may reset the connection: it left all the same.
+  }
+  s.close();
+}
+
+async function main() {
+  const l = await listen("127.0.0.1:0");
+  const port = l.port;
+  spawn(serve(l));
+  const c = await connect(`redis://127.0.0.1:${port}`);
+  assertEq(await c.ping(), "PONG");
+  c.close();
+  console.log("closed");
+}
