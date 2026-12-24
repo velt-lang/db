@@ -1,0 +1,49 @@
+name: t967-try
+on:
+  push:
+    branches: [claude/t967-try]
+permissions:
+  contents: read
+jobs:
+  second:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/velt
+      - name: build the libraries, in another directory
+        run: |
+          mkdir -p "$RUNNER_TEMP/elsewhere/deep"; cp -R packages/sqlite "$RUNNER_TEMP/elsewhere/deep/pkg"
+          cd "$RUNNER_TEMP/elsewhere/deep/pkg"; time "$VELT" native build --archive dist
+          sha256sum dist/*; ls -l dist; mv dist "$GITHUB_WORKSPACE/out"
+      - uses: actions/upload-artifact@v4
+        with: {name: second, path: out, compression-level: 1}
+  use:
+    needs: second
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/velt
+      - uses: actions/download-artifact@v4
+        with: {name: second, path: served/sqlite-v0.2.0}
+      - name: publish to a registry directory and use it
+        run: bash t967/use.sh
+      - name: build all six here and compare
+        if: ${{ !cancelled() && env.VELT != '' }}
+        run: |
+          cd packages/sqlite; time "$VELT" native build --archive dist
+          bad=0; for f in dist/*; do cmp "$f" "../../served/sqlite-v0.2.0/$(basename "$f")" && echo "same $f" || bad=1; done; exit $bad
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && env.VELT != '' }}
+        with: {name: "from-${{ matrix.os }}", path: packages/sqlite/dist, compression-level: 1}
+      - name: the package's tests
+        if: ${{ !cancelled() && env.VELT != '' }}
+        run: cd packages/sqlite && "$VELT" test 2>&1 | grep -v '^running' | tail -30
