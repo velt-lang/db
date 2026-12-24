@@ -53,10 +53,12 @@ Before the first run with `publish`, make the environment `release` (Settings, E
 would otherwise make it by itself, without any protection.
 
 1. Deployment branches and tags: only the branch `main`. Otherwise a workflow changed on another branch
-   could read the token.
+   could publish.
 2. Required reviewers: at least one person, who approves each job that publishes.
-3. The secret `VELT_REGISTRY_TOKEN`, in this environment and not in the repository's secrets: a token for
-   <https://registry.veltpm.com> of a user who may publish `sqlite`.
+
+And at <https://veltpm.com>, an owner of the package or of its root adds this repository's workflow
+`release-sqlite.yml` with the environment `release` as a trusted publisher of it. The registry then
+gives each run a token that publishes this package for 15 minutes; no secret is kept here.
 
 A released file is never replaced, and every published version keeps its release: installs download from
 it. A change is a new `version` in `package.velt`.
