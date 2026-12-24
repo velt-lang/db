@@ -86,9 +86,9 @@ export function test_class_row_and_integer_range() {
     }
   }
   assertEq(messages, [
-    "row does not match the requested type: expected u8 at $.n",
-    "row does not match the requested type: expected u8 at $.n",
-    "row does not match the requested type: expected u8 at $.n",
+    'row does not match the requested type: column "n": expected u8',
+    'row does not match the requested type: column "n": expected u8',
+    'row does not match the requested type: column "n": expected u8',
   ]);
   db.close();
 }
@@ -111,10 +111,10 @@ export function test_rows_that_do_not_fit() {
     }
   }
   assertEq(messages, [
-    "row does not match the requested type: expected i64 at $[0].id",
-    'row does not match the requested type: expected field "name" at $[0]',
-    "row does not match the requested type: expected i64 at $[0].id",
-    "row does not match the requested type: expected string at $[0].name",
+    'row does not match the requested type: column "id": expected i64 (row 0)',
+    'row does not match the requested type: no column for field "name" (row 0)',
+    'row does not match the requested type: column "id": expected i64 (row 0)',
+    'row does not match the requested type: column "name": expected string (row 0)',
   ]);
   db.close();
 }

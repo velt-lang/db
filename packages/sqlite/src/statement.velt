@@ -1,16 +1,17 @@
 // sqlite (internal): `Statement`, a prepared statement. It owns what it knows of its compiled
 // statement (compiled.velt) and its binder, and uses them inside the connection's gate. Parameters
-// go through velt/db's `writeParams` (or as JSON text, for the types that can't go value by value),
-// rows through velt/db's `readRows`. Everything between `enter` and `leave` returns what went wrong
-// instead of throwing, so that the gate always opens again.
+// are bound value by value (or as JSON text, for the types that can't go that way), rows read by
+// rows/read.velt. Everything between `enter` and `leave` returns what went wrong instead of
+// throwing, so that the gate always opens again.
 
-import { readRow, readRows, writeParams } from "velt/db";
 import { Binder } from "./binder";
 import { Compiled } from "./compiled";
 import { State } from "./connection";
 import { codeName, SQLITE_MISMATCH, SQLITE_MISUSE, SQLITE_RANGE, SqliteError } from "./errors";
 import { Info } from "./info";
 import { bindJson } from "./json_params";
+import { bindValues } from "./rows/generated";
+import { readRow, readRows } from "./rows/read";
 import { RunResult } from "./run_result";
 import { sqlite3_changes64, sqlite3_last_insert_rowid } from "./sqlite3";
 
@@ -57,13 +58,7 @@ export class Statement {
     const to = this.#binder;
     to.begin();
     let wrong: string | null = null;
-    let written = true;
-    try {
-      written = writeParams<P, Binder>(to, params);
-    } catch (e) {
-      wrong = e.message;
-    }
-    if (!written) {
+    if (!bindValues<P>(to, params)) {
       s.leave();
       const text = JSON.stringify(params);
       s.enter();
@@ -164,7 +159,7 @@ export class Statement {
     let rows: T[] = [];
     let decode: string | null = null;
     try {
-      rows = readRows<T, Compiled>(c);
+      rows = readRows<T>(c);
     } catch (e) {
       decode = e.message;
     }
@@ -181,7 +176,7 @@ export class Statement {
     let row: T | null = null;
     let decode: string | null = null;
     try {
-      row = readRow<T, Compiled>(c);
+      row = readRow<T>(c);
     } catch (e) {
       decode = e.message;
     }

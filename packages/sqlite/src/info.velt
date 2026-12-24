@@ -44,6 +44,9 @@ export class Info {
   /** Which columns are declared `BOOL` or `BOOLEAN`, and whether any is. */
   bools: bool[] = [];
   anyBool: bool = false;
+  /** Which columns are declared `JSON`, and whether any is. */
+  jsons: bool[] = [];
+  anyJson: bool = false;
 
   constructor(stmt: Ptr<sqlite3_stmt>, compiled: i32) {
     this.stmt = stmt;
@@ -71,6 +74,8 @@ export class Info {
       const isBool = type == "BOOL" || type == "BOOLEAN";
       this.bools.push(isBool);
       this.anyBool = this.anyBool || isBool;
+      this.jsons.push(type == "JSON");
+      this.anyJson = this.anyJson || type == "JSON";
     }
   }
 }

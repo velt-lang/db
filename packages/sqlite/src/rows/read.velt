@@ -1,0 +1,15 @@
+// sqlite (internal): typed rows. Each column fills the field of its name, read from its cell as the
+// field's type by code generated for the row type (rows/generated.velt).
+
+import { Compiled } from "../compiled";
+import { rowInto, rowsInto } from "./generated";
+
+/** Every remaining row of `src` as a `T`. Throws, with what is wrong, for a row that does not fit. */
+export function readRows<T>(src: Compiled): T[] throws Error {
+  return rowsInto<T>(src);
+}
+
+/** The next row of `src` as a `T`, or null when there is none. Throws as `readRows` does. */
+export function readRow<T>(src: Compiled): T | null throws Error {
+  return src.next() ? rowInto<T>(src) : null;
+}

@@ -48,16 +48,18 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   `all<T>(): T[]`, plus `runWith(params)`, `getWith<T>(params)` and `allWith<T>(params)`, and
   `close()`. `T` is usually inferred from the annotation (`const u: User | null = s.getWith(…)`).
   A statement releases itself when dropped, and preparing the same SQL again is a cache hit.
-- **Parameters** bind as their `JSON.stringify` text would (velt/db's `writeParams` hands
-  numbers, strings, bools, `null` and `u8[]` to SQLite directly, without making the text). An object binds
+- **Parameters** bind as their `JSON.stringify` text would, but numbers, strings, bools, string
+  enums, `null` and `u8[]` go to SQLite directly, without making the text. An object binds
   `:name`/`@name`/`$name` by field name (extra fields are ignored; a missing one throws
   `SQLITE_RANGE`). An array, or a single number or string, binds `?` by position. Mapping:
   integer → INTEGER, float → REAL, string → TEXT, bool → 0/1, null → NULL, `u8[]` → BLOB.
-- **Rows** are read by velt/db's `readRows` (as `JSON.parse<T>` would decode them), so a
-  column fills the field with the same name
-  (rename with `AS`). INTEGER goes into integer fields exactly (all of i64) and into `f64`
-  fields, REAL into `f64`, TEXT into `string`, BLOB into `u8[]`, NULL into `T | null`. A row
-  that doesn't fit `T` throws `SQLITE_MISMATCH`.
+- **Rows**: a column fills the field with the same name (rename with `AS`), read straight from
+  SQLite. INTEGER goes into integer fields exactly (all of i64) and into `f64` fields, REAL into
+  `f64`, TEXT into `string`, a string enum or a union of string literals, BLOB into `u8[]`. NULL
+  goes into `T | null`, and leaves a field `a?: T` out. A column declared `JSON` goes into an
+  object, an array, a `Record` or a `JsonValue`, parsed; into a `string` it goes as it is. A
+  row that doesn't fit `T` throws `SQLITE_MISMATCH`, and the message names the column:
+  `column "id": expected i64 (row 0)`.
 - `transaction(fn)` (`fn: () => T throws E`) commits after `fn` returns and returns its
   result. If `fn` throws, or any operation on the connection failed in the meantime (even one
   `fn` caught), it rolls back and throws that error: the transaction is all-or-nothing. Nested
@@ -117,10 +119,12 @@ can't be used there).
   `run_result.velt`, `errors.velt`: one type each; `src/sqlite3.velt`: SQLite's C functions, the only
   `declare c`s, with `src/connection.velt` (the handle and its gate), `src/book.velt` (its statement cache),
   `src/info.velt` (what the cache remembers of a statement), `src/compiled.velt` (a stepped statement
-  as a `RowSource`) and `src/binder.velt` (a `ParamSink`).
+  and its current row) and `src/binder.velt` (its parameters).
+- `src/rows/`: rows read into types and parameters bound from them, by code generated for each type
+  at compile time (`src/rows/generate/`).
 - `native/`: SQLite's amalgamation, unchanged; to update it, replace both files with a release's,
   update the version and checksums in `package.velt`, and run `velt native headers`.
 - `tests/`: `velt test` in this directory runs them (`scripts/check.sh` runs every package's).
 
-The package uses only public std APIs: velt/db (`readRows`, `readRow`, `writeParams`),
-velt/ffi, velt/encoding (`utf8ByteAt`, `utf8Length`), velt/fs.
+The package uses only public std APIs: velt/ffi, velt/encoding (`utf8ByteAt`, `utf8Length`),
+velt/fs and, at compile time, velt/generate.

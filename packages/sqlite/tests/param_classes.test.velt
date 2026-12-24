@@ -1,0 +1,49 @@
+// Parameters of a class: an instance of a subclass binds as what it is, not as the class it is
+// declared as; and floats narrower than an `f64`.
+import { open } from "../src/lib";
+
+type Found = { a: string; b: string };
+
+class Word {
+  a: "x" | "y" = "x";
+  b?: string = "base";
+}
+
+class Loud extends Word {
+  toJSON(): { a: string; b: string } {
+    return { a: "X!", b: "loud" };
+  }
+}
+
+class Plain {
+  a: string = "a";
+}
+
+class Wide extends Plain {
+  b: string = "b";
+}
+
+export function test_a_subclass_binds_as_itself() {
+  const db = open(":memory:");
+  const st = db.prepare("SELECT :a AS a, :b AS b");
+  const words: Word[] = [new Word(), new Loud()];
+  const found: string[] = [];
+  for (const w of words) {
+    const row: Found | null = st.getWith(w);
+    found.push(row == null ? "none" : `${row.a} ${row.b}`);
+  }
+  const wide: Plain = new Wide();
+  const row: Found | null = st.getWith(wide);
+  found.push(row == null ? "none" : `${row.a} ${row.b}`);
+  assertEq(found, ["x base", "X! loud", "a b"]);
+  db.close();
+}
+
+export function test_half_floats() {
+  const db = open(":memory:");
+  const half: { v: f16 } | null = db.prepare("SELECT 1.5 AS v").get();
+  assertEq(half == null ? "none" : `${half.v}`, "1.5");
+  const back: { v: f64 } | null = db.prepare("SELECT :a AS v").getWith({ a: 1.5 as f16 });
+  assertEq(back?.v, 1.5);
+  db.close();
+}

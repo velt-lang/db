@@ -95,13 +95,13 @@ export function test_rows_that_do_not_fit() {
     failure(() => {
       db.prepare("SELECT name AS id, name FROM t").all<Row>();
     }),
-    "SQLITE_MISMATCH | row does not match the requested type: expected i64 at $[0].id",
+    'SQLITE_MISMATCH | row does not match the requested type: column "id": expected i64 (row 0)',
   );
   assertEq(
     failure(() => {
       db.prepare("SELECT id FROM t").get<Row>();
     }),
-    'SQLITE_MISMATCH | row does not match the requested type: expected field "name" at $',
+    'SQLITE_MISMATCH | row does not match the requested type: no column for field "name"',
   );
   db.close();
 }

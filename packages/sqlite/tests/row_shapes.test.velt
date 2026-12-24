@@ -1,0 +1,125 @@
+// Rows whose shape matters more than their values: more columns or fields than one word maps,
+// columns in another order, extra and repeated ones, and values that are wrong deep inside JSON.
+import { open } from "../src/lib";
+
+type Wide = {
+  c0: i64;
+  c1: i64;
+  c2: i64;
+  c3: i64;
+  c4: i64;
+  c5: i64;
+  c6: i64;
+  c7: i64;
+  c8: i64;
+  c9: i64;
+  c10: i64;
+  c11: i64;
+  c12: i64;
+  c13: i64;
+  c14: i64;
+  c15: i64;
+  c16: string;
+  c17?: i64;
+};
+
+type Pair = { first: i64; last: string };
+
+type Order = { id: i64; lines: { sku: string; count: u8 }[] };
+
+type Choice = { id?: i64; name: string };
+
+type Keyed = { "first name": string; "class": i64 };
+
+// `1 AS c1, 2 AS c2, …` for the numbers `from` to `to`.
+function numbered(from: i64, to: i64): string {
+  const parts: string[] = [];
+  for (let i = from; i <= to; i++) {
+    parts.push(`${i} AS c${i}`);
+  }
+  return parts.join(", ");
+}
+
+function failure(body: () => void throws Error): string {
+  try {
+    body();
+  } catch (e) {
+    return e.message.replace("row does not match the requested type: ", "");
+  }
+  return "no error";
+}
+
+export function test_more_than_fifteen_fields() {
+  const db = open(":memory:");
+  const sql = `SELECT ${numbered(0, 15)}, 'x' AS c16, NULL AS c17`;
+  const rows: Wide[] = db.prepare(sql).all();
+  assertEq(rows.map((r) => JSON.stringify(r)), [
+    '{"c0":0,"c1":1,"c2":2,"c3":3,"c4":4,"c5":5,"c6":6,"c7":7,"c8":8,"c9":9,"c10":10,"c11":11,"c12":12,"c13":13,"c14":14,"c15":15,"c16":"x"}',
+  ]);
+  db.close();
+}
+
+export function test_fields_after_the_sixteenth_column() {
+  const db = open(":memory:");
+  // `last` is column 20, and `first` the 16th: either side of what one word maps.
+  const sql = `SELECT ${numbered(0, 14)}, 7 AS first, ${numbered(16, 19)}, 'end' AS last`;
+  const rows: Pair[] = db.prepare(`${sql} UNION ALL ${sql}`).all();
+  assertEq(rows.map((r) => `${r.first} ${r.last}`), ["7 end", "7 end"]);
+  db.close();
+}
+
+export function test_the_last_of_repeated_columns_wins() {
+  const db = open(":memory:");
+  const row: Pair | null = db.prepare("SELECT 1 AS first, 'a' AS last, 2 AS first").get();
+  assertEq(row?.first, 2);
+  // Also when the last is NULL.
+  const kept: Choice | null = db.prepare("SELECT 1 AS id, 'a' AS name, NULL AS id").get();
+  assertEq(kept == null ? "none" : JSON.stringify(kept), '{"name":"a"}');
+  db.close();
+}
+
+export function test_names_that_are_not_identifiers() {
+  const db = open(":memory:");
+  const row: Keyed | null = db.prepare(`SELECT 'Ann' AS "first name", 3 AS "class"`).get();
+  assertEq(row == null ? "none" : JSON.stringify(row), '{"first name":"Ann","class":3}');
+  db.close();
+}
+
+export function test_json_columns_say_where_they_are_wrong() {
+  const db = open(":memory:");
+  db.exec(`
+    CREATE TABLE orders (id INTEGER, lines JSON);
+    INSERT INTO orders VALUES (1, '[{"sku":"a","count":2}]'), (2, '[{"sku":"b","count":300}]');
+  `);
+  const first: Order | null = db.prepare("SELECT * FROM orders WHERE id = 1").get();
+  assertEq(
+    first == null ? "none" : JSON.stringify(first),
+    '{"id":1,"lines":[{"sku":"a","count":2}]}',
+  );
+  assertEq(
+    failure(() => {
+      db.prepare("SELECT * FROM orders ORDER BY id").all<Order>();
+    }),
+    'column "lines": expected u8 at $[0].count (row 1)',
+  );
+  assertEq(
+    failure(() => {
+      db.prepare("SELECT * FROM orders WHERE id = 2").get<Order>();
+    }),
+    'column "lines": expected u8 at $[0].count',
+  );
+  db.close();
+}
+
+export function test_a_missing_column_among_rows() {
+  const db = open(":memory:");
+  assertEq(
+    failure(() => {
+      db.prepare("SELECT 1 AS first").get<Pair>();
+    }),
+    'no column for field "last"',
+  );
+  // No rows: nothing is missing yet.
+  assertEq(db.prepare("SELECT 1 AS first WHERE 0").all<Pair>().length, 0);
+  db.close();
+}

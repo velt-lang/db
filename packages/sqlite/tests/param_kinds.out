@@ -1,0 +1,26 @@
+integers: integer -9223372036854775808, integer -128
+u64 above i64: real 1.8446744073709552e+19, integer 1
+a struct of floats: real 1.5, real 0.10000000149011612
+strings: text 'it''s', text ''
+booleans: integer 1, integer 0
+bytes and null: blob X'01FF', null NULL
+string | null: text 'x', null NULL
+an absent member: ! missing named parameter "a"
+present optional members: integer 1, null NULL
+enums: text 'b', integer 2
+a string literal union: text 'b', text 'c'
+a class: ! parameter "extra": nested objects cannot be bound as parameters
+a nested object: ! parameter "b": nested objects cannot be bound as parameters
+a missing name: ! missing named parameter "b"
+an extra name: integer 1, integer 2
+a Date: text '1970-01-01T00:00:00.000Z', integer 1
+whole floats: integer 3, integer 0
+NaN and Infinity: null NULL, null NULL
+large floats: real 1.0e+300, integer 1000000000000000
+string | i64: text 'x', integer 1
+literals and null: text 'a', null NULL
+bytes | null: blob X'01FF', null NULL
+a tuple: text 'x', real 2.5
+too few: ! the statement has 2 parameter(s) but 1 value(s) were given
+too many: ! the statement has 2 parameter(s) but 3 value(s) were given
+numbers as u8[]: integer 1, integer 255
