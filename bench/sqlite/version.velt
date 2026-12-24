@@ -1,5 +1,5 @@
-// Prints the version of the SQLite that the sqlite package's driver links (bench/showcase records
-// it beside the versions the other drivers bundle).
+// Prints the version of the SQLite that the sqlite package's driver links (the Velt repository's
+// bench/showcase records it beside the versions the other drivers bundle).
 import { open } from "sqlite";
 
 struct Version {

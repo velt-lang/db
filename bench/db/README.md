@@ -16,11 +16,12 @@ rust/src/bin/<backend>.rs  + src/lib.rs; standalone Cargo project (not a workspa
 
 ## Servers
 
-SQLite is built with the Velt driver from its `native/` (the first build needs the pinned zig;
-compare its version with the one `rusqlite` bundles, or the race measures two versions) and a
-file database in the temp directory, deleted afterwards. Postgres and
-Redis come from `BENCH_PG_URL` / `BENCH_REDIS_URL`, falling back to the goldens'
-`VELT_TEST_PG_URL` / `VELT_TEST_REDIS_URL`; a backend without a URL shows as `n/a`. Every run
+SQLite needs none: it is a file database in the temp directory, deleted afterwards. The `sqlite`
+package compiles its own SQLite from `packages/sqlite/native` (with the zig Velt pins); it and the
+one `rusqlite` bundles must be the same version, or the race measures two versions. Postgres and
+Redis come from `BENCH_PG_URL` / `BENCH_REDIS_URL`, falling back to the `VELT_TEST_PG_URL` /
+`VELT_TEST_REDIS_URL` that `scripts/services.sh start` writes to `target/services/env.sh` (source
+it first); a backend without a URL shows as `n/a`. Every run
 uses its own table (`bench_db_<lang>_<unique>`, dropped at the end) or key prefix
 (`<lang>-bench-db:<unique>:`, deleted at the end; never `FLUSHALL`).
 

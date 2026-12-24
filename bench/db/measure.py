@@ -10,7 +10,9 @@ implementation (interleaved, so load changes on the machine hit all of them alik
 keeps its best ops/s. Peak RSS is the smallest of the timed runs (like bench/benchmarks-game).
 """
 
+import ctypes
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,15 +21,39 @@ import threading
 TIMEOUT_S = 600
 
 
+def start(cmd, out, err):
+    """Starts cmd with its output going to the files out and err; returns its pid.
+
+    On Linux a process's peak RSS includes what it had before exec, which in a child of this program
+    is Python's own 14 MB, more than most of the programs use. So a small shell starts cmd there and
+    ends, and cmd becomes this process's child: a "child subreaper" gets its orphans.
+    """
+    if sys.platform == "linux":
+        pr_set_child_subreaper = 36
+        if ctypes.CDLL(None, use_errno=True).prctl(pr_set_child_subreaper, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER)")
+        # The shell gets the output file as its stdin; what it starts with `&` reads /dev/null.
+        script = 'exec 3>&0; "$@" >&3 3>&- & echo $!'
+        shell = ["/bin/sh", "-c", script, "sh", *cmd]
+        started = subprocess.run(shell, stdin=out, stdout=subprocess.PIPE, stderr=err, check=True)
+        return int(started.stdout)
+    files = [
+        (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+        (os.POSIX_SPAWN_DUP2, out.fileno(), 1),
+        (os.POSIX_SPAWN_DUP2, err.fileno(), 2),
+    ]
+    return os.posix_spawnp(cmd[0], cmd, os.environ, file_actions=files)
+
+
 def run_once(cmd):
     """Runs cmd; returns ({workload: (ops, checksum, ms)}, peak RSS MB) or raises RuntimeError."""
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        p = subprocess.Popen(cmd, stdout=out, stderr=err, stdin=subprocess.DEVNULL)
-        timer = threading.Timer(TIMEOUT_S, p.kill)
+        pid = start(cmd, out, err)
+        timer = threading.Timer(TIMEOUT_S, os.kill, (pid, signal.SIGKILL))
         timer.start()
         try:
             # wait4 gives this child's own rusage (peak RSS).
-            _, status, ru = os.wait4(p.pid, 0)
+            _, status, ru = os.wait4(pid, 0)
         finally:
             timer.cancel()
         if status != 0:
