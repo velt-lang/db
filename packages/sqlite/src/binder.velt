@@ -1,4 +1,5 @@
-// sqlite (internal): `Binder`, a statement's parameters as `writeParams` hands them over.
+// sqlite (internal): `Binder`, a statement's parameters as `bindValues` (rows/generated.velt) or
+// `bindJson` (json_params.velt) hands them over.
 //
 // An object binds by name: each `:name`, `@name` or `$name` in the SQL takes the member `name`, a
 // parameter without a member is an error (like better-sqlite3), and extra members are ignored, so
@@ -7,7 +8,6 @@
 // and the infinities NULL.
 
 import { byteLength, Ptr, readCString } from "velt/ffi";
-import { ParamSink } from "velt/db";
 import { codeName, SqliteError } from "./errors";
 import { Info } from "./info";
 import {
@@ -29,7 +29,7 @@ const TWO_63: f64 = 9223372036854775808.0;
 const LARGE: usize = 4096;
 
 /** Binds a statement's parameters, and says what is missing or extra afterwards. */
-export class Binder implements ParamSink {
+export class Binder {
   private stmt: Ptr<sqlite3_stmt>;
   private info: shared<Info>;
   private named: bool = false;

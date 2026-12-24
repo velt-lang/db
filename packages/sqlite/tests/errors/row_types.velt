@@ -1,0 +1,16 @@
+// Row types no row can be read into: the error is at the call that asks for them.
+import { open } from "../../src/lib";
+
+type Anything = { v: any };
+type Nested = { v: { at: Date }[] };
+
+class Hidden {
+  private v: i64 = 0;
+}
+
+function main() {
+  const db = open(":memory:");
+  db.prepare("SELECT 1 AS v").all<Anything>();
+  db.prepare("SELECT 1 AS v").all<Nested>();
+  db.prepare("SELECT 1 AS v").all<Hidden>();
+}

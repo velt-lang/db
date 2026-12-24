@@ -1,0 +1,7 @@
+// Prints what every kind of parameter is bound as: the lines of tests/param_kinds.out, which
+// tests/param_kinds.test.velt compares with.
+//
+//   velt run tests/support/print_params.velt > tests/param_kinds.out
+import { paramKinds } from "./param_kinds";
+
+console.log(paramKinds().join("\n"));

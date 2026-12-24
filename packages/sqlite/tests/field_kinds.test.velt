@@ -1,0 +1,29 @@
+// What every kind of field makes of every kind of value, and what every kind of parameter is bound
+// as, against the recorded tables beside this file (how to write them again:
+// tests/support/print_cells.velt and print_params.velt).
+import { readFileSync } from "velt/fs";
+import { fieldKinds } from "./support/field_kinds";
+import { paramKinds } from "./support/param_kinds";
+
+// The lines that differ, each as recorded and as found.
+function differences(recorded: string, found: string[]): string[] {
+  const lines = recorded.trimEnd().split("\n");
+  const out: string[] = [];
+  if (lines.length != found.length) {
+    out.push(`${lines.length} lines recorded, ${found.length} found`);
+  }
+  for (let i = 0; i < lines.length && i < found.length; i++) {
+    if (lines[i] != found[i]) {
+      out.push(`recorded ${lines[i]} | found ${found[i]}`);
+    }
+  }
+  return out;
+}
+
+export function test_every_kind_of_field() {
+  assertEq(differences(readFileSync("tests/field_kinds.out"), fieldKinds()), []);
+}
+
+export function test_every_kind_of_parameter() {
+  assertEq(differences(readFileSync("tests/param_kinds.out"), paramKinds()), []);
+}

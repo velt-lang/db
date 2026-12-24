@@ -84,7 +84,7 @@ statement cache).
 ## Deviations
 
 - **Node rows** are wrapped into `new Row(...)` from the driver's plain object (better-sqlite3 and
-  pg return plain objects); Velt decodes straight into the class (velt/db's `readRows`), Rust
+  pg return plain objects); Velt reads straight into the class, Rust
   into a struct.
 - **SQLite transactions** use explicit `BEGIN`/`COMMIT` everywhere (Velt `db.begin()` +
   `tx.commit()`, `db.exec("BEGIN")` in Node, `execute_batch` in Rust) rather than each driver's

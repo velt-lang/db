@@ -1,0 +1,100 @@
+// Shared by the parameter tests: what each kind of parameter is bound as.
+import { Database, open } from "../../src/lib";
+
+enum Size {
+  Small = "a",
+  Large = "b",
+}
+
+enum Level {
+  One = 1,
+  Two = 2,
+}
+
+class City {
+  city: string = "Oslo";
+  size: i64 | null = null;
+}
+
+struct Point {
+  a: f64;
+  b: f32;
+}
+
+struct Bound {
+  a: string;
+  b: string;
+}
+
+// `:a` and `:b` as SQLite holds them: storage class and value.
+function named<P>(db: Database, label: string, params: P): string {
+  return bound<P>(db, label, ":a", ":b", params);
+}
+
+// The first two `?`, likewise.
+function listed<P>(db: Database, label: string, params: P): string {
+  return bound<P>(db, label, "?1", "?2", params);
+}
+
+function bound<P>(db: Database, label: string, a: string, b: string, params: P): string {
+  try {
+    const sql = `SELECT typeof(${a}) || ' ' || quote(${a}) AS a, typeof(${b}) || ' ' || quote(${b}) AS b`;
+    const row: Bound | null = db.prepare(sql).getWith(params);
+    return row == null ? `${label}: no row` : `${label}: ${row.a}, ${row.b}`;
+  } catch (e) {
+    return `${label}: ! ${e.message}`;
+  }
+}
+
+/** What each kind of parameter is bound as, one per line. */
+export function paramKinds(): string[] {
+  const db = open(":memory:");
+  const bytes: u8[] = [1, 255];
+  const none: string | null = null;
+  const some: string | null = "x";
+  const absent: { a?: i64; b: i64 } = { b: 2 };
+  const present: { a?: i64; b?: string | null } = { a: 1, b: null };
+  const mixed: (string | i64)[] = ["x", 1];
+  const level: Level = Level.Two;
+  const size: Size = Size.Large;
+  const word: "a" | "b" = "b";
+  const words: ("a" | "b" | null)[] = ["a", null];
+  const maybe: (u8[] | null)[] = [bytes, null];
+  const big: u64 = 18446744073709551615;
+  const least: i64 = -9223372036854775808;
+  const tiny: i8 = -128;
+  const point: Point = { a: 1.5, b: 0.1 };
+  const wholes: f64[] = [3.0, -0.0];
+  const odd: f64[] = [NaN, Infinity];
+  const huge: f64[] = [1e300, 1e15];
+  const out: string[] = [
+    named(db, "integers", { a: least, b: tiny }),
+    named(db, "u64 above i64", { a: big, b: 1 as u32 }),
+    named(db, "a struct of floats", point),
+    named(db, "strings", { a: "it's", b: "" }),
+    named(db, "booleans", { a: true, b: false }),
+    named(db, "bytes and null", { a: bytes, b: none }),
+    named(db, "string | null", { a: some, b: none }),
+    named(db, "an absent member", absent),
+    named(db, "present optional members", present),
+    named(db, "enums", { a: size, b: level }),
+    named(db, "a string literal union", { a: word, b: "c" }),
+    named(db, "a class", { a: 1, b: 2, extra: new City() }),
+    named(db, "a nested object", { a: 1, b: { c: 1 } }),
+    named(db, "a missing name", { a: 1 }),
+    named(db, "an extra name", { a: 1, b: 2, c: 3 }),
+    named(db, "a Date", { a: new Date(0), b: 1 }),
+    listed(db, "whole floats", wholes),
+    listed(db, "NaN and Infinity", odd),
+    listed(db, "large floats", huge),
+    listed(db, "string | i64", mixed),
+    listed(db, "literals and null", words),
+    listed(db, "bytes | null", maybe),
+    listed(db, "a tuple", ["x", 2.5] as [string, f64]),
+    listed(db, "too few", [1]),
+    listed(db, "too many", [1, 2, 3]),
+    listed(db, "numbers as u8[]", bytes),
+  ];
+  db.close();
+  return out;
+}

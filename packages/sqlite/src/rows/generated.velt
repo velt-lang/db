@@ -1,0 +1,23 @@
+// sqlite (internal): the functions whose bodies are generated for each type at compile time: rows
+// read into a type (rows/generate/rows.velt) and a statement's parameters bound from one
+// (rows/generate/params.velt). The code they generate calls what is imported here.
+
+import { Binder } from "../binder";
+import { Compiled } from "../compiled";
+import { K_BLOB, K_BOOL, K_INTEGER, K_JSON, K_NULL, K_REAL, K_TEXT } from "./kinds";
+import { exactInteger, jsonCell, missingColumn, rowAsJson, rowsAsJson, wrongCell } from "./cell";
+
+/**
+ * Every remaining row of `src` as a `T`: by column when `T` is an object, a struct or a class, else
+ * through the rows' JSON text. Throws for a row that does not fit.
+ */
+export declare generated("./generate/rows") function rowsInto<T>(src: Compiled): T[] throws Error;
+
+/** The current row of `src` (`next()` returned true), as `rowsInto` reads each. */
+export declare generated("./generate/rows") function rowInto<T>(src: Compiled): T throws Error;
+
+/**
+ * Hands `params` to `to` value by value; false, having done nothing, for a type that can't go that
+ * way (json_params.velt then binds its JSON text).
+ */
+export declare generated("./generate/params") function bindValues<P>(to: Binder, params: P): bool;

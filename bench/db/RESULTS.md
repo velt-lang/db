@@ -7,7 +7,7 @@ matched Rust's).
 This run predates the `sqlite`, `redis` and `postgres` packages: it measured the earlier drivers
 in the Rust runtime, which passed rows to Velt as JSON text. It has not been repeated on the
 packages yet (the redis package is Velt code on `velt/net`; sqlite and postgres read rows by
-column through velt/db's `readRows`). For SQLite row decoding on the package, see
+column). For SQLite row decoding on the package, see
 `bench/sqlite/compare.sh` (Velt against rusqlite + serde_json).
 
 - **Machine**: Apple M4 (10 cores), 32 GB, macOS 26.6.2, before 2026-10-01 (compiler commit not

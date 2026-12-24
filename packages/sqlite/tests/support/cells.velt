@@ -1,0 +1,53 @@
+// Shared by the row tests: every kind of value SQLite can give a column, and what a row type with one
+// field `v` makes of each.
+import { Database, open } from "../../src/lib";
+
+/** A database whose table `t` has one row, with a column for each declared type the driver knows. */
+export function cells(): Database {
+  const db = open(":memory:");
+  db.exec(`
+    CREATE TABLE t (yes BOOLEAN, no BOOL, five BOOLEAN, doc JSON, list JSON, word JSON, broken JSON,
+      plain TEXT);
+    INSERT INTO t VALUES (1, 0, 5, '{"city":"Oslo"}', '[1,2]', '"a"', '{"city":', '{"city":"Oslo"}');
+  `);
+  return db;
+}
+
+/** Each value: its name here, and the column that gives it. */
+export const CELLS: [string, string][] = [
+  ["NULL", "NULL"],
+  ["1", "1"],
+  ["300", "300"],
+  ["2.0", "2.0"],
+  ["2.5", "2.5"],
+  ["'a'", "'a'"],
+  ["'1'", "'1'"],
+  ["x'0102'", "x'0102'"],
+  ["yes BOOLEAN", "yes"],
+  ["no BOOL", "no"],
+  ["5 BOOLEAN", "five"],
+  ["doc JSON", "doc"],
+  ["list JSON", "list"],
+  ["word JSON", "word"],
+  ["broken JSON", "broken"],
+  ["doc TEXT", "plain"],
+];
+
+/** What `T`'s field `v` holds for each value of `CELLS` and for a missing column, one per line. */
+export function outcomes<T>(db: Database, name: string, show: (row: T) => string): string[] {
+  const out: string[] = [];
+  for (const [label, expression] of CELLS) {
+    out.push(`${name} <- ${label}: ${outcome<T>(db, `SELECT ${expression} AS v FROM t`, show)}`);
+  }
+  out.push(`${name} <- no column: ${outcome<T>(db, "SELECT 1 AS other", show)}`);
+  return out;
+}
+
+function outcome<T>(db: Database, sql: string, show: (row: T) => string): string {
+  try {
+    const rows = db.prepare(sql).all<T>();
+    return rows.map((r) => show(r)).join(";");
+  } catch (e) {
+    return `! ${e.message.replace("row does not match the requested type: ", "")}`;
+  }
+}
