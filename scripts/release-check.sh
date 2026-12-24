@@ -32,8 +32,11 @@ tags=$(gh api "repos/$repo/git/matching-refs/tags/$tag" --jq '.[].ref')
 if grep -qxF "refs/tags/$tag" <<<"$tags"; then
     refuse "the tag $tag exists: bump the version in package.velt"
 fi
-releases=$(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[].tag_name')
-if grep -qxF "$tag" <<<"$releases"; then
+releases=$(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[] | "\(.draft) \(.tag_name)"')
+if grep -qxF "true $tag" <<<"$releases"; then
+    refuse "a draft of the release $tag is left from a run that broke off. It was never public: delete the draft and run again"
+fi
+if grep -qxF "false $tag" <<<"$releases"; then
     refuse "a release $tag exists: bump the version in package.velt"
 fi
 echo "ok: $commit can be released as $tag"

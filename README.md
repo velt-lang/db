@@ -49,10 +49,17 @@ where `native.prebuilt` in its `package.velt` points. The workflow
 it only builds and lists the files. With `publish` it creates the tag and the release and then runs
 `velt publish`, unless the commit's CI has not passed or the tag or a release exists.
 
-- `VELT_REGISTRY_TOKEN`, a secret of the environment `release`: a token for
-  <https://registry.veltpm.com> of a user who may publish `sqlite`.
-- A released file is never replaced, and every published version keeps its release: installs download
-  from it. A change is a new `version` in `package.velt`.
+Before the first run with `publish`, make the environment `release` (Settings, Environments): GitHub
+would otherwise make it by itself, without any protection.
+
+1. Deployment branches and tags: only the branch `main`. Otherwise a workflow changed on another branch
+   could read the token.
+2. Required reviewers: at least one person, who approves each job that publishes.
+3. The secret `VELT_REGISTRY_TOKEN`, in this environment and not in the repository's secrets: a token for
+   <https://registry.veltpm.com> of a user who may publish `sqlite`.
+
+A released file is never replaced, and every published version keeps its release: installs download from
+it. A change is a new `version` in `package.velt`.
 
 ## License
 
