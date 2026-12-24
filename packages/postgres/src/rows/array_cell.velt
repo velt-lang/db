@@ -1,0 +1,261 @@
+// postgres (internal): `ArrayCell`, a binary array read element by element into a field `E[]`, with
+// getters like `Input`'s for the element it is at. The format: how many dimensions, whether
+// there are NULLs, the elements' type, each dimension's size and lower bound, then the elements,
+// row by row, each its length (-1 for NULL) and its bytes. A server's bytes are not trusted.
+
+import { i16At, i32At, i64At, u32At } from "../backend";
+import { Input } from "../input";
+import {
+  C_ARRAY,
+  C_BOOL,
+  C_BYTEA,
+  C_FLOAT4,
+  C_FLOAT8,
+  C_INT2,
+  C_INT4,
+  C_INT8,
+  C_JSON,
+  C_JSONB,
+  C_OID,
+  C_TEXT,
+  C_TIMESTAMP,
+  C_TIMESTAMPTZ,
+  CHAIN,
+} from "../pg_type";
+import { instant } from "../temporal";
+import { renderValue } from "../values";
+import { K_BOOL, K_BYTES, K_INSTANT, K_INTEGER, K_NULL, K_REAL, K_TEXT } from "./kinds";
+
+// PostgreSQL's own limit on an array's dimensions.
+const MAX_DIMENSIONS: i64 = 6;
+
+// How many bytes an element of `codec` takes, 0 when that varies.
+function widthOf(codec: u8): i64 {
+  switch (codec) {
+    case C_INT2:
+      return 2;
+    case C_INT4:
+    case C_OID:
+    case C_FLOAT4:
+      return 4;
+    case C_INT8:
+    case C_FLOAT8:
+    case C_TIMESTAMP:
+    case C_TIMESTAMPTZ:
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+/** An array being read (see the module header). */
+export class ArrayCell {
+  /** Why it can't be read, "" while it can. */
+  problem: string = "";
+  private b: u8[];
+  private pos: i64;
+  private end: i64;
+  private codec: u8;
+  private width: i64;
+  // The sizes of its dimensions; none for an empty array.
+  private sizes: i64[] = [];
+  // The current element's bytes; -1 long for NULL.
+  private at: i64 = 0;
+  private len: i64 = -1;
+
+  /** The array at `b[from..from + len]`, of elements of `codec`. */
+  constructor(b: u8[], from: i64, len: i64, codec: u8) {
+    this.b = b;
+    this.pos = from;
+    this.end = from + len;
+    this.codec = codec;
+    this.width = widthOf(codec);
+    this.header();
+  }
+
+  private header() {
+    const b = this.b;
+    if (this.end - this.pos < 12) {
+      this.problem = "truncated array";
+      return;
+    }
+    const n = i32At(b, this.pos);
+    this.pos += 12;
+    if (n < 0 || n > MAX_DIMENSIONS) {
+      this.problem = `an array of ${n} dimensions`;
+      return;
+    }
+    if (this.end - this.pos < n * 8) {
+      this.problem = "truncated array";
+      return;
+    }
+    // Every element takes at least the 4 bytes of its length: more of them than fit in what's left
+    // is refused here, so a loop over them ends with the bytes.
+    const most = (this.end - this.pos - n * 8) / 4;
+    const sizes: i64[] = [];
+    let count: i64 = 1;
+    for (let i: i64 = 0; i < n; i++) {
+      const size = i32At(b, this.pos);
+      this.pos += 8;
+      if (size < 0) {
+        this.problem = "an array with a negative dimension";
+        return;
+      }
+      if (size > 0 && count > most / size) {
+        this.problem = "truncated array";
+        return;
+      }
+      count *= size;
+      sizes.push(size);
+    }
+    if (count > 0) {
+      this.sizes = sizes;
+    }
+  }
+
+  /**
+   * Can it be read here as an array nested `depth` deep? An empty one can as any; otherwise its
+   * dimensions must be as many, and its elements no arrays or documents themselves (read as JSON).
+   */
+  fits(depth: i64): bool {
+    const n = this.sizes.length as i64;
+    return n == 0 ||
+      (n == depth && !(this.codec == C_ARRAY || this.codec == C_JSON || this.codec == C_JSONB));
+  }
+
+  /** The size of dimension `i` (from 0). */
+  size(i: i64): i64 {
+    return i < (this.sizes.length as i64) ? this.sizes[i] : 0;
+  }
+
+  /** Moves to the next element (the first on the first call). */
+  next() {
+    const from = this.pos + 4;
+    if (this.problem.length > 0 || from > this.end) {
+      this.stop("truncated array");
+      return;
+    }
+    const len = i32At(this.b, this.pos);
+    if (len > this.end - from) {
+      this.stop("truncated array");
+    } else if (len >= 0 && this.width > 0 && len != this.width) {
+      this.stop(`expected ${this.width} bytes, got ${len}`);
+    } else {
+      this.at = from;
+      this.len = len;
+      this.pos = len > 0 ? from + len : from;
+    }
+  }
+
+  // The element can't be read, nor any after it.
+  private stop(problem: string) {
+    this.len = -1;
+    if (this.problem.length == 0) {
+      this.problem = problem;
+    }
+  }
+
+  /** What the element holds: a `K_…`. */
+  kind(): u8 {
+    if (this.len < 0) {
+      return K_NULL;
+    }
+    switch (this.codec) {
+      case C_INT2:
+      case C_INT4:
+      case C_INT8:
+      case C_OID:
+        return K_INTEGER;
+      case C_FLOAT4:
+      case C_FLOAT8:
+        return K_REAL;
+      case C_BOOL:
+        return K_BOOL;
+      case C_BYTEA:
+        return K_BYTES;
+      case C_TIMESTAMP:
+      case C_TIMESTAMPTZ:
+        return K_INSTANT;
+      default:
+        return K_TEXT;
+    }
+  }
+
+  /** A `K_BOOL`. */
+  bool(): bool {
+    return this.len == 0 || this.b[this.at] != 0;
+  }
+
+  /** A `K_INTEGER`. */
+  int(): i64 {
+    const b = this.b;
+    const p = this.at;
+    const codec = this.codec;
+    if (codec == C_INT4) {
+      return i32At(b, p);
+    }
+    if (codec == C_INT8) {
+      return i64At(b, p);
+    }
+    return codec == C_OID ? u32At(b, p) : i16At(b, p);
+  }
+
+  /** A `K_REAL`. */
+  float(): f64 {
+    if (this.codec == C_FLOAT8) {
+      return f64.fromBits(i64At(this.b, this.at) as u64);
+    }
+    return f32.fromBits(u32At(this.b, this.at) as u32) as f64;
+  }
+
+  /** A `K_TEXT` or `K_INSTANT`; "" with `problem` set when the bytes can't be its type. */
+  text(): string {
+    const p = this.at;
+    if (this.codec == C_TEXT) {
+      return this.b.utf8Slice(p, p + this.len);
+    }
+    const r = renderValue(this.b, p, this.len, this.codec);
+    if (r.problem.length > 0) {
+      this.stop(r.problem);
+    }
+    return r.text;
+  }
+
+  /** A `K_BYTES`. */
+  bytes(): u8[] {
+    return this.b.slice(this.at, this.at + this.len);
+  }
+
+  /** A `K_INSTANT`; null for one no `Date` can be (`infinity`). */
+  instant(): Date | null {
+    return instant(i64At(this.b, this.at));
+  }
+}
+
+/** The array in column `c`. What can't be read of it is `src`'s failure, and it reads as empty. */
+export function arrayAt(src: Input, c: i64): ArrayCell {
+  const codec = src.statement.chains[c * CHAIN + 1];
+  const a = new ArrayCell(src.buffer.bytes, src.starts[c], src.lens[c], codec);
+  if (a.problem.length > 0) {
+    src.bad(c, a.problem);
+  }
+  return a;
+}
+
+/** Moves `a`, the array in column `c`, to its next element, and says what that holds. */
+export function nextElement(src: Input, c: i64, a: ArrayCell): u8 {
+  a.next();
+  if (a.problem.length > 0) {
+    src.bad(c, a.problem);
+  }
+  return a.kind();
+}
+
+/** The text of `a`'s element. */
+export function elementText(src: Input, c: i64, a: ArrayCell): string {
+  const s = a.text();
+  if (a.problem.length > 0) {
+    src.bad(c, a.problem);
+  }
+  return s;
+}

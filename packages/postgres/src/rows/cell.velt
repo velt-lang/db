@@ -1,0 +1,115 @@
+// postgres (internal): what the generated readers of rows call besides `Input`'s own getters: the
+// messages for a row that does not fit, points in time, and the values and rows that are read
+// through JSON text.
+
+import { i64At } from "../backend";
+import { arrayJson } from "../array_json";
+import { Input } from "../input";
+import { C_JSONB, CHAIN } from "../pg_type";
+import { instant } from "../temporal";
+import { byteArrayJson } from "../values";
+import { K_ARRAY, K_BOOL, K_BYTES, K_INSTANT, K_INTEGER, K_JSON, K_REAL, K_TEXT } from "./kinds";
+
+/** Whether `v` is an `i64` exactly: an integral number in [-2^63, 2^63), so not NaN. */
+export function exactInteger(v: f64): bool {
+  return v >= -9223372036854775808.0 && v < 9223372036854775808.0 && (v as i64) as f64 == v;
+}
+
+// Where a message's row is: nowhere for the only row (-1).
+function inRow(row: i64): string {
+  return row >= 0 ? ` (row ${row})` : "";
+}
+
+/** The error of a value that isn't what its field takes: `column "id": expected i64 (row 0)`. */
+export function wrongCell(field: string, expected: string, row: i64): Error {
+  return new Error(`column "${field}": expected ${expected}${inRow(row)}`);
+}
+
+/** The error of a field no column fills. */
+export function missingColumn(field: string, row: i64): Error {
+  return new Error(`no column for field "${field}"${inRow(row)}`);
+}
+
+/** The point in time column `c` holds, a `K_INSTANT`; null for one no `Date` can be (`infinity`). */
+export function instantAt(src: Input, c: i64): Date | null {
+  if (src.lens[c] != 8) {
+    src.bad(c, `expected 8 bytes, got ${src.lens[c]}`);
+    return null;
+  }
+  return instant(i64At(src.buffer.bytes, src.starts[c]));
+}
+
+/**
+ * Column `c`, of kind `k` and not NULL, as an `F` read from the value's JSON text: a `json` or
+ * `jsonb` as it is, any other value as the JSON it would be (an array of `jsonb` as an array of
+ * documents), so what doesn't fit says what was expected.
+ */
+export function jsonCell<F>(src: Input, c: i64, k: u8, field: string, row: i64): F throws Error {
+  const text = cellJson(src, c, k);
+  try {
+    return JSON.parse<F>(text);
+  } catch (e) {
+    // The path says where inside the value; `$` alone is the value.
+    const m = e.message;
+    throw new Error(`column "${field}": ${m.endsWith(" at $") ? m.slice(0, -5) : m}${inRow(row)}`);
+  }
+}
+
+// The value of column `c` as JSON text; a `NaN` or an infinity has none, and is `null`.
+function cellJson(src: Input, c: i64, k: u8): string {
+  if (k == K_INTEGER) {
+    return `${src.int(c)}`;
+  }
+  if (k == K_TEXT || k == K_INSTANT) {
+    return JSON.stringify(src.text(c));
+  }
+  if (k == K_REAL) {
+    return JSON.stringify(src.float(c));
+  }
+  if (k == K_BOOL) {
+    return src.bool(c) ? "true" : "false";
+  }
+  const b = src.buffer.bytes;
+  const from = src.starts[c];
+  const len = src.lens[c];
+  if (k == K_JSON) {
+    // A `jsonb` starts with its version.
+    return b.utf8Slice(src.codec(c) == C_JSONB ? from + 1 : from, from + len);
+  }
+  if (k == K_BYTES) {
+    return byteArrayJson(b, from, len);
+  }
+  if (k == K_ARRAY) {
+    const r = arrayJson(b, from, len, src.statement, c * CHAIN + 1);
+    if (r.problem.length == 0) {
+      return r.json;
+    }
+    src.bad(c, r.problem);
+  }
+  return "null";
+}
+
+// The current row as a JSON object.
+function rowJson(src: Input): string {
+  const parts: string[] = [];
+  const n = src.columnCount();
+  for (let c: i64 = 0; c < n; c++) {
+    const k = src.kind(c);
+    parts.push(`${JSON.stringify(src.columnName(c))}:${cellJson(src, c, k)}`);
+  }
+  return `{${parts.join(",")}}`;
+}
+
+/** Every remaining row as a `T` that isn't read by column: a record, a `JsonValue`, a union. */
+export function rowsAsJson<T>(src: Input): T[] throws Error {
+  const rows: string[] = [];
+  while (src.next()) {
+    rows.push(rowJson(src));
+  }
+  return JSON.parse<T[]>(`[${rows.join(",")}]`);
+}
+
+/** The current row as `rowsAsJson` reads each. */
+export function rowAsJson<T>(src: Input): T throws Error {
+  return JSON.parse<T>(rowJson(src));
+}

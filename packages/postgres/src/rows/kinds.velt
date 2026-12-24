@@ -1,0 +1,17 @@
+// postgres (internal): what a value of a row holds, as `Input.kind` and `ArrayCell.kind` say it and
+// the reader of typed rows (rows/read.velt) asks before taking it with the getter of that kind.
+
+export const K_NULL: u8 = 0;
+export const K_BOOL: u8 = 1;
+/** An `int2`, `int4`, `int8` or `oid`. */
+export const K_INTEGER: u8 = 2;
+/** A `float4` or `float8`. */
+export const K_REAL: u8 = 3;
+/** Text, an enum, or a type whose value is given as text: `numeric`, `uuid`, `date` and so on. */
+export const K_TEXT: u8 = 4;
+/** A `timestamp` or `timestamptz`: also a point in time. */
+export const K_INSTANT: u8 = 5;
+export const K_BYTES: u8 = 6;
+/** A `json` or `jsonb`. */
+export const K_JSON: u8 = 7;
+export const K_ARRAY: u8 = 8;

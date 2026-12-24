@@ -1,0 +1,171 @@
+// Arrays read element by element, points in time as `Date`, and floats that are no number. The array
+// format is tested here on bytes alone too, broken ones included. The rest needs VELT_TEST_PG_URL.
+import { connect } from "../src/lib";
+import { C_INT4, C_TEXT, C_TIMESTAMPTZ } from "../src/pg_type";
+import { ArrayCell } from "../src/rows/array_cell";
+import { K_INTEGER, K_NULL } from "../src/rows/kinds";
+import { instant } from "../src/temporal";
+import { pgUrl } from "./support/pg";
+
+type Stamps = { at: Date; local: Date; none: Date | null; maybe?: Date };
+type At = { at: Date };
+type Ats = { at: (Date | null)[] };
+type Grid = { v: (string | null)[][] };
+type Floats = { v: f64[]; low: f64; none: f64 | null };
+type Halves = { v: f16; w: f16[]; end: "infinity" | "none" };
+type Many = { a: i64[]; b: string[]; c: bool[]; d?: f32[] };
+
+// Big-endian `i32`s one after the other.
+function ints(values: i64[]): u8[] {
+  const out: u8[] = [];
+  for (const v of values) {
+    for (const shift of [24, 16, 8, 0] as i64[]) {
+      out.push(((v >> shift) & 255) as u8);
+    }
+  }
+  return out;
+}
+
+function cell(values: i64[], codec: u8): ArrayCell {
+  const b = ints(values);
+  return new ArrayCell(b, 0, b.length as i64, codec);
+}
+
+// The integers of a one-dimensional array, or what is wrong with it.
+function read(a: ArrayCell): string {
+  const out: string[] = [];
+  for (let i: i64 = 0; i < a.size(0) && a.problem.length == 0; i++) {
+    a.next();
+    const k = a.kind();
+    out.push(k == K_NULL ? "null" : k == K_INTEGER ? `${a.int()}` : `kind ${k}`);
+  }
+  return a.problem.length > 0 ? `! ${a.problem}` : out.join();
+}
+
+export function test_the_array_format() {
+  // Dimensions, has-nulls, element type; size and lower bound; each length and value.
+  assertEq(read(cell([1, 0, 23, 2, 1, 4, 7, 4, -8], C_INT4)), "7,-8");
+  assertEq(read(cell([1, 1, 23, 2, 1, -1, 4, 5], C_INT4)), "null,5");
+  assertEq(read(cell([0, 0, 23], C_INT4)), "");
+  assertEq(read(cell([2, 0, 23, 0, 1, 5, 1], C_INT4)), "");
+}
+
+export function test_arrays_that_are_broken() {
+  const large: i64 = 2147483647;
+  assertEq(read(cell([1, 0], C_INT4)), "! truncated array");
+  assertEq(read(cell([7, 0, 23], C_INT4)), "! an array of 7 dimensions");
+  assertEq(read(cell([-1, 0, 23], C_INT4)), "! an array of -1 dimensions");
+  assertEq(read(cell([1, 0, 23, 2], C_INT4)), "! truncated array");
+  assertEq(read(cell([1, 0, 23, -2, 1], C_INT4)), "! an array with a negative dimension");
+  // More elements than its bytes can hold, also when the count would overflow: refused before any
+  // is read, so nothing loops over them.
+  assertEq(cell([1, 0, 23, large, 1, 4, 7], C_INT4).size(0), 0);
+  assertEq(read(cell([1, 0, 23, large, 1, 4, 7], C_INT4)), "! truncated array");
+  assertEq(
+    read(cell([4, 0, 23, large, 1, large, 1, large, 1, large, 1, 4, 7], C_INT4)),
+    "! truncated array",
+  );
+  // An element longer than what's left, and one of the wrong width.
+  assertEq(read(cell([1, 0, 23, 1, 1, 8, 7], C_INT4)), "! truncated array");
+  assertEq(read(cell([1, 0, 23, 1, 1, 8, 7, 7], C_INT4)), "! expected 4 bytes, got 8");
+  assertEq(read(cell([1, 0, 1184, 1, 1, 4, 7], C_TIMESTAMPTZ)), "! expected 8 bytes, got 4");
+  assertEq(read(cell([1, 0, 25, 1, 1, large], C_TEXT)), "! truncated array");
+}
+
+export function test_an_instant_is_a_date_when_one_can_be() {
+  assertEq(instant(0)?.toISOString(), "2000-01-01T00:00:00.000Z");
+  // To the millisecond below, before 2000 as after.
+  assertEq(instant(1999)?.toISOString(), "2000-01-01T00:00:00.001Z");
+  assertEq(instant(-1)?.toISOString(), "1999-12-31T23:59:59.999Z");
+  assert(instant(9223372036854775807) == null, "infinity");
+  assert(instant(-9223372036854775807 - 1) == null, "-infinity");
+  assert(instant(9223372036854775806) == null, "past what a Date holds");
+}
+
+export async function test_dates() {
+  const url = pgUrl();
+  if (url == null) {
+    return;
+  }
+  const db = await connect(url);
+  const sql =
+    "SELECT '2024-02-29 13:45:00.123456+02'::timestamptz AS at, '1969-07-20 20:17:40'::timestamp AS local, NULL::timestamptz AS none, NULL::timestamptz AS maybe";
+  const row: Stamps | null = await db.selectOne(sql);
+  assertEq(row?.at.toISOString(), "2024-02-29T11:45:00.123Z");
+  assertEq(row?.local.toISOString(), "1969-07-20T20:17:40.000Z");
+  assert(row != null && row.none == null && !("maybe" in row), "NULL");
+  const list: Ats | null = await db.selectOne(
+    "SELECT ARRAY['2024-02-29 13:45:00+02'::timestamptz, NULL] AS at",
+  );
+  assertEq(
+    list?.at.map((d) => (d == null ? "null" : d.toISOString())).join(),
+    "2024-02-29T11:45:00.000Z,null",
+  );
+  for (const wrong of ["'infinity'::timestamptz", "'2024-02-29'::date", "'2024-02-29'::text"]) {
+    let found = "a Date";
+    try {
+      await db.selectOne<At>(`SELECT ${wrong} AS at`);
+    } catch (e) {
+      found = `${e.code} ${e.message}`;
+    }
+    assertEq(found, 'EMISMATCH row does not match the requested type: column "at": expected Date');
+  }
+  db.close();
+}
+
+export async function test_arrays() {
+  const url = pgUrl();
+  if (url == null) {
+    return;
+  }
+  const db = await connect(url);
+  const grid: Grid | null = await db.selectOne(`SELECT '{{a,NULL},{"",é}}'::text[] AS v`);
+  assertEq(grid == null ? "no row" : JSON.stringify(grid.v), '[["a",null],["","é"]]');
+  const rows: Many[] = await db.select(
+    "SELECT ARRAY[i, -i]::int8[] AS a, ARRAY['x' || i] AS b, ARRAY[i > 1] AS c, CASE WHEN i = 1 THEN ARRAY[0.5]::float4[] END AS d FROM generate_series(1, 2) i",
+  );
+  assertEq(rows.map((r) => JSON.stringify(r)), [
+    '{"a":[1,-1],"b":["x1"],"c":[false],"d":[0.5]}',
+    '{"a":[2,-2],"b":["x2"],"c":[true]}',
+  ]);
+  let found = "an array";
+  try {
+    await db.select<Grid>("SELECT '{{a},{b}}'::text[] AS v UNION ALL SELECT '{c}'::text[]");
+  } catch (e) {
+    found = e.message;
+  }
+  assertEq(
+    found,
+    'row does not match the requested type: column "v": expected array at $[0] (row 1)',
+  );
+  db.close();
+}
+
+export async function test_floats_that_are_no_number() {
+  const url = pgUrl();
+  if (url == null) {
+    return;
+  }
+  const db = await connect(url);
+  const row: Floats | null = await db.selectOne(
+    "SELECT '{NaN,Infinity,1.5}'::float8[] AS v, '-Infinity'::float4 AS low, 'NaN'::float8 AS none",
+  );
+  assertEq(
+    row == null ? "no row" : `${row.v.join()} ${row.low} ${row.none}`,
+    "NaN,Infinity,1.5 -Infinity NaN",
+  );
+  db.close();
+}
+
+export async function test_half_floats_and_words() {
+  const url = pgUrl();
+  if (url == null) {
+    return;
+  }
+  const db = await connect(url);
+  const row: Halves | null = await db.selectOne(
+    "SELECT 1.5::float8 AS v, ARRAY[0.5]::float4[] AS w, 'infinity'::timestamptz AS end",
+  );
+  assertEq(row == null ? "no row" : `${row.v} ${row.w.join()} ${row.end}`, "1.5 0.5 infinity");
+  db.close();
+}

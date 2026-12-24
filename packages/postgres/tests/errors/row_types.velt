@@ -1,0 +1,16 @@
+// Row types no row can be read into: the error is at the call that asks for them.
+import { connect } from "../../src/lib";
+
+type Anything = { v: any };
+type Nested = { v: { at: Date }[] };
+
+class Hidden {
+  private v: i64 = 0;
+}
+
+async function main() {
+  const db = await connect("");
+  await db.select<Anything>("SELECT 1 AS v");
+  await db.select<Nested>("SELECT 1 AS v");
+  await db.select<Hidden>("SELECT 1 AS v");
+}

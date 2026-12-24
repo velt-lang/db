@@ -1,7 +1,7 @@
-// Parameters on their own, no server: `Bind` as `writeParams` and JSON text make it. Ported from the
+// Parameters on their own, no server: `Bind` as `bindValues` and JSON text make it. Ported from the
 // Rust crate's unit tests.
 import { hexEncode } from "velt/encoding";
-import { writeParams } from "velt/db";
+import { bindValues } from "../src/rows/generated";
 import { Encoder } from "../src/encoder";
 import { Out } from "../src/frontend";
 import { JsonParams } from "../src/json_params";
@@ -38,7 +38,7 @@ function encoderFor(sql: string, oids: i64[], names: string[] | null): Encoder {
 // The values part of what `P` makes of `Bind`: per parameter its format code and bytes as hex.
 function bound<P>(oids: i64[], params: P, names: string[] | null = null): string {
   const e = encoderFor("q", oids, names);
-  assert(writeParams<P, Encoder>(e, params), "they go value by value");
+  assert(bindValues<P>(e, params), "they go value by value");
   if (!e.endSet()) {
     const p = e.problem;
     return p == null ? "a miss" : p.message;
@@ -168,8 +168,30 @@ export function test_json_text_binds_the_same() {
 export function test_a_statement_not_prepared_writes_nothing() {
   const e = encoderFor("other", [INT4], null);
   e.start("not this one");
-  assert(writeParams<i64[], Encoder>(e, [1]), "the values went");
+  assert(bindValues<i64[]>(e, [1]), "the values went");
   assert(!e.endSet(), "nothing to send");
   assert(e.missed, "a miss");
   assertEq(e.out.len, 0);
+}
+
+class Word {
+  a?: string = "1";
+}
+
+class Loud extends Word {
+  toJSON(): { a: string } {
+    return { a: "loud" };
+  }
+}
+
+export function test_an_instance_of_a_subclass_goes_as_json() {
+  // Value by value it would go as the class it is declared as, without what the subclass adds.
+  const w: Word = new Loud();
+  const e = encoderFor("q", [TEXT], ["a"]);
+  assert(!bindValues<Word>(e, w), "it doesn't go value by value");
+  assertEq(boundJson([TEXT], JSON.stringify(w), ["a"]), "b:6c6f7564");
+}
+
+export function test_a_half_float_keeps_its_fraction() {
+  assertEq(bound([FLOAT8], [1.5 as f16]), "b:3ff8000000000000");
 }

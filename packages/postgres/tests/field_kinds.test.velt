@@ -1,0 +1,28 @@
+// What every kind of field makes of every kind of value, against the recorded table beside this file
+// (how to write it again: tests/support/print_cells.velt). Needs VELT_TEST_PG_URL.
+import { readFileSync } from "velt/fs";
+import { fieldKinds } from "./support/field_kinds";
+import { pgUrl } from "./support/pg";
+
+// The lines that differ, each as recorded and as found.
+function differences(recorded: string, found: string[]): string[] {
+  const lines = recorded.trimEnd().split("\n");
+  const out: string[] = [];
+  if (lines.length != found.length) {
+    out.push(`${lines.length} lines recorded, ${found.length} found`);
+  }
+  for (let i = 0; i < lines.length && i < found.length; i++) {
+    if (lines[i] != found[i]) {
+      out.push(`recorded ${lines[i]} | found ${found[i]}`);
+    }
+  }
+  return out;
+}
+
+export async function test_every_kind_of_field() {
+  const url = pgUrl();
+  if (url == null) {
+    return;
+  }
+  assertEq(differences(readFileSync("tests/field_kinds.out"), await fieldKinds(url)), []);
+}

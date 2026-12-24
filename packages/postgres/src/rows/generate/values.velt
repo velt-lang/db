@@ -1,0 +1,221 @@
+// postgres (internal): the code the generator of rows (rows/generate/rows.velt) writes for one value:
+// column `c`, of kind `k`, read as a type, and an array's elements each as theirs.
+
+import { Model, Output, Type } from "velt/generate";
+import { isBytes, isFloat, isScalar, Nest, nestOf, wordsOf } from "./fields";
+
+// Can JSON text give a `t`, one of the types `leaf` reads? Not a `Date`, and not a half float.
+function inJson(t: Type): bool {
+  return t.kind != "date" && t.repr != "f16" && t.repr != "bf16";
+}
+
+/** The expressions that read one value: a column's, or those of an array's current element. */
+struct Getters {
+  kind: string;
+  bool: string;
+  int: string;
+  float: string;
+  text: string;
+  bytes: string;
+  instant: string;
+}
+
+/** Writes the code that reads values (see the module header). */
+export class Values {
+  out: Output;
+  model: Model;
+  /** The expression of the `Input` read from. */
+  src: string;
+
+  constructor(out: Output, model: Model, src: string) {
+    this.out = out;
+    this.model = model;
+    this.src = src;
+  }
+
+  /**
+   * The code that reads column `c`, of kind `k`, as a `type` and sets `into` to it. `nothing` is what
+   * a JSON `null` gives, "" for none; `name` and `row` are the expressions a message names them by.
+   */
+  column(type: Type, nothing: string, into: string, name: string, row: string): void {
+    const out = this.out;
+    const src = this.src;
+    const t = out.typeName(type.id);
+    const json =
+      nothing.length == 0
+        ? `${into} = jsonCell<${t}>(${src}, c, k, ${name}, ${row});`
+        : `const j = jsonCell<(${t}) | null>(${src}, c, k, ${name}, ${row}); if (j != null) { ${into} = j; } else { ${into} = ${nothing}; }`;
+    const wrong = (expected: string): string => {
+      const what = out.literal(expected);
+      return `throw wrongCell(${name}, ${what}, ${row});`;
+    };
+    const set = (x: string): string => `${into} = ${x};`;
+    const nest = nestOf(out, this.model, type);
+    if (nest != null) {
+      this.array(nest, set, name, row, inJson(nest.element) ? json : wrong("array"));
+      return;
+    }
+    const get: Getters = {
+      kind: "k",
+      bool: `${src}.bool(c)`,
+      int: `${src}.int(c)`,
+      float: `${src}.float(c)`,
+      text: `${src}.text(c)`,
+      bytes: `${src}.bytes(c)`,
+      instant: `instantAt(${src}, c)`,
+    };
+    // A document may be any of these as well.
+    const orJson = (
+      expected: string,
+    ): string => `if (k == K_JSON) { ${json} } else { ${wrong(expected)} }`;
+    if (!inJson(type)) {
+      this.leaf(type, get, set, wrong);
+    } else if (isBytes(this.model, type)) {
+      this.leaf(
+        type,
+        get,
+        set,
+        (e: string): string => `if (k == K_JSON || k == K_ARRAY) { ${json} } else { ${wrong(e)} }`,
+      );
+    } else if (isScalar(type) || wordsOf(out, this.model, type).length > 0) {
+      this.leaf(type, get, set, orJson);
+    } else {
+      out.line(json);
+    }
+  }
+
+  // The code that reads one value as `type`, a leaf: `set(x)` is the statement that takes it, and
+  // `miss(expected)` the one for a value that isn't one.
+  private leaf(
+    type: Type,
+    get: Getters,
+    set: (x: string) => string,
+    miss: (expected: string) => string,
+  ): void {
+    const out = this.out;
+    const k = get.kind;
+    if (type.kind == "number" && (isFloat(type))) {
+      const as = type.repr == "f64" ? "" : ` as ${type.repr}`;
+      out.line(`if (${k} == K_REAL) { ${set(`${get.float}${as}`)} }`);
+      out.line(`else if (${k} == K_INTEGER) { ${set(`${get.int} as ${type.repr}`)} }`);
+      out.line(`else { ${miss("number")} }`);
+    } else if (type.kind == "number") {
+      // An integer, also out of a float that is one exactly; one out of range doesn't fit.
+      out.line(`let n: i64 = 0;`);
+      out.line(`let ok = ${k} == K_INTEGER;`);
+      out.line(`if (ok) { n = ${get.int}; }`);
+      out.line(`else if (${k} == K_REAL) {`);
+      out.line(`const r = ${get.float};`);
+      out.line(`if (exactInteger(r)) { n = r as i64; ok = true; }`);
+      out.line(`}`);
+      const range = inRange(type.repr);
+      const value = type.repr == "i64" ? "n" : `n as ${type.repr}`;
+      out.line(`if (ok${range.length > 0 ? ` && ${range}` : ""}) { ${set(value)} }`);
+      out.line(`else { ${miss(type.repr)} }`);
+    } else if (type.kind == "boolean") {
+      out.line(`if (${k} == K_BOOL) { ${set(get.bool)} } else { ${miss("boolean")} }`);
+    } else if (type.kind == "string") {
+      const text = `${k} == K_TEXT || ${k} == K_INSTANT`;
+      out.line(`if (${text}) { ${set(get.text)} } else { ${miss("string")} }`);
+    } else if (type.kind == "date") {
+      out.line(`const d = ${k} == K_INSTANT ? ${get.instant} : null;`);
+      out.line(`if (d != null) { ${set("d")} } else { ${miss("Date")} }`);
+    } else if (isBytes(this.model, type)) {
+      out.line(`if (${k} == K_BYTES) { ${set(get.bytes)} } else { ${miss("bytes")} }`);
+    } else {
+      const words = wordsOf(out, this.model, type);
+      const all = words.map((w) => w.source);
+      const expected = words.length == 1 ? all[0] : `one of ${all.join(", ")}`;
+      out.line(`const s = ${k} == K_TEXT || ${k} == K_INSTANT ? ${get.text} : null;`);
+      out.line(`switch (s) {`);
+      for (const w of words) {
+        out.line(`case ${w.source}: { ${set(w.value)} break; }`);
+      }
+      out.line(`default: { ${miss(expected)} }`);
+      out.line(`}`);
+    }
+  }
+
+  // The code that reads column `c` as an array element by element, or does `otherwise` for one that
+  // can't be read that way.
+  private array(
+    nest: Nest,
+    set: (x: string) => string,
+    name: string,
+    row: string,
+    otherwise: string,
+  ): void {
+    const out = this.out;
+    const src = this.src;
+    const element = out.typeName(nest.element.id);
+    const depth = nest.depth;
+    out.line(`const a = k == K_ARRAY ? arrayAt(${src}, c) : null;`);
+    out.line(`if (a != null && a.fits(${depth})) {`);
+    // Where a message's element is: `[0][2]`.
+    let path = "";
+    let type = nest.nullable ? `(${element} | null)` : `(${element})`;
+    for (let d: i64 = 0; d < depth; d++) {
+      let brackets = "";
+      for (let i = d; i < depth; i++) {
+        brackets += "[]";
+      }
+      out.line(`const a${d}: ${type}${brackets} = [];`);
+      out.line(`for (let i${d}: i64 = 0; i${d} < a.size(${d}); i${d}++) {`);
+      path += `[\${i${d}}]`;
+    }
+    const last = depth - 1;
+    const push = (x: string): string => `a${last}.push(${x});`;
+    out.line(`const e = nextElement(${src}, c, a);`);
+    if (nest.nullable) {
+      out.line(`if (e == K_NULL) { ${push("null")} } else {`);
+    }
+    const get: Getters = {
+      kind: "e",
+      bool: "a.bool()",
+      int: "a.int()",
+      float: "a.float()",
+      text: `elementText(${src}, c, a)`,
+      bytes: "a.bytes()",
+      instant: "a.instant()",
+    };
+    this.leaf(nest.element, get, push, (expected: string): string => {
+      // In a template, for the path's indices.
+      const what = expected.replaceAll("\\", "\\\\").replaceAll("`", "\\`").replaceAll("$", "\\$");
+      return `throw wrongCell(${name}, \`${what} at \\$${path}\`, ${row});`;
+    });
+    if (nest.nullable) {
+      out.line(`}`);
+    }
+    for (let d = last; d >= 0; d--) {
+      out.line(`}`);
+      if (d > 0) {
+        out.line(`a${d - 1}.push(a${d});`);
+      }
+    }
+    out.line(set("a0"));
+    out.line(`} else { ${otherwise} }`);
+  }
+}
+
+// The condition under which the `i64` `n` is in the range of integer type `repr`, "" for always.
+function inRange(repr: string): string {
+  switch (repr) {
+    case "i8":
+      return "n >= -128 && n <= 127";
+    case "i16":
+      return "n >= -32768 && n <= 32767";
+    case "i32":
+      return "n >= -2147483648 && n <= 2147483647";
+    case "u8":
+      return "n >= 0 && n <= 255";
+    case "u16":
+      return "n >= 0 && n <= 65535";
+    case "u32":
+      return "n >= 0 && n <= 4294967295";
+    case "u64":
+    case "usize":
+      return "n >= 0";
+    default:
+      return "";
+  }
+}

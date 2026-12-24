@@ -1,0 +1,115 @@
+// Shared by the row tests: one row type per kind of field.
+import { connect } from "../../src/lib";
+import { outcomes } from "./cells";
+
+enum Size {
+  Small = "a",
+  Large = "b",
+}
+
+enum Level {
+  One = 1,
+  Two = 2,
+}
+
+class City {
+  city: string = "";
+}
+
+class Holder {
+  v: i64 = 7;
+  extra: string | null = null;
+}
+
+type I64 = { v: i64 };
+type U8 = { v: u8 };
+type F64 = { v: f64 };
+type F32 = { v: f32 };
+type Bool = { v: bool };
+type Text = { v: string };
+type Bytes = { v: u8[] };
+type NullI64 = { v: i64 | null };
+type NullF64 = { v: f64 | null };
+type NullText = { v: string | null };
+type NullBytes = { v: u8[] | null };
+type OptI64 = { v?: i64 };
+type OptText = { v?: string };
+type OptNull = { v?: i64 | null };
+type StringEnum = { v: Size };
+type NumberEnum = { v: Level };
+type Words = { v: "a" | "b" };
+type NullWords = { v: "a" | "b" | null };
+type Numbers = { v: 1 | 2 };
+type Ints = { v: i64[] };
+type NullInts = { v: i64[] | null };
+type IntsOrNull = { v: (i64 | null)[] };
+type OptInts = { v?: i64[] };
+type Matrix = { v: i64[][] };
+type Floats = { v: f64[] };
+type Flags = { v: bool[] };
+type Texts = { v: string[] };
+type TextsOrNull = { v: (string | null)[] };
+type Blobs = { v: u8[][] };
+type Sizes = { v: Size[] };
+type Cities = { v: { city: string }[] };
+type Pair = { v: [i64, i64] };
+type Nested = { v: { city: string } };
+type NullNested = { v: { city: string } | null };
+type OptNested = { v?: { city: string } };
+type Class = { v: City };
+type Mixed = { v: string | i64 };
+type Names = { v: Record<string, string> };
+
+/** What each kind of field makes of each kind of value. */
+export async function fieldKinds(url: string): Promise<string[]> {
+  const db = await connect(url);
+  const all: string[][] = [
+    await outcomes<I64>(db, "i64", (r) => JSON.stringify(r)),
+    await outcomes<U8>(db, "u8", (r) => JSON.stringify(r)),
+    await outcomes<F64>(db, "f64", (r) => `${r.v}`),
+    await outcomes<F32>(db, "f32", (r) => `${r.v}`),
+    await outcomes<Bool>(db, "bool", (r) => JSON.stringify(r)),
+    await outcomes<Text>(db, "string", (r) => JSON.stringify(r)),
+    await outcomes<Bytes>(db, "u8[]", (r) => JSON.stringify(r)),
+    await outcomes<NullI64>(db, "i64 | null", (r) => JSON.stringify(r)),
+    await outcomes<NullF64>(db, "f64 | null", (r) => `${r.v}`),
+    await outcomes<NullText>(db, "string | null", (r) => JSON.stringify(r)),
+    await outcomes<NullBytes>(db, "u8[] | null", (r) => JSON.stringify(r)),
+    await outcomes<OptI64>(db, "v?: i64", (r) => `${"v" in r} ${JSON.stringify(r)}`),
+    await outcomes<OptText>(db, "v?: string", (r) => `${"v" in r} ${JSON.stringify(r)}`),
+    await outcomes<OptNull>(db, "v?: i64 | null", (r) => `${"v" in r} ${JSON.stringify(r)}`),
+    await outcomes<StringEnum>(db, "string enum", (r) => JSON.stringify(r)),
+    await outcomes<NumberEnum>(db, "number enum", (r) => JSON.stringify(r)),
+    await outcomes<Words>(db, `"a" | "b"`, (r) => JSON.stringify(r)),
+    await outcomes<NullWords>(db, `"a" | "b" | null`, (r) => JSON.stringify(r)),
+    await outcomes<Numbers>(db, "1 | 2", (r) => JSON.stringify(r)),
+    await outcomes<Ints>(db, "i64[]", (r) => JSON.stringify(r)),
+    await outcomes<NullInts>(db, "i64[] | null", (r) => JSON.stringify(r)),
+    await outcomes<IntsOrNull>(db, "(i64 | null)[]", (r) => JSON.stringify(r)),
+    await outcomes<OptInts>(db, "v?: i64[]", (r) => `${"v" in r} ${JSON.stringify(r)}`),
+    await outcomes<Matrix>(db, "i64[][]", (r) => JSON.stringify(r)),
+    await outcomes<Floats>(db, "f64[]", (r) => r.v.map((x) => `${x}`).join()),
+    await outcomes<Flags>(db, "bool[]", (r) => JSON.stringify(r)),
+    await outcomes<Texts>(db, "string[]", (r) => JSON.stringify(r)),
+    await outcomes<TextsOrNull>(db, "(string | null)[]", (r) => JSON.stringify(r)),
+    await outcomes<Blobs>(db, "u8[][]", (r) => JSON.stringify(r)),
+    await outcomes<Sizes>(db, "string enum[]", (r) => JSON.stringify(r)),
+    await outcomes<Cities>(db, "{ city }[]", (r) => JSON.stringify(r)),
+    await outcomes<Pair>(db, "[i64, i64]", (r) => JSON.stringify(r)),
+    await outcomes<Nested>(db, "{ city }", (r) => JSON.stringify(r)),
+    await outcomes<NullNested>(db, "{ city } | null", (r) => JSON.stringify(r)),
+    await outcomes<OptNested>(db, "v?: { city }", (r) => `${"v" in r} ${JSON.stringify(r)}`),
+    await outcomes<Class>(db, "class City", (r) => JSON.stringify(r)),
+    await outcomes<Mixed>(db, "string | i64", (r) => JSON.stringify(r)),
+    await outcomes<Names>(db, "Record<string, string>", (r) => JSON.stringify(r)),
+    await outcomes<Holder>(db, "class with defaults", (r) => JSON.stringify(r)),
+  ];
+  await db.close();
+  const out: string[] = [];
+  for (const lines of all) {
+    for (const l of lines) {
+      out.push(l);
+    }
+  }
+  return out;
+}

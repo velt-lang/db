@@ -1,0 +1,11 @@
+// Prints what every kind of field makes of every kind of value: the lines of
+// tests/field_kinds.out, which tests/field_kinds.test.velt compares with. Needs VELT_TEST_PG_URL.
+//
+//   velt run tests/support/print_cells.velt > tests/field_kinds.out
+import { fieldKinds } from "./field_kinds";
+import { pgUrl } from "./pg";
+
+const url = pgUrl();
+if (url != null) {
+  console.log((await fieldKinds(url)).join("\n"));
+}

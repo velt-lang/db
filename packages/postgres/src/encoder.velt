@@ -1,11 +1,11 @@
-// postgres (internal): `Encoder`, a request's `Bind` messages, written as `writeParams` hands over the
+// postgres (internal): `Encoder`, a request's `Bind` messages, written as `bindValues`
+// (rows/generated.velt) or `JsonParams` (json_params.velt) hands over the
 // values, each encoded right away for the type the server inferred: integers range-checked, floats,
 // `bool`, text types, `bytea` and JSON in binary. A string for any other type goes in PostgreSQL's
 // text format and the server parses it. Anything else is a clear `EINVAL`. The first value (or
 // `object()`) says whether they bind by name, which finds the statement; on a miss nothing is
 // written, and the caller prepares it and starts over.
 
-import { ParamSink } from "velt/db";
 import { Failure, invalid } from "./failure";
 import { floatInBinary, textInBinary } from "./binary_values";
 import { Out } from "./frontend";
@@ -27,7 +27,7 @@ import { StatementCache } from "./statement_cache";
 const TWO_63: f64 = 9223372036854775808.0;
 
 /** Writes a request's `Bind` messages (see the module header). */
-export class Encoder implements ParamSink {
+export class Encoder {
   out: Out;
   /** `none` until the first value finds it. */
   statement: shared<Prepared>;
@@ -172,7 +172,7 @@ export class Encoder implements ParamSink {
     return true;
   }
 
-  // --- ParamSink ---
+  // --- The values ---
 
   object(): void {
     if (!this.first(true) || this.problem != null) {

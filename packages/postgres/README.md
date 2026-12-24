@@ -48,18 +48,19 @@ The full guide: https://veltlang.com/docs/packages/postgres/.
   `JSON.stringify(doc)`). A string for any other type (`uuid`, `date`, `timestamptz`,
   `numeric`, arrays such as `"{1,2}"`, enums) is parsed by the server. Array elements share
   one type, so mixed positional values are either an object or all strings.
-- **Rows** are decoded with `JSON.parse<T>`, so a column fills the field with the same name
-  (rename with `AS`):
+- **Rows**: a column fills the field with the same name (rename with `AS`), read straight from
+  the reply:
 
   | PostgreSQL | Velt field |
   |---|---|
   | `int2`, `int4`, `int8`, `oid` | integer types (exact for all of i64), `f64` |
-  | `float4`, `float8` | `f64` (NaN and ±Infinity become `null`) |
+  | `float4`, `float8` | `f64`, with NaN and ±Infinity; integer types when it is one exactly |
   | `numeric` | `string` with its exact digits (`"12.50"`); cast `::float8` for a number |
   | `bool` | `bool` |
-  | `text`, `varchar`, `char(n)`, `name`, `citext`, enums, `uuid` | `string` |
+  | `text`, `varchar`, `char(n)`, `name`, `citext`, enums, `uuid` | `string`, a string enum, a union of string literals |
   | `date`, `time`, `timestamp` | ISO 8601 `string` (`"2024-02-29"`, `"13:45:00"`, `"2024-02-29T13:45:00.5"`) |
   | `timestamptz` | ISO 8601 in UTC (`"2024-02-29T11:45:00.500Z"`) |
+  | `timestamp`, `timestamptz` | also `Date`, to the millisecond; a `timestamp` is taken as UTC, and `infinity` is no `Date` |
   | `interval` | PostgreSQL's text form `string` (`"1 year 2 mons 3 days 04:05:06.5"`) |
   | `money` | exact amount `string` (`"-1234.50"`, no currency symbol or grouping) |
   | `inet`, `cidr`, `macaddr`, `macaddr8` | PostgreSQL's text form `string` (`"10.0.0.1"`, `"10.0.0.0/8"`) |
@@ -67,7 +68,10 @@ The full guide: https://veltlang.com/docs/packages/postgres/.
   | `bytea` | `u8[]` |
   | arrays of the above | `T[]`, `T[][]` (NULL elements need `(T \| null)[]`) |
   | domains | as their base type |
-  | NULL | `T \| null` |
+  | NULL | `T \| null`; a field `a?: T` is left out |
+
+  A row that doesn't fit `T` throws `EMISMATCH`, and the message names the column:
+  `column "id": expected i64 (row 0)`.
 
   Other types (ranges, composites, geometric types, …) throw `ENOTSUP`; cast them, for
   example `d::text`. Fractions of a second use 3 digits for whole milliseconds, 6
@@ -223,11 +227,12 @@ reads its own reply.
   `copy_writer.velt`, `errors.velt`: the public types.
 - The connection: `line.velt` (the state behind its lock) and `sent.velt`, `failure.velt`, `failure_log.velt`,
   `connection.velt` (requests), `ops.velt` (what `Client` and `Pool` share), `builder.velt`,
-  `encoder.velt` and `binary_values.velt` (a request's bytes), `input.velt`, `read_buffer.velt` and `reply.velt` (a reply, and
-  rows through velt/db's `readRows`), `drain.velt` (after a task went away), `startup.velt`,
+  `encoder.velt` and `binary_values.velt` (a request's bytes), `input.velt`, `read_buffer.velt` and `reply.velt` (a reply), `drain.velt` (after a task went away), `startup.velt`,
   `socket.velt`, `upgraded_tls.velt` (TLS after `SSLRequest`, checked as the mode says), `transport.velt` and `tls_read.velt` (the stream
   under it), `config.velt`, `describe.velt`, `prepared.velt`
   and `statement_cache.velt` (statements), `copy_state.velt`.
+- `src/rows/`: rows read into types and parameters encoded from them, by code generated for each type at
+  compile time (`src/rows/generate/`).
 - The pool: `pool_state.velt` (the state behind its lock), `grant.velt`, `taken.velt`,
   `waiting_for_pool.velt`, `waiter_line.velt` and `waiter.velt` (the tasks in line), `opening.velt`, `lent.velt`, `pool_options.velt`.
 - The protocol: `frontend.velt`, `backend.velt`, `scram.velt`, `md5.velt`, `placeholders.velt`,
@@ -243,5 +248,5 @@ reads its own reply.
   repository's `scripts/services.sh start` starts a server; it sets
   only `VELT_TEST_PG_URL`.
 
-`src/` uses only public std APIs: velt/db (`readRows`, `writeParams`), velt/net, velt/crypto
-and the other std modules.
+`src/` uses only public std APIs: velt/net, velt/crypto, at compile time velt/generate, and other std
+modules.
