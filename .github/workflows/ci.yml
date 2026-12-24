@@ -1,0 +1,135 @@
+# Every pull request and every push to main: scripts/check.sh in debug (with the leak check) and with
+# --release. Linux has PostgreSQL and Redis and runs every test; Windows and macOS run sqlite in
+# full, and of postgres and redis the tests that need no server. Branch protection needs only the
+# job `ci`.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run of the one before; every push to main keeps its own.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  # The compiler: this commit of velt-lang/velt, built by the first run that needs it and cached for
+  # each OS. It is the oldest one the packages work with (README.md): change both together. Once
+  # 0.7.0 is released, a release can take its place, except for the leak check, which needs a debug
+  # build.
+  VELT_COMMIT: 15aca88c98c1971137c0e5a30040b9141f21b517
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # What a cargo-built `velt` needs to run: its support archive beside it, and std in the first
+      # directory above it with a Cargo.toml. And the zig velt pins, which compiles SQLite's C
+      # sources and the release builds.
+      - name: the compiler, from the cache
+        id: velt
+        uses: actions/cache/restore@v6
+        with:
+          path: &velt-files |
+            velt/Cargo.toml
+            velt/std
+            velt/share
+            velt/target/debug/velt
+            velt/target/debug/velt.exe
+            velt/target/debug/libvelt_support.a
+            velt/target/debug/velt_support.lib
+            velt/.zig
+          key: velt-${{ env.VELT_COMMIT }}-${{ runner.os }}-${{ runner.arch }}
+      - name: velt's sources
+        if: steps.velt.outputs.cache-hit != 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: velt-lang/velt
+          ref: ${{ env.VELT_COMMIT }}
+          path: velt
+          persist-credentials: false
+      - name: build velt and its support archive
+        if: steps.velt.outputs.cache-hit != 'true'
+        working-directory: velt
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          rustup toolchain install
+          cargo build --locked -p veltc -p velt_support
+          scripts/fetch-zig.sh "$PWD/.zig"
+      # Before the checks, so that a run whose checks fail leaves the compiler to the next one.
+      - name: keep the compiler
+        if: steps.velt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: *velt-files
+          key: ${{ steps.velt.outputs.cache-primary-key }}
+      - name: VELT and VELT_ZIG
+        run: |
+          here=$(pwd -W 2>/dev/null || pwd)
+          exe=
+          if [ "$RUNNER_OS" = Windows ]; then exe=.exe; fi
+          zig=$(echo velt/.zig/cache/zig/*/zig-*/zig$exe)
+          "$zig" version
+          "velt/target/debug/velt$exe" --version
+          echo "VELT=$here/velt/target/debug/velt$exe" >> "$GITHUB_ENV"
+          echo "VELT_ZIG=$here/$zig" >> "$GITHUB_ENV"
+
+      - name: PostgreSQL and Redis
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q postgresql redis-server
+          ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1 >> "$GITHUB_PATH"
+      - name: the servers
+        if: runner.os == 'Linux'
+        run: scripts/services.sh start
+      - name: no servers
+        if: runner.os != 'Linux'
+        run: echo "VELT_DB_NO_SERVERS=1" >> "$GITHUB_ENV"
+
+      - name: scripts/check.sh, debug builds
+        env:
+          VELT_DB_LEAKS: "1"
+        run: scripts/check.sh
+      - name: scripts/check.sh, release builds
+        if: ${{ !cancelled() && env.VELT != '' }}
+        run: scripts/check.sh --release
+      - name: the servers' logs
+        if: ${{ failure() && runner.os == 'Linux' }}
+        run: tail -n 100 target/services/*.log
+
+  # The one name branch protection requires. It reports whatever happens to the others: a job that
+  # is skipped because one it needs failed would count as passed.
+  ci:
+    if: always()
+    needs: [check]
+    runs-on: ubuntu-latest
+    steps:
+      - name: every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do
+            [ "$result" = success ] || exit 1
+          done
