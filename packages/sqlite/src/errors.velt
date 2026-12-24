@@ -1,5 +1,5 @@
-// sqlite (internal): `SqliteError`, the package's one error class (the driver's and the engine's),
-// and the names of SQLite's result codes.
+// sqlite (internal): `SqliteError`, the package's one error class, and the names of
+// SQLite's result codes.
 
 /** SQLite's `SQLITE_MISMATCH`: a row that does not decode into the requested type. */
 export const SQLITE_MISMATCH: i32 = 20;

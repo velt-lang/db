@@ -5,7 +5,7 @@ Database clients for [Velt](https://github.com/velt-lang/velt), written in Velt.
 | Package | What it is | Native code |
 |---|---|---|
 | [`postgres`](packages/postgres/README.md) | A PostgreSQL client: connections, a pool, transactions, `COPY`, batches | none |
-| [`sqlite`](packages/sqlite/README.md) | The real SQLite engine, embedded, and a SQLite engine written in Velt | SQLite's C sources |
+| [`sqlite`](packages/sqlite/README.md) | A SQLite client: SQLite itself, embedded in the program | SQLite's C sources |
 | [`redis`](packages/redis/README.md) | A Redis client: commands, pipelines, transactions, pub/sub | none |
 
 Each package stands on its own: a program depends on the ones it uses, and each has its own

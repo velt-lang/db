@@ -1,9 +1,7 @@
 # sqlite
 
-`import { open, Database, Statement, SqliteError } from "sqlite"`. The real SQLite engine,
-called through `declare c` from plain Velt, with an API close to better-sqlite3. The package also
-holds a SQLite engine written in Velt, `sqlite/engine`, which reads databases
-([docs/engine.md](docs/engine.md)).
+`import { open, Database, Statement, SqliteError } from "sqlite"`. SQLite itself,
+called through `declare c` from plain Velt, with an API close to better-sqlite3.
 
 ```ts ignore
 // package.velt
@@ -18,7 +16,7 @@ dependencies: {
 },
 ```
 
-The package binds the real SQLite engine through `declare c` (`src/sqlite3.velt`): list it in
+The package binds SQLite through `declare c` (`src/sqlite3.velt`): list it in
 `allowNative`. SQLite 3.53.2's amalgamation is in `native/` (`sqlite3.c` and `sqlite3.h` as
 released; the version and checksums are in `package.velt`), built with the package by the pinned
 zig, with the compile options of rusqlite's bundled build: FTS3/FTS5, R-Tree, STAT4, DBSTAT,
@@ -120,8 +118,6 @@ can't be used there).
   `declare c`s, with `src/connection.velt` (the handle and its gate), `src/book.velt` (its statement cache),
   `src/info.velt` (what the cache remembers of a statement), `src/compiled.velt` (a stepped statement
   as a `RowSource`) and `src/binder.velt` (a `ParamSink`).
-- `src/engine/`: the SQLite engine in Velt ([docs/engine.md](docs/engine.md); the design is
-  [sqlite-engine.md](../../docs/design/sqlite-engine.md)).
 - `native/`: SQLite's amalgamation, unchanged; to update it, replace both files with a release's,
   update the version and checksums in `package.velt`, and run `velt native headers`.
 - `tests/`: `velt test` in this directory runs them (`scripts/check.sh` runs every package's).

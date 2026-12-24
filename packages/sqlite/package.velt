@@ -3,7 +3,7 @@ import type { Package } from "velt/package";
 export const pkg: Package = {
   name: "sqlite",
   version: "0.2.0",
-  description: "Embedded SQLite through declare c, and a SQLite engine written in Velt",
+  description: "Embedded SQLite through declare c",
   native: {
     c: {
       // memcpy, which copies a text cell into the row's scratch (src/compiled.velt).
