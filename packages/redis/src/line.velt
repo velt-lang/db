@@ -19,6 +19,11 @@ export const SENT: u8 = 0;
 export const CLOSED: u8 = 1;
 export const WAITS: u8 = 2;
 export const WAITS_AND_RECONNECTS: u8 = 3;
+export const WAITS_AND_RELEASES: u8 = 4;
+
+// Gathering starts once this many requests are answered by what one read brought, and ends with a
+// write of fewer than half as many: for a few requests, a write each is as fast.
+const GATHER_FROM: i64 = 5;
 
 // How many channels a client keeps for commands to wait on, instead of making one per command.
 const MAX_FREE: usize = 64;
@@ -62,6 +67,11 @@ export class Line {
   private slots: Slot[] = [];
   private head: usize = 0;
   private waiting: Waiting[] = [];
+  // While `gathers` (`pop` sets it): the requests to go out in one write at `release`.
+  private gathers: bool = false;
+  private gathered: Waiting[] = [];
+  // The requests answered by what the reader's last read brought.
+  private answered: i64 = 0;
   // Channels no command is waiting on. Each carries one outcome per use, so reuse is safe; a
   // command that stops waiting never gives its channel back.
   private free: Channel<Outcome>[] = [];
@@ -90,6 +100,10 @@ export class Line {
       return CLOSED;
     }
     const s = this.stream;
+    if (s != null && this.gathers) {
+      this.gathered.push({ payload: payload, want: want, kind: kind, done: done });
+      return this.gathered.length == 1 ? WAITS_AND_RELEASES : WAITS;
+    }
     if (s != null && this.write(s, payload, want, kind, done)) {
       return SENT;
     }
@@ -130,10 +144,18 @@ export class Line {
    * A reply arrived, and no request is holding the reader: the request it belongs to. One that
    * takes this one reply is answered by it and leaves the line now, in this one lock; another stays
    * until `finish`, so that `close()` knows replies are still to come.
+   *
+   * Once one read answered `GATHER_FROM` requests, new ones are gathered: a socket sends what a
+   * task queued as soon as that task waits, so the tasks these replies wake would make a system
+   * call each. The first request gathered has a task `release` them, after the tasks ready by then.
    */
   pop(): Popped {
     if (this.head >= this.slots.length) {
       return { slot: null, last: false };
+    }
+    this.answered++;
+    if (this.answered == GATHER_FROM) {
+      this.gathers = true;
     }
     const slot = this.slots[this.head];
     return { slot: slot, last: slot.kind == ONE && this.finish() };
@@ -145,13 +167,33 @@ export class Line {
     if (this.head == this.slots.length) {
       this.slots.length = 0;
       this.head = 0;
-      return this.closed;
+      return this.closed && this.gathered.length == 0;
     }
     if (this.head >= COMPACT_FROM && this.head * 2 >= this.slots.length) {
       this.slots = this.slots.slice(this.head as i64);
       this.head = 0;
     }
     return false;
+  }
+
+  /** The reader waits for more. */
+  readerWaits() {
+    this.answered = 0;
+  }
+
+  /** Queues the gathered requests on the socket, for one write. */
+  release() {
+    const gathered = this.gathered;
+    if ((gathered.length as i64) * 2 < GATHER_FROM) {
+      this.gathers = false;
+    }
+    this.gathered = [];
+    const s = this.stream;
+    for (const w of gathered) {
+      if (s == null || !this.write(s, w.payload, w.want, w.kind, w.done)) {
+        this.waiting.push(w);
+      }
+    }
   }
 
   /** How long the line's array is, answered slots included. */
@@ -165,6 +207,10 @@ export class Line {
     this.slots = [];
     this.head = 0;
     this.stream = null;
+    // Never written, so they go to the next connection.
+    this.release();
+    this.gathers = false;
+    this.answered = 0;
     const reconnects = this.waiting.length > 0 && !this.reconnecting;
     if (reconnects) {
       this.reconnecting = true;
@@ -205,7 +251,7 @@ export class Line {
       done.close();
     }
     this.free = [];
-    return this.head < this.slots.length ? null : this.stream;
+    return this.head < this.slots.length || this.gathered.length > 0 ? null : this.stream;
   }
 
   get isClosed(): bool {

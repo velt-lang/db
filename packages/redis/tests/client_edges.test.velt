@@ -3,7 +3,7 @@
 // routing. Ported from the Rust crate's unit tests, plus what the crate's tests left to Redis.
 import { connect, psubscribe, RedisError, RedisReply, subscribe } from "../src/lib";
 import { transaction } from "../src/reader";
-import { Line } from "../src/line";
+import { Line, SENT, WAITS, WAITS_AND_RELEASES } from "../src/line";
 import { ReadBuffer } from "../src/read_buffer";
 import { Parser } from "../src/resp";
 import { BATCH, ONE } from "../src/slot";
@@ -256,6 +256,7 @@ export async function test_the_line_does_not_grow_while_it_never_empties() {
     line.submit("x", i + 1, ONE);
     // Each request comes out once and in order, also when the array is compacted.
     assertEq(line.pop().slot?.want, i);
+    line.readerWaits();
     assert(line.allocated <= 64, `the line's array holds ${line.allocated}`);
   }
   a.close();
@@ -277,6 +278,84 @@ export function test_a_batch_stays_in_line_until_it_is_finished() {
   const last = line.pop();
   assertEq(last.slot?.want, 1);
   assert(last.last, "the closed client's last reply");
+  a.close();
+  b.close();
+}
+
+// A line with `n` requests written and answered by one read, so that it gathers the next ones.
+function gathering(s: TcpStream, n: i64): Line {
+  const url = "redis://127.0.0.1";
+  const line = new Line({ url: url, ca: "", target: parseUrl(url) }, s);
+  for (let i: i64 = 0; i < n; i++) {
+    assertEq(line.submit("w", i, ONE).status, SENT);
+  }
+  for (let i: i64 = 0; i < n; i++) {
+    line.pop();
+  }
+  line.readerWaits();
+  return line;
+}
+
+// The tasks that one read's replies wake send their next requests in one write: the first one has
+// them released, and none is on the socket or in line before that.
+export async function test_requests_after_many_replies_go_out_together_and_in_order() {
+  const [a, b] = streamPair();
+  const line = gathering(a, 8);
+  for (let i: i64 = 0; i < 8; i++) {
+    assertEq(line.submit(`${i}`, i, ONE).status, i == 0 ? WAITS_AND_RELEASES : WAITS);
+  }
+  assert(line.pop().slot == null, "none is written yet");
+  line.release();
+  await a.drained();
+  assertEq(await b.readString(), "wwwwwwww01234567");
+  for (let i: i64 = 0; i < 8; i++) {
+    assertEq(line.pop().slot?.want, i);
+  }
+  a.close();
+  b.close();
+}
+
+// A few requests at a time go out at once, each by its own task; after a small gathered write too.
+export function test_few_requests_are_not_gathered() {
+  const [a, b] = streamPair();
+  const few = gathering(a, 4);
+  assertEq(few.submit("x", 1, ONE).status, SENT);
+  const line = gathering(a, 8);
+  assertEq(line.submit("x", 1, ONE).status, WAITS_AND_RELEASES);
+  line.release();
+  assertEq(line.submit("y", 1, ONE).status, SENT);
+  a.close();
+  b.close();
+}
+
+// Requests gathered when the connection ends were never written: they don't fail, they wait for
+// the next connection.
+export function test_gathered_requests_outlive_the_connection() {
+  const [a, b] = streamPair();
+  const line = gathering(a, 8);
+  line.submit("x", 1, ONE);
+  line.submit("y", 2, ONE);
+  const lost = line.lost();
+  assertEq(lost.slots.length, 0);
+  assert(lost.reconnects, "they need a connection");
+  line.release();
+  const [c, d] = streamPair();
+  line.install(c);
+  assertEq(line.pop().slot?.want, 1);
+  assertEq(line.pop().slot?.want, 2);
+  for (const s of [a, b, c, d]) {
+    s.close();
+  }
+}
+
+// A client closed with requests gathered still sends them and waits for their replies.
+export function test_close_waits_for_gathered_requests() {
+  const [a, b] = streamPair();
+  const line = gathering(a, 8);
+  line.submit("x", 1, ONE);
+  assert(line.close() == null, "replies are still to come");
+  line.release();
+  assert(line.pop().last, "the closed client's last reply");
   a.close();
   b.close();
 }

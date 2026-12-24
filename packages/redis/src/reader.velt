@@ -38,6 +38,7 @@ export class Reader {
         return;
       }
       input.pos = pos;
+      this.client.with((l) => l.readerWaits());
     }
   }
 
