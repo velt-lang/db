@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# SQLite's amalgamation, as released (packages/sqlite/package.velt has its version and checksums).
+packages/sqlite/native/sqlite3.* linguist-vendored -text
