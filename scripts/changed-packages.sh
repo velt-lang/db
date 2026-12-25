@@ -37,7 +37,7 @@ while IFS= read -r file; do
             every "$file changed"
             ;;
         # Releasing: not used by the checks.
-        .github/workflows/release-* | .github/actions/* | scripts/release-check.sh | scripts/registry-token.sh) ;;
+        .github/workflows/release-* | .github/actions/* | scripts/release-* | scripts/registry-token.sh) ;;
         *) every "$file changed" ;;
     esac
 done <<<"$files"
