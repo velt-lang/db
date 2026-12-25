@@ -20,7 +20,7 @@ import { channel } from "velt/sync";
 import { AbortController, AbortSignal } from "velt/task";
 import { Backoff } from "./backoff";
 import { open } from "./connection";
-import { Endpoint, endpointTo } from "./endpoint";
+import { Endpoint, endpointTo, waitOf } from "./endpoint";
 import { closedHandle, errorOf, RedisError } from "./errors";
 import { closedFailure, Failure, ioFailure, protocolFailure, serverFailure } from "./failure";
 import { GAVE_UP, MESSAGE, Taker, TIME_UP } from "./inbox";
@@ -301,7 +301,7 @@ export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError>
     if (ms != null) {
       const timer = new AbortController();
       waiting.timer = timer;
-      spawn(expire(h, place, ms, timer.signal));
+      spawn(expire(h, place, waitOf(ms as f64), timer.signal));
     }
     const got = await place.hand.receive();
     waiting.released = true;

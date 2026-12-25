@@ -48,7 +48,7 @@ export async function test_connecting_takes_no_longer_than_it_may() {
 }
 
 export async function test_limits_must_be_positive() {
-  for (const ms of [0, -5, 0.5]) {
+  for (const ms of [0, -5, 0.5, 0.0 / 0.0]) {
     assertEq(await connecting("redis://127.0.0.1:1", ms), "EINVAL");
     let code = "connected";
     try {
@@ -59,6 +59,36 @@ export async function test_limits_must_be_positive() {
     }
     assertEq(code, "EINVAL");
   }
+}
+
+// `Infinity` is no limit, not one that is over at once. Nothing listens on port 1.
+export async function test_connecting_without_a_limit() {
+  assertEq(await connecting("redis://127.0.0.1:1", Infinity), "ECONNREFUSED");
+}
+
+// The same for a command, and for one that waits on the server, whose own time comes on top.
+export async function test_commands_without_a_limit() {
+  const l = await listen("127.0.0.1:0");
+  spawn(async () => {
+    const main = await l.accept();
+    await main.readString();
+    await sleep(20); // timing: a limit that is over at once would be by now
+    await main.write("$1\r\nx\r\n");
+    const waits = await l.accept();
+    l.close();
+    for (let i = 0; i < 2; i++) {
+      await waits.readString();
+      await sleep(20); // timing: as above
+      await waits.write("*2\r\n$1\r\na\r\n$1\r\ny\r\n");
+    }
+    await drain(waits);
+    await drain(main);
+  });
+  const c = await connect(url(l), { connectTimeout: Infinity, commandTimeout: Infinity });
+  assertEq(await outcome(c.get("a")), "x");
+  assertEq(await outcome(popped(c, "a", 1)), "y");
+  assertEq(await outcome(popped(c, "a", 1e300)), "y");
+  c.close();
 }
 
 // A server that answers others keeps its connection: the late reply is thrown away, and the commands
@@ -217,7 +247,10 @@ export async function test_commands_that_wait_have_their_own_time_on_top() {
     await sleep(120); // timing: past the limit, within the call's own second
     await first.write("*2\r\n$1\r\na\r\n$1\r\n2\r\n");
     await first.readString();
-    await first.write("*2\r\n"); // the third call's answer never gets further
+    await sleep(120); // timing: the same for a call that may take longer than an i64 can say
+    await first.write("*2\r\n$1\r\na\r\n$1\r\n3\r\n");
+    await first.readString();
+    await first.write("*2\r\n"); // the last call's answer never gets further
     await drain(first);
     ended.trySend(true);
     l.close();
@@ -226,6 +259,7 @@ export async function test_commands_that_wait_have_their_own_time_on_top() {
   const c = await connect(url(l), { commandTimeout: 50 });
   assertEq(await outcome(popped(c, "a", 0)), "1");
   assertEq(await outcome(popped(c, "a", 1)), "2");
+  assertEq(await outcome(popped(c, "a", 1e300)), "3");
   const t0 = performance.now();
   assertEq(await outcome(popped(c, "a", 0.1)), "ETIMEDOUT");
   assert(performance.now() - t0 >= 149, "its own time and the limit");

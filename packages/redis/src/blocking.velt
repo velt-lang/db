@@ -5,6 +5,7 @@
 // (`Line.lend`) and ends them with itself. One that was lost is kept too: like the client's own it is
 // opened again by the next command.
 
+import { waitOf } from "./endpoint";
 import { closedHandle } from "./errors";
 import { Client } from "./line";
 import { abortClient, endpointOf, isClosed, openClient } from "./multiplex";
@@ -54,7 +55,7 @@ export class Borrowed {
  */
 export async function runBlocking(client: Client, args: string[], ms: f64): Promise<RawReply> {
   const limit = endpointOf(client).commandTimeout;
-  const within = limit == 0 || ms == 0 ? 0 : limit + (Math.ceil(ms) as i64);
+  const within = limit == 0 || ms == 0 ? 0 : limit + waitOf(ms);
   const borrowed = await borrow(client);
   try {
     const r = await run(borrowed.client, args, within);
