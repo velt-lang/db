@@ -164,7 +164,11 @@ function element(r: ArrayReader, at: i64) {
   } else if (codec == C_JSON) {
     r.out.append(b.utf8Slice(from, from + len));
   } else if (codec == C_JSONB) {
-    r.out.append(b.utf8Slice(from + 1, from + len));
+    if (len > 0 && b[from] == 1) {
+      r.out.append(b.utf8Slice(from + 1, from + len));
+    } else {
+      r.problem = "a jsonb without the version 1";
+    }
   } else if (codec == C_ARRAY) {
     const saved = r.end;
     r.pos = from;

@@ -333,8 +333,16 @@ export class Input {
     if (codec == C_BYTEA) {
       return K_BYTES;
     }
-    if (codec == C_JSON || codec == C_JSONB) {
+    if (codec == C_JSON) {
       return K_JSON;
+    }
+    if (codec == C_JSONB) {
+      // Its version comes first; there is only this one.
+      if (len > 0 && this.buffer.bytes[this.starts[i]] == 1) {
+        return K_JSON;
+      }
+      this.bad(i, "a jsonb without the version 1");
+      return K_NULL;
     }
     if (codec == C_ARRAY) {
       return K_ARRAY;
