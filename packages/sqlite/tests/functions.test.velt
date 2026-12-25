@@ -536,6 +536,45 @@ export function test_names() {
   db.close();
 }
 
+// Says when it is gone.
+class Watched {
+  gone: shared<Atomic<i64>>;
+
+  constructor(gone: shared<Atomic<i64>>) {
+    this.gone = gone;
+  }
+
+  [Symbol.dispose]() {
+    this.gone.add(1, "acqrel");
+  }
+}
+
+function defineWatched(db: Database, name: string, gone: shared<Atomic<i64>>) {
+  const held = shared(new Watched(gone));
+  db.function(name, () => held.gone.load("acquire"));
+}
+
+// SQLite takes only A to Z for the same in either case.
+export function test_names_in_upper_and_lower_case() {
+  const db = open(":memory:");
+  db.function("É", () => 1);
+  db.function("é", () => 2);
+  assertEq(values(db, 'SELECT "É"(), "é"()'), "[1,2]");
+  db.function("ABS2É", () => 3);
+  db.function("abs2É", () => 4);
+  assertEq(values(db, 'SELECT "ABS2É"(), "abs2É"()'), "[4,4]");
+  db.function("ABS2", () => 5);
+  db.function("abs2", () => 6);
+  assertEq(values(db, "SELECT ABS2(), abs2()"), "[6,6]");
+  // The one replaced is gone at once, not only when the connection closes.
+  const gone = shared(new Atomic<i64>(0));
+  defineWatched(db, "Watched", gone);
+  assertEq(values(db, "SELECT watched()"), "[0]");
+  defineWatched(db, "wATCHED", gone);
+  assertEq(values(db, "SELECT watched()"), "[1]");
+  db.close();
+}
+
 async function sumOf(db: Database, from: i64): Promise<i64> {
   let sum: i64 = 0;
   const s = db.prepare("SELECT plus(value, ?) FROM json_each('[1,2,3]')");

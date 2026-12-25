@@ -114,7 +114,8 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   whatever thread that is on, so
   - it can't use the same connection: that throws `SQLITE_MISUSE` (other tasks wait their turn);
   - what it counts or collects belongs in a `shared` value, or the program doesn't compile;
-  - it can't be replaced while a statement uses it: that throws `SQLITE_BUSY`.
+  - it can't be replaced while a statement uses it: that throws `SQLITE_BUSY`;
+  - one that captures the `Database` itself keeps the connection alive until `close()` is called.
 - Options of both: `deterministic`, for a function that always gives the same for the same
   arguments. SQLite may then call it less often, and allows it in indexes and generated columns;
   nothing checks the promise. `directOnly`, for a function that only the program's own SQL may call.
