@@ -19,8 +19,14 @@ export struct Transaction {
     this.db.exec(this.nested ? "RELEASE velt_tx" : "COMMIT");
   }
 
-  /** Undoes everything since `begin()`. */
+  /**
+   * Undoes everything since `begin()`. After a failure that made SQLite undo the whole transaction
+   * itself (a write that was stopped, for one) there is nothing left to do.
+   */
   rollback() {
+    if (!this.db.inTransaction) {
+      return;
+    }
     this.db.exec(this.nested ? "ROLLBACK TO velt_tx; RELEASE velt_tx" : "ROLLBACK");
   }
 }

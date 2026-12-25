@@ -19,6 +19,8 @@ import { SqliteError } from "./errors";
 import { Statement } from "./statement";
 import { Transaction } from "./transaction";
 import { OpenOptions } from "./open_options";
+import { PrepareOptions } from "./prepare_options";
+import { limitOf } from "./time_limit";
 
 /** An open connection (see the header for handle rules). */
 export struct Database {
@@ -33,6 +35,7 @@ export struct Database {
       opts.readonly ?? false,
       !(opts.fileMustExist ?? false),
       opts.timeout ?? 5000,
+      limitOf(opts.statementTimeout),
     );
     const db: Database = { handle: shared(state) };
     if (opts.wal ?? false) {
@@ -50,13 +53,15 @@ export struct Database {
   }
 
   /** Compiles one statement (throws for bad SQL). */
-  prepare(sql: string): Statement {
+  prepare(sql: string, opts: PrepareOptions = {}): Statement {
     const text = sql.trim();
     const r = prepareOn(this.handle, text);
     if (r instanceof SqliteError) {
       throw r;
     }
-    return new Statement(this.handle, text, r);
+    const own = opts.statementTimeout;
+    const limit = own == null ? this.handle.timeLimit : limitOf(own);
+    return new Statement(this.handle, text, r, limit);
   }
 
   /**
@@ -89,23 +94,37 @@ export struct Database {
    * connection failed meanwhile (even one `fn` caught), everything `fn` did is rolled back and
    * the error is thrown here: the transaction is all-or-nothing. Nested calls use a savepoint:
    * a failed inner transaction undoes only its own work, and the outer one continues if `fn`
-   * catches its error. Use `begin()` to decide about commit or rollback yourself.
+   * catches its error. Only a failure that makes SQLite undo everything (a write stopped by
+   * `interrupt` or a time limit, a full disk) fails the outer ones too. Use `begin()` to decide about commit or rollback yourself.
    */
   transaction<T, E>(fn: () => T throws E): T throws SqliteError | E {
+    const s = this.handle;
     const tx = this.begin();
-    const failures = this.handle.errorCount;
+    const failures = s.errorCount;
+    let inside = true;
+    s.enterTransaction();
     try {
       const result = fn();
-      if (this.handle.errorCount != failures) {
-        throw this.handle.last();
+      if (s.errorCount != failures) {
+        throw s.transactionLost ? s.lossOf() : s.last();
       }
+      inside = false;
+      s.leaveTransaction();
       tx.commit();
       return result;
     } catch (e) {
-      if (this.inTransaction) {
+      const outermost = inside && s.leaveTransaction();
+      if (s.transactionLost) {
+        // SQLite undid all of it, so the callbacks around this one fail as well: the count of
+        // failures stays as it is for them.
+        if (!outermost) {
+          throw e;
+        }
+        s.dropLost();
+      } else if (this.inTransaction) {
         tx.rollback();
       }
-      this.handle.setErrorCount(failures);
+      s.setErrorCount(failures);
       throw e;
     }
   }
@@ -122,6 +141,18 @@ export struct Database {
     const e = backupOf(this.handle, path, opts);
     if (e != null) {
       throw e;
+    }
+  }
+
+  /**
+   * Stops what another task runs on this connection: that call throws "SQLITE_INTERRUPT". Without
+   * anything running it does nothing. An iterator that is open counts as running, so its next row
+   * throws, and so does any other call until it has ended. A write that is stopped inside a
+   * transaction rolls the whole transaction back.
+   */
+  interrupt() {
+    if (!this.handle.interrupt()) {
+      throw this.handle.closedError();
     }
   }
 
@@ -144,3 +175,4 @@ export function open(path: string, opts: OpenOptions = {}): Database {
 
 export { BackupOptions } from "./backup_options";
 export { OpenOptions } from "./open_options";
+export { PrepareOptions } from "./prepare_options";

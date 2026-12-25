@@ -26,14 +26,17 @@ export class Statement {
   #sql: string;
   #compiled: Compiled;
   #binder: Binder;
+  // Milliseconds one call may take; 0 for no limit.
+  #limit: f64;
   #released: bool = false;
 
   /** Use `db.prepare(sql)`. */
-  constructor(state: shared<State>, sql: string, info: shared<Info>) {
+  constructor(state: shared<State>, sql: string, info: shared<Info>, limit: f64) {
     this.#state = state;
     this.#sql = sql;
     this.#compiled = new Compiled(info);
     this.#binder = new Binder(info);
+    this.#limit = limit;
   }
 
   // Enters the gate of an open statement on an open connection; what's wrong otherwise, outside it.
@@ -104,11 +107,19 @@ export class Statement {
   private drain(): RunResult {
     const c = this.#compiled;
     const s = this.#state;
+    const limit = this.#limit;
     c.failed = 0;
+    if (limit > 0) {
+      s.beginLimit(limit);
+    }
     while (c.step()) {}
+    if (limit > 0) {
+      s.endLimit();
+    }
     if (c.failed != 0) {
-      const e = s.failure();
+      const e = s.failureWithin(limit);
       this.finish();
+      s.holdTransaction();
       s.leave();
       throw e;
     }
@@ -121,14 +132,24 @@ export class Statement {
     return new RunResult(changes, rowid);
   }
 
+  // The rows are about to be read: a time limit counts from here, not from the binding.
+  private startClock() {
+    if (this.#limit > 0) {
+      this.#state.beginLimit(this.#limit);
+    }
+  }
+
   // Ends a read of rows and leaves the gate; a failure SQLite met while stepping comes first, then
   // one of decoding.
   private afterRows(decode: string | null): SqliteError | null {
     const c = this.#compiled;
     const s = this.#state;
     let error: SqliteError | null = null;
+    if (this.#limit > 0) {
+      s.endLimit();
+    }
     if (c.failed != 0) {
-      error = s.failure();
+      error = s.failureWithin(this.#limit);
     } else if (decode != null) {
       error = s.note(
         new SqliteError(
@@ -138,6 +159,9 @@ export class Statement {
       );
     }
     this.finish();
+    if (error != null) {
+      s.holdTransaction();
+    }
     if (c.changed) {
       c.changed = false;
       s.update(this.#sql, c.info);
@@ -222,6 +246,7 @@ export class Statement {
     if (none != null) {
       throw this.giveUp(none);
     }
+    this.startClock();
     return this.readFirst<T>();
   }
 
@@ -234,6 +259,7 @@ export class Statement {
     if (wrong != null) {
       throw this.giveUp(wrong);
     }
+    this.startClock();
     return this.readFirst<T>();
   }
 
@@ -247,6 +273,7 @@ export class Statement {
     if (none != null) {
       throw this.giveUp(none);
     }
+    this.startClock();
     return this.readAll<T>();
   }
 
@@ -259,6 +286,7 @@ export class Statement {
     if (wrong != null) {
       throw this.giveUp(wrong);
     }
+    this.startClock();
     return this.readAll<T>();
   }
 
@@ -282,7 +310,7 @@ export class Statement {
     if (info instanceof SqliteError) {
       throw info;
     }
-    return new RowIterator<T>(this.#state, new Compiled(info));
+    return new RowIterator<T>(this.#state, new Compiled(info), this.#limit);
   }
 
   iterateWith<T, P>(params: P): RowIterator<T> {
@@ -297,7 +325,7 @@ export class Statement {
       throw info;
     }
     // Owns the statement from here on, whatever happens while binding. The values are copied into it.
-    const rows = new RowIterator<T>(s, new Compiled(info));
+    const rows = new RowIterator<T>(s, new Compiled(info), this.#limit);
     const wrong = this.bind<P>(new Binder(info), params);
     s.leave();
     if (wrong != null) {

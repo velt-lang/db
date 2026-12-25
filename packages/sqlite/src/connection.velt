@@ -17,6 +17,7 @@ import { Backoff } from "velt/sync";
 import { codeName, SQLITE_MISMATCH, SQLITE_MISUSE, SqliteError } from "./errors";
 import { Book } from "./book";
 import { Info } from "./info";
+import { INSTRUCTIONS, newDeadline, progress, startDeadline, wasStopped } from "./time_limit";
 import {
   SQLITE_CANTOPEN,
   SQLITE_DONE,
@@ -48,8 +49,10 @@ import {
   sqlite3_finalize,
   sqlite3_limit,
   sqlite3_get_autocommit,
+  sqlite3_interrupt,
   sqlite3_open_v2,
   sqlite3_prepare_v3,
+  sqlite3_progress_handler,
   sqlite3_step,
   sqlite3_stmt,
 } from "./sqlite3";
@@ -67,11 +70,20 @@ export class State {
   private gate: Atomic<bool> = new Atomic<bool>(false);
   private isOpen: Atomic<bool> = new Atomic<bool>(true);
   private errors: Atomic<u64> = new Atomic<u64>(0);
+  // Held while something uses the connection from outside the gate (`interrupt`) or closes it.
+  private outside: Atomic<bool> = new Atomic<bool>(false);
+  // How many callbacks of `transaction()` are running, one inside the other.
+  private depth: Atomic<i64> = new Atomic<i64>(0);
+  // Whether SQLite rolled back the transaction they run in.
+  private lost: Atomic<bool> = new Atomic<bool>(false);
+  /** Milliseconds a call may take if its statement doesn't say; 0 for no limit. */
+  timeLimit: f64;
   // Its own shared value: one this object holds directly could not be read in place.
   private book: shared<Mutex<Book>>;
 
-  constructor(db: Ptr<sqlite3>, book: shared<Mutex<Book>>) {
+  constructor(db: Ptr<sqlite3>, book: shared<Mutex<Book>>, timeLimit: f64) {
     this.db = db;
+    this.timeLimit = timeLimit;
     this.book = book;
   }
 
@@ -126,6 +138,143 @@ export class State {
     return this.note(errorOf(this.db));
   }
 
+  /**
+   * Stops what runs on the connection. It doesn't enter the gate, which that holds: SQLite allows
+   * this from any thread, as long as the connection isn't closed meanwhile, which `outside` prevents.
+   */
+  interrupt(): bool {
+    this.enterOutside();
+    const open = this.open;
+    if (open) {
+      // SAFETY: the connection is open, and `close` waits for `outside`.
+      unsafe {
+        sqlite3_interrupt(this.db);
+      }
+    }
+    this.outside.store(false, "release");
+    return open;
+  }
+
+  private enterOutside() {
+    const wait = Backoff.create();
+    while (this.outside.exchange(true, "acquire")) {
+      wait.snooze();
+    }
+  }
+
+  /** A callback of `transaction()` begins. */
+  enterTransaction() {
+    this.depth.add(1, "acqrel");
+  }
+
+  /** It has ended; whether it was the outermost one. */
+  leaveTransaction(): bool {
+    return this.depth.sub(1, "acqrel") == 1;
+  }
+
+  /**
+   * After a failure, inside the gate: some of them (a write that is stopped, a full disk,
+   * `OR ROLLBACK`) make SQLite roll back the whole transaction. A callback of `transaction()` that
+   * caught the error would go on without one, and what it writes would be kept. So another one is
+   * begun in its place, only to be rolled back when the outermost callback ends.
+   */
+  holdTransaction() {
+    if (this.depth.load("acquire") == 0) {
+      return;
+    }
+    // SAFETY: inside the gate of an open connection.
+    if (unsafe { sqlite3_get_autocommit(this.db) } == 0) {
+      return;
+    }
+    if (!this.lost.exchange(true, "acqrel")) {
+      this.book.with((b) => {
+        b.lostCode = b.lastCode.clone();
+        b.lostMessage = b.lastMessage.clone();
+      });
+    }
+    // This fails while an interrupt is still in effect, as every statement does then; so it is tried
+    // again after the next failure, and when an iterator ends, which is what keeps it in effect.
+    this.runQuietly("BEGIN");
+  }
+
+  /** Whether the transaction was lost (see `holdTransaction`). */
+  get transactionLost(): bool {
+    return this.lost.load("acquire");
+  }
+
+  /** The failure that took the transaction with it. */
+  lossOf(): SqliteError {
+    return this.book.with((b) => new SqliteError(b.lostCode.clone(), b.lostMessage.clone()));
+  }
+
+  /** The outermost callback has ended: ends what `holdTransaction` began. */
+  dropLost() {
+    this.enter();
+    // SAFETY: inside the gate, on an open connection.
+    if (this.open && unsafe { sqlite3_get_autocommit(this.db) } == 0) {
+      this.runQuietly("ROLLBACK");
+    }
+    this.leave();
+    this.lost.store(false, "release");
+  }
+
+  // Runs a statement of the driver's own, whose failure is nobody's.
+  private runQuietly(sql: string) {
+    const text = cString(sql);
+    if (!(text instanceof SqliteError)) {
+      // SAFETY: inside the gate of an open connection; the SQL is NUL-terminated and borrowed.
+      unsafe {
+        sqlite3_exec(this.db, text, null, null, null);
+      }
+    }
+  }
+
+  /** Lets the call that begins now take `ms` milliseconds; inside the gate, and `endLimit` after. */
+  beginLimit(ms: f64) {
+    const db = this.db;
+    this.book.with((b) => {
+      const deadline = b.deadline ?? newDeadline();
+      b.deadline = deadline;
+      // Without memory for it the call runs without a limit; SQLite is about to fail anyway.
+      if (deadline !== null) {
+        startDeadline(deadline, ms);
+        // SAFETY: inside the gate of an open connection, and `endLimit` takes the deadline from
+        // SQLite before the gate opens; it is freed when the connection is closed.
+        unsafe {
+          sqlite3_progress_handler(db, INSTRUCTIONS, progress, deadline);
+        }
+      }
+    });
+  }
+
+  /** The call with a limit is over. */
+  endLimit() {
+    // SAFETY: inside the gate of an open connection.
+    unsafe {
+      sqlite3_progress_handler(this.db, 0, null, null);
+    }
+  }
+
+  /** `failure` of a call that `beginLimit` gave `ms`. */
+  failureWithin(ms: f64): SqliteError {
+    const e = errorOf(this.db);
+    return this.note(this.late(e, ms));
+  }
+
+  private stoppedForTime(): bool {
+    return this.book.with((b) => {
+      const deadline = b.deadline;
+      return deadline !== null && wasStopped(deadline);
+    });
+  }
+
+  /** `e`, or that the call took longer than `ms` if that is why it failed. */
+  late(e: SqliteError, ms: f64): SqliteError {
+    return ms > 0 && e.code == "SQLITE_INTERRUPT" && this.stoppedForTime()
+      ? new SqliteError(e.code, `interrupted: it took longer than ${ms} ms`)
+      : e;
+  }
+
   /** The error of a closed connection, counted. */
   closedError(): SqliteError {
     return this.note(
@@ -151,10 +300,15 @@ export class State {
 
   /** Closes the connection, finalizing its statements; the caller is inside the gate. */
   close(): SqliteError | null {
-    if (!this.isOpen.exchange(false, "acqrel")) {
+    // Whoever interrupts is done, or finds the connection closed.
+    this.enterOutside();
+    const wasOpen = this.isOpen.exchange(false, "acqrel");
+    this.outside.store(false, "release");
+    if (!wasOpen) {
       return null;
     }
     this.book.with((b) => b.finalizeAll());
+    this.book.with((b) => b.freeDeadline());
     // SAFETY: every statement is finalized, and handles find the connection closed.
     const rc = unsafe { sqlite3_close_v2(this.db) };
     return rc == SQLITE_OK ? null : new SqliteError(codeName(rc), "closing the database failed");
@@ -187,7 +341,13 @@ export function errorOf(db: Ptr<sqlite3>): SqliteError {
 }
 
 /** Opens a connection; a failure throws. */
-export function openState(path: string, readonly: bool, create: bool, timeoutMs: i64): State {
+export function openState(
+  path: string,
+  readonly: bool,
+  create: bool,
+  timeoutMs: i64,
+  timeLimit: f64 = 0,
+): State {
   let flags = SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX;
   if (readonly) {
     flags |= SQLITE_OPEN_READONLY;
@@ -232,7 +392,7 @@ export function openState(path: string, readonly: bool, create: bool, timeoutMs:
     sqlite3_busy_timeout(db, ms as i32);
     sqlite3_limit(db, SQLITE_LIMIT_LENGTH, MAX_CELL);
   }
-  return new State(db, shared(new Mutex<Book>(new Book())));
+  return new State(db, shared(new Mutex<Book>(new Book())), timeLimit);
 }
 
 /** Runs `;`-separated statements without parameters. */
@@ -246,10 +406,18 @@ export function exec(s: shared<State>, sql: string): SqliteError | null {
     if (text instanceof SqliteError) {
       error = s.note(text);
     } else {
+      const limit = s.timeLimit;
+      if (limit > 0) {
+        s.beginLimit(limit);
+      }
       // SAFETY: inside the gate; the SQL is NUL-terminated and borrowed for the call.
       const rc = unsafe { sqlite3_exec(s.db, text, null, null, null) };
+      if (limit > 0) {
+        s.endLimit();
+      }
       if (rc != SQLITE_OK) {
-        error = s.note(errorIn(s.db, sql));
+        error = s.note(s.late(errorIn(s.db, sql), limit));
+        s.holdTransaction();
       }
     }
   }
@@ -373,8 +541,15 @@ export function pragma(s: shared<State>, source: string): string | SqliteError {
     if (made instanceof SqliteError) {
       result = made;
     } else {
+      const limit = s.timeLimit;
+      if (limit > 0) {
+        s.beginLimit(limit);
+      }
       // SAFETY: inside the gate.
       const rc = unsafe { sqlite3_step(made) };
+      if (limit > 0) {
+        s.endLimit();
+      }
       if (rc == SQLITE_ROW) {
         // SAFETY: on a row of the statement.
         const t = unsafe { sqlite3_column_type(made, 0) };
@@ -393,11 +568,14 @@ export function pragma(s: shared<State>, source: string): string | SqliteError {
           result = p === null ? "" : unsafe { readUtf8(p, n as usize) };
         }
       } else if (rc != SQLITE_DONE) {
-        result = s.failure();
+        result = s.failureWithin(limit);
       }
       // SAFETY: nothing uses the statement after this.
       unsafe {
         sqlite3_finalize(made);
+      }
+      if (result instanceof SqliteError) {
+        s.holdTransaction();
       }
     }
   }

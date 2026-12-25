@@ -1,0 +1,10 @@
+// `PrepareOptions`: `prepare` options.
+
+/** `prepare` options. */
+export struct PrepareOptions {
+  /**
+   * Milliseconds one call of the statement may take (`run`, `get`, `all`, or one row of `iterate`);
+   * then it throws "SQLITE_INTERRUPT". It goes before the one of `open`; `Infinity` is no limit.
+   */
+  statementTimeout?: number;
+}

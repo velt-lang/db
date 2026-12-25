@@ -1,7 +1,7 @@
 // sqlite (internal): the functions of SQLite's C API the driver calls, and the constants it needs.
 // Every other file of the driver is plain Velt.
 
-import { CString, Out, Ptr, StrBytes } from "velt/ffi";
+import { CFunction, CString, Out, Ptr, StrBytes } from "velt/ffi";
 
 export declare c type sqlite3;
 export declare c type sqlite3_stmt;
@@ -28,6 +28,16 @@ export declare c("sqlite3") function sqlite3_exec(
   arg: null,
   error: null,
 ): i32;
+
+export declare c("sqlite3") function sqlite3_malloc64(bytes: u64): Ptr<void> | null;
+export declare c("sqlite3") function sqlite3_free(p: Ptr<void> | null): void;
+export declare c("sqlite3") function sqlite3_interrupt(db: Ptr<sqlite3>): void;
+export declare c("sqlite3") function sqlite3_progress_handler(
+  db: Ptr<sqlite3>,
+  instructions: i32,
+  progress: CFunction<(arg: Ptr<void>) => i32> | null,
+  arg: Ptr<void> | null,
+): void;
 
 export declare c("sqlite3") function sqlite3_error_offset(db: Ptr<sqlite3>): i32;
 export declare c("sqlite3") function sqlite3_prepare_v3(
