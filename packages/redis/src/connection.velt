@@ -11,9 +11,6 @@ import { closedFailure, Failure, ioFailure, protocolFailure, serverFailure } fro
 import { encodeCommand, ERROR, Parser } from "./resp";
 import { Target } from "./url";
 
-// Connecting (TCP + TLS + handshake) fails with `ETIMEDOUT` after this long.
-const CONNECT_TIMEOUT_MS: i64 = 10000;
-
 /** An opened connection, or why it could not be opened. */
 export struct Opened {
   stream: TcpStream | null;
@@ -52,9 +49,9 @@ async function socket(ep: Endpoint): Promise<TcpStream> {
 export async function open(ep: Endpoint): Promise<Opened> {
   const t = ep.target;
   let stream: TcpStream;
-  const deadline = performance.now() + (CONNECT_TIMEOUT_MS as f64);
+  const deadline = performance.now() + (ep.connectTimeout as f64);
   try {
-    stream = await timeout(socket(ep), CONNECT_TIMEOUT_MS);
+    stream = await timeout(socket(ep), ep.connectTimeout);
   } catch (e) {
     return { stream: null, failure: failureOf(e, t) };
   }
@@ -131,7 +128,7 @@ async function handshakeReplies(
   while (got < n) {
     const left = deadline - performance.now();
     if (left <= 0 || !(await s.readableWithin(left))) {
-      throw new TimeoutError(CONNECT_TIMEOUT_MS);
+      throw new TimeoutError(0);
     }
     const chunk = await s.read();
     if (chunk.length == 0) {

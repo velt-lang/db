@@ -9,7 +9,7 @@ import { encodeCommand } from "../src/resp";
 import { run } from "../src/run";
 import { textPayload } from "../src/payload";
 import { ONE } from "../src/slot";
-import { parseUrl } from "../src/url";
+import { endpointTo } from "../src/endpoint";
 import { listen, streamPair, TcpStream } from "velt/net";
 import { Channel, channel } from "velt/sync";
 
@@ -149,7 +149,7 @@ export async function test_a_connection_is_kept_and_opened_again() {
 export async function test_a_call_that_was_ended_is_not_sent() {
   const [a, b] = streamPair();
   const url = "redis://127.0.0.1";
-  const line = new Line({ url: url, ca: "", target: parseUrl(url) }, a);
+  const line = new Line(endpointTo(url), a);
   line.lost();
   line.submit(textPayload("BLPOP"), 1, ONE);
   const left = line.abandon();
@@ -255,7 +255,7 @@ export async function test_a_call_whose_task_went_away_takes_nothing() {
   }
   const p = freshPrefix();
   const c = await connect(url);
-  const owner = await openClient({ url: url, ca: "", target: parseUrl(url) });
+  const owner = await openClient(endpointTo(url));
   await waitAndGo(owner, c, `${p}q`);
   assertEq(owner.with((l) => l.blockingCounts), { lent: 0, idle: 0 });
   // The server sees the connection end a moment later.
@@ -269,7 +269,7 @@ export async function test_a_call_whose_task_went_away_takes_nothing() {
   await c.rpush(`${p}q`, ["kept"]);
   assertEq(await c.lrange(`${p}q`, 0, -1), ["kept"]);
   // The next call works, on a connection of its own, and leaves it for a later one.
-  const r = await runBlocking(owner, ["BLPOP", `${p}q`, "1"]);
+  const r = await runBlocking(owner, ["BLPOP", `${p}q`, "1"], 1000);
   assertEq(r.nodes[2].text, "kept");
   assertEq(owner.with((l) => l.blockingCounts), { lent: 0, idle: 1 });
   closeClient(owner);

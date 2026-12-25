@@ -20,7 +20,7 @@ import { channel } from "velt/sync";
 import { AbortController, AbortSignal } from "velt/task";
 import { Backoff } from "./backoff";
 import { open } from "./connection";
-import { Endpoint } from "./endpoint";
+import { Endpoint, endpointTo } from "./endpoint";
 import { closedHandle, errorOf, RedisError } from "./errors";
 import { closedFailure, Failure, ioFailure, protocolFailure, serverFailure } from "./failure";
 import { GAVE_UP, MESSAGE, Taker, TIME_UP } from "./inbox";
@@ -31,7 +31,6 @@ import { ReadBuffer } from "./read_buffer";
 import { ARRAY, ERROR, Parser } from "./resp";
 import { Ack, Change, CLOSED, FAILED, READY, STARTS, Subscription } from "./subscription";
 import { RedisConnectOptions } from "./types";
-import { parseUrl } from "./url";
 import { WaitingNext } from "./waiting_next";
 
 // Copies of a subscriber share its state.
@@ -252,14 +251,8 @@ async function change(
 export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError> {
   private handle: Handle;
 
-  /** The package's own: subscribes on a new connection to `url`. */
-  static async open(
-    url: string,
-    ca: string,
-    names: string[],
-    patterns: bool,
-  ): Promise<RedisSubscriber> {
-    const ep: Endpoint = { url: url, ca: ca, target: parseUrl(url) };
+  /** The package's own: subscribes on a new connection to `ep`. */
+  static async open(ep: Endpoint, names: string[], patterns: bool): Promise<RedisSubscriber> {
     const opened = await open(ep);
     const stream = opened.stream;
     if (stream == null) {
@@ -408,7 +401,7 @@ export async function subscribe(
   opts: RedisConnectOptions = {},
 ): Promise<RedisSubscriber> {
   if (typeof target === "string") {
-    return await RedisSubscriber.open(target, opts.ca ?? "", channels, false);
+    return await RedisSubscriber.open(endpointTo(target, opts), channels, false);
   }
   return await target.newSubscriber(channels);
 }
@@ -420,7 +413,7 @@ export async function psubscribe(
   opts: RedisConnectOptions = {},
 ): Promise<RedisSubscriber> {
   if (typeof target === "string") {
-    return await RedisSubscriber.open(target, opts.ca ?? "", patterns, true);
+    return await RedisSubscriber.open(endpointTo(target, opts), patterns, true);
   }
   return await target.newSubscriber(patterns, true);
 }

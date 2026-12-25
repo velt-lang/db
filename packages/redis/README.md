@@ -23,9 +23,9 @@ dependencies: {
 The package has no native code, so it needs neither a Rust toolchain nor `allowNative`.
 The full guide: https://veltlang.com/docs/packages/redis/.
 
-- `connect(url, opts: RedisConnectOptions { ca? } = {}): Promise<RedisClient>`: URL
-  `redis://[[user]:password@]host[:port][/db]` (`AUTH` and `SELECT` are sent for you);
-  `rediss://` uses TLS, also trusting the PEM CAs in `ca`.
+- `connect(url, opts: RedisConnectOptions { ca?, connectTimeout?, commandTimeout? } = {}):
+  Promise<RedisClient>`: URL `redis://[[user]:password@]host[:port][/db]` (`AUTH` and `SELECT` are
+  sent for you); `rediss://` uses TLS, also trusting the PEM CAs in `ca`. The two limits: below.
 - `RedisClient` (a handle, many tasks may use it at once; `close()` when done; closing
   again does nothing):
   - Commands that take several keys or values take an array: `del(["a", "b"])`.
@@ -154,6 +154,40 @@ the next command tries again). Messages are pulled with `next()` or `for await`.
 and error replies is always a string (invalid bytes there read as U+FFFD). `getdel`, `getex`,
 `exat`, `pxat`, `nomkstream` and `xautoclaim` need Redis 6.2; everything else works from 6.0 on. Not
 available on WebAssembly.
+
+## Time limits
+
+```ts
+import { connect } from "redis";
+
+async function main() {
+  const redis = await connect("redis://127.0.0.1:6379", {
+    connectTimeout: 2000,
+    commandTimeout: 500,
+  });
+  try {
+    console.log(await redis.get("greeting"));
+  } catch (e) {
+    console.log(e.code); // "ETIMEDOUT": no reply in half a second
+  }
+  redis.close();
+}
+```
+
+Both are in milliseconds and throw `"ETIMEDOUT"`. `connectTimeout` (10,000 if left out) is for one
+attempt to connect: TCP, TLS and the login. `commandTimeout` (no limit if left out) is for a
+command, a pipeline or a transaction, the time it waits for a new connection included. A command
+whose time is up may have run all the same, unless it was still waiting for a connection: then it is
+not sent any more. A reply that comes late is thrown away.
+
+If not one byte came from the server in all that time, the other side is probably gone without a
+word. The connection then counts as lost: other commands on it throw `"ECONNRESET"`, and the next
+one opens another. A script that keeps the server busy for longer than `commandTimeout` looks the
+same, so choose a limit above what your slowest command takes.
+
+`blpop`, `brpop` and `xread` or `xreadgroup` with `block` have `commandTimeout` on top of their own
+time, and no limit if they wait for ever. `duplicate()` and subscribers opened from a client take
+over its limits; a subscriber has no use for `commandTimeout`.
 
 ## Waiting for an element of a list
 
@@ -331,12 +365,12 @@ throws `"ECONNRESET"` and changed nothing.
   messages; `src/waiting_next.velt`: a call that waits for one; `src/backoff.velt`: the waits
   between attempts.
 - `tests/`: `velt test` in this directory. `bytes.test.velt` has the values that are bytes,
-  `resubscribe.test.velt` lost subscribers. Most need a server: set `VELT_TEST_REDIS_URL`
-  (`redis://host:6379`), and for TLS `VELT_TEST_REDISS_URL` and `VELT_TEST_REDISS_CA` (a PEM file);
-  without them those tests do nothing. The repository's `scripts/services.sh start` starts both
-  servers. `reconnect.test.velt`, `client_edges.test.velt`, `resp.test.velt` and `url.test.velt`
-  need none. `tests/ends/` are programs that must end once they have closed their client or
-  subscribers; `scripts/check.sh` runs them.
+  `resubscribe.test.velt` lost subscribers, `timeouts.test.velt` the time limits. Most need a
+  server: set `VELT_TEST_REDIS_URL` (`redis://host:6379`), and for TLS `VELT_TEST_REDISS_URL` and
+  `VELT_TEST_REDISS_CA` (a PEM file); without them those tests do nothing. The repository's
+  `scripts/services.sh start` starts both servers. `reconnect.test.velt`, `client_edges.test.velt`,
+  `resp.test.velt` and `url.test.velt` need none. `tests/ends/` are programs that must end once they
+  have closed their client or subscribers; `scripts/check.sh` runs them.
 
 The package uses only public std APIs (velt/net, velt/sync, velt/encoding, velt/crypto, velt/task,
 velt/io).

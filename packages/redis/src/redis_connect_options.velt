@@ -4,4 +4,16 @@
 export struct RedisConnectOptions {
   /** Extra trusted CA certificates (PEM) for `rediss://`, e.g. a private or test CA. */
   ca?: string;
+  /**
+   * How long an attempt to connect may take, in milliseconds: TCP, TLS and the login together
+   * (10,000 if left out). After that it fails with "ETIMEDOUT".
+   */
+  connectTimeout?: number;
+  /**
+   * How long a command, a pipeline or a transaction may take, in milliseconds (no limit if left
+   * out). After that it throws "ETIMEDOUT"; it may have run all the same. Commands that wait on the
+   * server (`blpop`, `xread` with `block`) have this on top of their own time, and no limit if they
+   * wait for ever. It has no meaning for a subscriber.
+   */
+  commandTimeout?: number;
 }

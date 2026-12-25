@@ -9,7 +9,7 @@ import { ReadBuffer } from "../src/read_buffer";
 import { ReplyNode } from "../src/raw_reply";
 import { ARRAY, ERROR, INT, NIL, Parser } from "../src/resp";
 import { BATCH, ONE } from "../src/slot";
-import { parseUrl } from "../src/url";
+import { endpointTo } from "../src/endpoint";
 import { Channel, channel } from "velt/sync";
 import { listen, streamPair, TcpStream } from "velt/net";
 
@@ -233,7 +233,7 @@ export async function test_a_reply_nested_too_deep_fails_the_command() {
 export async function test_the_line_does_not_grow_while_it_never_empties() {
   const [a, b] = streamPair();
   const url = "redis://127.0.0.1";
-  const line = new Line({ url: url, ca: "", target: parseUrl(url) }, a);
+  const line = new Line(endpointTo(url), a);
   line.submit(textPayload("x"), 0, ONE);
   for (let i: i64 = 0; i < 5000; i++) {
     line.submit(textPayload("x"), i + 1, ONE);
@@ -251,7 +251,7 @@ export async function test_the_line_does_not_grow_while_it_never_empties() {
 export function test_a_batch_stays_in_line_until_it_is_finished() {
   const [a, b] = streamPair();
   const url = "redis://127.0.0.1";
-  const line = new Line({ url: url, ca: "", target: parseUrl(url) }, a);
+  const line = new Line(endpointTo(url), a);
   line.submit(textPayload("x"), 2, BATCH);
   line.submit(textPayload("y"), 1, ONE);
   assertEq(line.pop().slot?.want, 2);
@@ -268,7 +268,7 @@ export function test_a_batch_stays_in_line_until_it_is_finished() {
 // A line with `n` requests written and answered by one read, so that it gathers the next ones.
 function gathering(s: TcpStream, n: i64): Line {
   const url = "redis://127.0.0.1";
-  const line = new Line({ url: url, ca: "", target: parseUrl(url) }, s);
+  const line = new Line(endpointTo(url), s);
   for (let i: i64 = 0; i < n; i++) {
     assertEq(line.submit(textPayload("w"), i, ONE).status, SENT);
   }
