@@ -23,7 +23,7 @@ import { open } from "./connection";
 import { Endpoint } from "./endpoint";
 import { closedHandle, errorOf, RedisError } from "./errors";
 import { closedFailure, Failure, ioFailure, protocolFailure, serverFailure } from "./failure";
-import { GAVE_UP, Handed, MESSAGE, Taker, TIME_UP } from "./inbox";
+import { GAVE_UP, MESSAGE, Taker, TIME_UP } from "./inbox";
 import { RedisMessage } from "./message";
 import { RedisClient } from "./client";
 import { RawReply, ReplyNode } from "./raw_reply";
@@ -32,6 +32,7 @@ import { ARRAY, ERROR, Parser } from "./resp";
 import { Ack, Change, CLOSED, FAILED, READY, STARTS, Subscription } from "./subscription";
 import { RedisConnectOptions } from "./types";
 import { parseUrl } from "./url";
+import { WaitingNext } from "./waiting_next";
 
 // Copies of a subscriber share its state.
 type Handle = shared<Mutex<Subscription>>;
@@ -209,16 +210,6 @@ class Pushes {
   }
 }
 
-// What the `next()` at `place` gets, `TIME_UP` after `ms`. The channel can't be used again: its timer
-// may still look at it.
-async function handedWithin(h: Handle, place: Taker, ms: i64): Promise<Handed | null> {
-  const handed = new AbortController();
-  spawn(expire(h, place, ms, handed.signal));
-  const got = await place.hand.receive();
-  handed.abort();
-  return got;
-}
-
 // Ends the wait of a `next()` after `ms`, unless `handed` is aborted before. It takes it out of line
 // first: if it is no longer there, a message is on its way to it.
 async function expire(h: Handle, place: Taker, ms: i64, handed: AbortSignal) {
@@ -294,8 +285,8 @@ export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError>
    * may share a subscriber: each message goes to one of them.
    *
    * With `ms`, it throws "ENOMSG" if none came in that many milliseconds. Use this rather than
-   * `timeout(sub.next(), ms)`: a call that is given up from outside goes on waiting, and takes the
-   * next message with it.
+   * `timeout(sub.next(), ms)`: that leaves the call running, and it takes the next message with it.
+   * A call whose task is dropped (a request whose client left) leaves the line and takes none.
    */
   async next(ms: i64 | null = null): Promise<RedisMessage | null> {
     const h = this.handle;
@@ -313,12 +304,19 @@ export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError>
     if (taken.status == STARTS) {
       spawn(new Pushes(h).run(null));
     }
-    let got: Handed | null;
+    const waiting = new WaitingNext(h, place);
+    if (ms != null) {
+      const timer = new AbortController();
+      waiting.timer = timer;
+      spawn(expire(h, place, ms, timer.signal));
+    }
+    const got = await place.hand.receive();
+    waiting.released = true;
     if (ms == null) {
-      got = await place.hand.receive();
       h.with((l) => l.giveBack(place.hand));
     } else {
-      got = await handedWithin(h, place, ms);
+      // The channel can't be used again: its timer may still look at it.
+      waiting.timer?.abort();
     }
     if (got == null) {
       return null;

@@ -96,6 +96,19 @@ export class Inbox {
     }
   }
 
+  /** A message whose call is gone: goes to one that waits, or before all that are kept. */
+  putBack(m: RedisMessage) {
+    const taker = this.taker();
+    if (taker != null) {
+      taker.hand.trySend({ message: m, mark: MESSAGE });
+    } else if (this.head > 0) {
+      this.head--;
+      this.messages[this.head] = m;
+    } else {
+      this.messages.unshift(m);
+    }
+  }
+
   /** Every call that waits, taken out of line. */
   dismiss(): Taker[] {
     const takers = this.takers;

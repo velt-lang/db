@@ -265,6 +265,18 @@ export class Subscription {
     return this.inbox.taker();
   }
 
+  /** A message whose `next()` is gone: the next call gets it. */
+  putBack(m: RedisMessage) {
+    if (!this.closed) {
+      this.inbox.putBack(m);
+    }
+  }
+
+  /** The `next()` that was to throw why the subscriber gave up is gone: another one does. */
+  nobodyTold() {
+    this.untold = !this.running;
+  }
+
   /** Keeps a message for a later `next()`. */
   keep(m: RedisMessage) {
     if (!this.closed) {
