@@ -4,9 +4,9 @@ Database clients for [Velt](https://github.com/velt-lang/velt), written in Velt.
 
 | Package | What it is | Native code |
 |---|---|---|
-| [`postgres`](packages/postgres/README.md) | A PostgreSQL client: connections, a pool, transactions, `COPY`, batches | none |
-| [`sqlite`](packages/sqlite/README.md) | A SQLite client: SQLite itself, embedded in the program | SQLite's C sources |
-| [`redis`](packages/redis/README.md) | A Redis client: commands, pipelines, transactions, pub/sub | none |
+| [`velt/db/postgres`](packages/postgres/README.md) | A PostgreSQL client: connections, a pool, transactions, `COPY`, batches | none |
+| [`velt/db/sqlite`](packages/sqlite/README.md) | A SQLite client: SQLite itself, embedded in the program | SQLite's C sources |
+| [`velt/db/redis`](packages/redis/README.md) | A Redis client: commands, pipelines, transactions, pub/sub | none |
 
 Each package stands on its own: a program depends on the ones it uses, and each has its own
 version. Each reads its database's own types into yours, with its own rules, since databases differ
@@ -19,7 +19,7 @@ There is no public registry yet, so a dependency names this repository:
 ```ts ignore
 // package.velt
 dependencies: {
-  postgres: { git: "https://github.com/velt-lang/db", branch: "main", path: "packages/postgres" },
+  "velt/db/postgres": { git: "https://github.com/velt-lang/db", branch: "main", path: "packages/postgres" },
 },
 ```
 
@@ -43,7 +43,7 @@ Rust's.
 
 ## Releasing sqlite
 
-`sqlite` is published with SQLite built for its six targets: the files of the release `sqlite-v<version>`,
+`velt/db/sqlite` is published with SQLite built for its six targets: the files of the release `sqlite-v<version>`,
 where `native.prebuilt` in its `package.velt` points. The workflow
 [release sqlite](.github/workflows/release-sqlite.yml) makes them, started by hand on `main`. As it is
 it only builds and lists the files. With `publish` it creates the tag and the release and then runs
