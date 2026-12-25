@@ -9,7 +9,17 @@ import { CancelKey } from "./cancel_key";
 import { Builder, FAILED, NOT_PREPARED, SENT } from "./builder";
 import { closed, connectionClosed, Failure, failure } from "./failure";
 import { FailureLog } from "./failure_log";
-import { copyBytes, describeStatement, Out, parse, query, terminate } from "./frontend";
+import {
+  closePortal,
+  copyBytes,
+  describeStatement,
+  executePortal,
+  Out,
+  parse,
+  query,
+  sync,
+  terminate,
+} from "./frontend";
 import { Input } from "./input";
 import { PgType } from "./pg_type";
 import { PoolHandle } from "./pool_state";
@@ -73,6 +83,8 @@ export class Line {
   private cancels: i64 = 0;
   /** When its pool replaces the connection (`performance.now()`); 0 for never. */
   expiresAt: f64 = 0;
+  // Portals named so far.
+  private portals: i64 = 0;
   /** What failed on this client. */
   failures: FailureLog = new FailureLog();
   private stream: PgStream;
@@ -187,6 +199,55 @@ export class Line {
       return this.notSent(FAILED, why, false);
     }
     return this.built(this.builder.one<P>(sql, params, text, rows));
+  }
+
+  /** Sends `run` for the first `count` rows, whose portal `name` stays for `sendFetch`. */
+  sendPortal<P>(
+    generation: i64,
+    sql: string,
+    params: P,
+    text: string | null,
+    name: string,
+    count: i64,
+  ): Sent {
+    const why = this.unusable(generation);
+    if (why != null) {
+      return this.notSent(FAILED, why, false);
+    }
+    return this.built(this.builder.portal<P>(sql, params, text, name, count));
+  }
+
+  /** Asks for the next `count` rows of the portal `name`, whose rows follow `statement`. */
+  sendFetch(generation: i64, name: string, statement: shared<Prepared>, count: i64): Sent {
+    const why = this.unusable(generation);
+    if (why != null) {
+      return this.notSent(FAILED, why, false);
+    }
+    executePortal(this.builder.out, name, count);
+    sync(this.builder.out);
+    return this.enter(statement, false);
+  }
+
+  /** Closes the portal `name`. */
+  sendClosePortal(generation: i64, name: string): Sent {
+    const why = this.unusable(generation);
+    if (why != null) {
+      return this.notSent(FAILED, why, false);
+    }
+    closePortal(this.builder.out, name);
+    sync(this.builder.out);
+    return this.enter(this.none, false);
+  }
+
+  /** Whether a transaction is open, as far as the server has said. */
+  get inTransaction(): bool {
+    return this.depth > 0 || this.status != 73;
+  }
+
+  /** A name for a new portal. */
+  portalName(): string {
+    this.portals++;
+    return `velt_p${this.portals}`;
   }
 
   /** `run` of a statement without values. */
