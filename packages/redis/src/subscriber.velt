@@ -2,7 +2,7 @@
 // `psubscribe`, which open one.
 //
 // A subscriber owns its own connection in subscribed mode. One task (`run`) parses what the server
-// pushes: `message` / `pmessage` wake the `next()` that waits longest, or are kept for a later one
+// pushes: `message` / `pmessage` go to the `next()` that waits longest, or are kept for a later one
 // or for `for await (const m of sub)` (nothing stores callbacks); (un)subscribe confirmations
 // complete the calls of `subscribe()` and `unsubscribe()` in order (subscription.velt), so those
 // return once the server has applied them (a message published afterwards is guaranteed to arrive).
@@ -23,7 +23,7 @@ import { open } from "./connection";
 import { Endpoint } from "./endpoint";
 import { closedHandle, errorOf, RedisError } from "./errors";
 import { closedFailure, Failure, ioFailure, protocolFailure, serverFailure } from "./failure";
-import { GAVE_UP, Taker, TIME_UP } from "./inbox";
+import { GAVE_UP, Handed, MESSAGE, Taker, TIME_UP } from "./inbox";
 import { RedisMessage } from "./message";
 import { RedisClient } from "./client";
 import { RawReply, ReplyNode } from "./raw_reply";
@@ -121,7 +121,7 @@ class Pushes {
     const left = h.with((l) => l.gaveUp(reason));
     answer(left.changes, why);
     for (const taker of left.takers) {
-      taker.wake.trySend(GAVE_UP);
+      taker.hand.trySend({ message: null, mark: GAVE_UP });
     }
   }
 
@@ -199,28 +199,33 @@ class Pushes {
       this.gap,
     );
     this.gap = false;
-    this.h.with((l) => l.deliver(m));
+    // Asked for first, and sent from here: a message is copied on its way through the lock.
+    const taker = this.h.with((l) => l.taker());
+    if (taker != null) {
+      taker.hand.trySend({ message: m, mark: MESSAGE });
+      return;
+    }
+    this.h.with((l) => l.keep(m));
   }
 }
 
-// What wakes the `next()` at `place`, or "ENOMSG" at `deadline`. The channel can't be used again: its
-// timer may still look at it.
-async function wokenBefore(h: Handle, place: Taker, deadline: f64): Promise<u8 | null> {
-  const woken = new AbortController();
-  spawn(expire(h, place, deadline, woken.signal));
-  const w = await place.wake.receive();
-  woken.abort();
-  return w;
+// What the `next()` at `place` gets, `TIME_UP` after `ms`. The channel can't be used again: its timer
+// may still look at it.
+async function handedWithin(h: Handle, place: Taker, ms: i64): Promise<Handed | null> {
+  const handed = new AbortController();
+  spawn(expire(h, place, ms, handed.signal));
+  const got = await place.hand.receive();
+  handed.abort();
+  return got;
 }
 
-// Ends the wait of a `next()` at `deadline`, unless `woken` is aborted before. It takes it out of
-// line first, so no message wakes a call that is gone.
-async function expire(h: Handle, place: Taker, deadline: f64, woken: AbortSignal) {
+// Ends the wait of a `next()` after `ms`, unless `handed` is aborted before. It takes it out of line
+// first: if it is no longer there, a message is on its way to it.
+async function expire(h: Handle, place: Taker, ms: i64, handed: AbortSignal) {
   // timing: the limit the caller asked for
-  const left = Math.ceil(Math.max(0, deadline - performance.now())) as i64;
-  await Promise.race([sleep(left), woken.whenAborted()]);
+  await Promise.race([sleep(ms), handed.whenAborted()]);
   if (h.with((l) => l.withdraw(place.id))) {
-    place.wake.trySend(TIME_UP);
+    place.hand.trySend({ message: null, mark: TIME_UP });
   }
 }
 
@@ -294,33 +299,37 @@ export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError>
    */
   async next(ms: i64 | null = null): Promise<RedisMessage | null> {
     const h = this.handle;
-    let taken = h.with((l) => l.next());
-    const deadline = ms == null ? 0.0 : performance.now() + (ms as f64);
-    while (taken.message == null) {
-      const place = taken.place;
-      if (place == null) {
-        if (taken.status == FAILED) {
-          throw errorOf(h.with((l) => l.why));
-        }
-        return null;
-      }
-      if (taken.status == STARTS) {
-        spawn(new Pushes(h).run(null));
-      }
-      const woken = ms == null ? await place.wake.receive() : await wokenBefore(h, place, deadline);
-      if (woken == null) {
-        return null;
-      }
-      if (woken == GAVE_UP) {
+    const taken = h.with((l) => l.next());
+    if (taken.message != null) {
+      return taken.message;
+    }
+    const place = taken.place;
+    if (place == null) {
+      if (taken.status == FAILED) {
         throw errorOf(h.with((l) => l.why));
       }
-      if (woken == TIME_UP) {
-        throw new RedisError("ENOMSG", `no message came in ${ms} ms`);
-      }
-      // Another call may have been quicker: then it waits again.
-      taken = ms == null ? h.with((l) => l.nextAfter(place.wake)) : h.with((l) => l.next());
+      return null;
     }
-    return taken.message;
+    if (taken.status == STARTS) {
+      spawn(new Pushes(h).run(null));
+    }
+    let got: Handed | null;
+    if (ms == null) {
+      got = await place.hand.receive();
+      h.with((l) => l.giveBack(place.hand));
+    } else {
+      got = await handedWithin(h, place, ms);
+    }
+    if (got == null) {
+      return null;
+    }
+    if (got.mark == GAVE_UP) {
+      throw errorOf(h.with((l) => l.why));
+    }
+    if (got.mark == TIME_UP) {
+      throw new RedisError("ENOMSG", `no message came in ${ms} ms`);
+    }
+    return got.message;
   }
 
   /**
@@ -386,7 +395,7 @@ export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError>
     const closed = closedHandle();
     answer(left.changes, { code: closed.code, message: closed.message, server: false });
     for (const taker of left.takers) {
-      taker.wake.close();
+      taker.hand.close();
     }
   }
 }

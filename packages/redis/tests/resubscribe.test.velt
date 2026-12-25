@@ -2,6 +2,7 @@
 // a real one ($VELT_TEST_REDIS_URL): it reconnects, subscribes to everything again and says that
 // messages may be missing.
 import { connect, RedisError, RedisMessage, RedisSubscriber, subscribe } from "../src/lib";
+import { Inbox } from "../src/inbox";
 import { redisUrl, freshPrefix } from "./support/redis";
 import { listen, TcpListener, TcpStream } from "velt/net";
 import { Channel, channel } from "velt/sync";
@@ -513,4 +514,25 @@ export async function test_limits_that_race_with_messages() {
     total += n;
   }
   assertEq(total, 400);
+}
+
+// A message is kept only after the inbox said that no call waits. One that came in between gets it.
+export function test_a_call_that_comes_just_before_a_message_is_kept() {
+  const inbox = new Inbox();
+  assert(inbox.taker() == null, "nobody waits");
+  const first = inbox.wait();
+  const second = inbox.wait();
+  inbox.keep(new RedisMessage("a", "1", null));
+  assertEq(first.hand.tryReceive()?.message?.message, "1");
+  assert(second.hand.tryReceive() == null, "one message, one call");
+  assertEq(inbox.withdraw(first.id), false);
+  assertEq(inbox.withdraw(second.id), true);
+  // Nobody waits now: messages are kept in order, however many.
+  for (let i = 0; i < 200; i++) {
+    inbox.keep(new RedisMessage("a", `${i}`, null));
+  }
+  for (let i = 0; i < 200; i++) {
+    assertEq(inbox.take()?.message, `${i}`);
+  }
+  assert(inbox.take() == null, "all are taken");
 }

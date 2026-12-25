@@ -75,14 +75,13 @@ The full guide: https://veltlang.com/docs/packages/redis/.
   `psubscribe(target, patterns, opts = {})` (glob patterns) open a dedicated connection (to the
   URL, or to the server and database a client uses) and resolve once the server confirmed.
 - `RedisSubscriber` (a handle): `next(ms?): Promise<RedisMessage | null>` (null after `close()`;
-  with `ms`, "ENOMSG" if none came in that many milliseconds),
-  `subscribe(channels)`, `unsubscribe(channels)`, `psubscribe(patterns)`, `punsubscribe(patterns)`,
-  `resubscribed(): Promise<bool>`, `close()` (from any task; closing again does nothing). A
-  subscriber is an `AsyncIterable<RedisMessage, RedisError>`: `for await (const m of sub)` receives
-  messages until `close()`; leaving the loop early keeps the subscription. Tasks may share one: each
-  message goes to one of them. To stop waiting use `next(ms)`: a `timeout(sub.next(), ms)` goes on
-  waiting unseen and takes the next message with it. What it does about a lost
-  connection: below.
+  with `ms`, "ENOMSG" if none came in that many milliseconds), `subscribe(channels)`,
+  `unsubscribe(channels)`, `psubscribe(patterns)`, `punsubscribe(patterns)`, `resubscribed():
+  Promise<bool>`, `close()` (from any task; closing again does nothing). A subscriber is an
+  `AsyncIterable<RedisMessage, RedisError>`: `for await (const m of sub)` receives messages until
+  `close()`; leaving the loop early keeps the subscription. Tasks may share one: each message goes
+  to one of them. To stop waiting use `next(ms)`: a `timeout(sub.next(), ms)` goes on waiting unseen
+  and takes the next message with it. What it does about a lost connection: below.
 - `RedisMessage { channel; message; pattern: string | null; afterGap: bool }` with `messageBytes():
   u8[]` and `channelBytes(): u8[]`; `message` and `channel` throw "ENOTUTF8" when they are not
   UTF-8.

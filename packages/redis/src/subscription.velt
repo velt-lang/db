@@ -12,7 +12,7 @@ import { Channel, channel } from "velt/sync";
 import { AbortController } from "velt/task";
 import { Endpoint } from "./endpoint";
 import { closedFailure, Failure } from "./failure";
-import { Inbox, Taker } from "./inbox";
+import { Handed, Inbox, Taker } from "./inbox";
 import { RedisMessage } from "./message";
 import { encodeCommand } from "./resp";
 
@@ -250,21 +250,25 @@ export class Subscription {
     return { message: null, place: this.inbox.wait(), status: this.start() ? STARTS : WAITS };
   }
 
-  /** `next()` once more, after it was woken through `wake`, which it needs no more. */
-  nextAfter(wake: Channel<u8>): Taken {
-    this.inbox.giveBack(wake);
-    return this.next();
+  /** A `next()` was answered through `hand`, which it needs no more. */
+  giveBack(hand: Channel<Handed>) {
+    this.inbox.giveBack(hand);
   }
 
-  /** A `next()` waited long enough: false if it was woken already. */
+  /** A `next()` waited long enough: false if it was answered already. */
   withdraw(id: i64): bool {
     return this.inbox.withdraw(id);
   }
 
-  /** A message came. */
-  deliver(m: RedisMessage) {
+  /** A message came: the `next()` to hand it to; null if none waits. */
+  taker(): Taker | null {
+    return this.inbox.taker();
+  }
+
+  /** Keeps a message for a later `next()`. */
+  keep(m: RedisMessage) {
     if (!this.closed) {
-      this.inbox.deliver(m);
+      this.inbox.keep(m);
     }
   }
 
