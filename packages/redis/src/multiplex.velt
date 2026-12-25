@@ -91,6 +91,19 @@ export function closeClient(client: Client) {
   if (s != null) {
     s.abort();
   }
+  // What waits on the server may do so for ever: it doesn't get to finish.
+  for (const c of client.with((l) => l.letGo())) {
+    abortClient(c);
+  }
+}
+
+/** Closes `client` at once: the commands in flight fail. */
+export function abortClient(client: Client) {
+  const { stream, waiting } = client.with((l) => l.abandon());
+  stream?.abort();
+  for (const w of waiting) {
+    failTo(w.done, closedFailure());
+  }
 }
 
 /** Whether `close()` was called. */

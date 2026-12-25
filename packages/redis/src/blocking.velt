@@ -1,0 +1,38 @@
+// redis (internal): commands that wait on the server (`blpop`, `brpop`), on connections of their own.
+//
+// Redis answers one connection's commands in order, so one that waits holds up all that come after
+// it. Each such call therefore gets a connection to itself. The client keeps a few for later calls
+// (`Line.lend`) and ends them with itself. One that was lost is kept too: like the client's own it is
+// opened again by the next command.
+
+import { closedHandle } from "./errors";
+import { Client, Lent } from "./line";
+import { abortClient, endpointOf, isClosed, openClient } from "./multiplex";
+import { RawReply } from "./raw_reply";
+import { run } from "./run";
+
+/** Runs `args`, which may wait, on a connection no other command uses meanwhile. */
+export async function runBlocking(client: Client, args: string[]): Promise<RawReply> {
+  const lent = client.with((l) => l.lend()) ?? (await another(client));
+  try {
+    return await run(lent.client, args);
+  } catch (e) {
+    // `close()` ended it.
+    throw isClosed(client) ? closedHandle() : e;
+  } finally {
+    const surplus = client.with((l) => l.takeBack(lent.id));
+    if (surplus != null) {
+      abortClient(surplus);
+    }
+  }
+}
+
+async function another(client: Client): Promise<Lent> {
+  const c = await openClient(endpointOf(client));
+  const lent = client.with((l) => l.adopt(c));
+  if (lent == null) {
+    abortClient(c);
+    throw closedHandle();
+  }
+  return lent;
+}

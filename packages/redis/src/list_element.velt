@@ -1,0 +1,7 @@
+// `ListElement`: what `blpop` and `brpop` took off a list.
+
+/** An element taken off the list `key`: `value` is a `string`, or a `u8[]` from the `Bytes` calls. */
+export struct ListElement<V> {
+  key: string;
+  value: V;
+}

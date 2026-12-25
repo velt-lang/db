@@ -1,0 +1,266 @@
+// `blpop` and `brpop`, which wait on connections of their own, against a real server
+// ($VELT_TEST_REDIS_URL; the tests that need it return at once without it) and fake ones.
+import { connect, ListElement, RedisClient, RedisError } from "../src/lib";
+import { redisUrl, freshPrefix, cleanup } from "./support/redis";
+import { Line, MAX_IDLE } from "../src/line";
+import { textPayload } from "../src/payload";
+import { ONE } from "../src/slot";
+import { parseUrl } from "../src/url";
+import { listen, streamPair, TcpStream } from "velt/net";
+import { Channel, channel } from "velt/sync";
+
+function shown(e: ListElement<string> | null): string {
+  return e == null ? "null" : `${e.key}: ${e.value}`;
+}
+
+async function outcome(p: Promise<ListElement<string> | null, RedisError>): Promise<string> {
+  try {
+    return shown(await p);
+  } catch (e) {
+    return `${e.code}: ${e.message}`;
+  }
+}
+
+export async function test_an_element_that_is_there_comes_at_once() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  await c.rpush(`${p}b`, ["1", "2", "3"]);
+  assertEq(shown(await c.blpop([`${p}a`, `${p}b`], 0)), `${p}b: 1`);
+  assertEq(shown(await c.brpop([`${p}a`, `${p}b`], 0)), `${p}b: 3`);
+  await c.rpush(`${p}b`, [[255u8], [254u8]]);
+  assertEq((await c.brpopBytes([`${p}b`], 1))?.value, [254]);
+  const one = await c.blpopBytes([`${p}b`], 1);
+  assertEq(one?.key, `${p}b`);
+  assertEq(one?.value, [50]);
+  assertEq(
+    await outcome(c.blpop([`${p}b`], 1)),
+    "ENOTUTF8: the value is not UTF-8 text: read it with blpopBytes (this one is off the list now)",
+  );
+  assertEq(shown(await c.blpop([`${p}b`], 0.02)), "null");
+  await c.set(`${p}text`, "v");
+  assert((await outcome(c.blpop([`${p}text`], 1))).startsWith("WRONGTYPE"), "not a list");
+  // The connection that gave the error is used again.
+  await c.rpush(`${p}b`, ["4"]);
+  assertEq(shown(await c.blpop([`${p}b`], 1)), `${p}b: 4`);
+  assertEq(await cleanup(c, p), 1);
+  c.close();
+}
+
+// Calls that wait hold up neither other commands nor one another, and each gets one element.
+export async function test_waiting_calls_do_not_hold_up_the_client() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const calls: Promise<string>[] = [];
+  for (let i = 0; i < 10; i++) {
+    calls.push(spawn(outcome(c.blpop([`${p}q`], 0))));
+  }
+  for (let i = 0; i < 10; i++) {
+    assertEq(await c.ping(), "PONG");
+  }
+  await c.rpush(`${p}q`, Array.from("0123456789"));
+  const got = await Promise.all(calls);
+  got.sort();
+  assertEq(got, Array.from("0123456789").map((n) => `${p}q: ${n}`));
+  c.close();
+}
+
+// `close()` ends the calls that wait, with "EBADF", and their connections.
+export async function test_close_ends_the_calls_that_wait() {
+  const l = await listen("127.0.0.1:0");
+  const blocked = channel<bool>(4);
+  const left = channel<bool>(4);
+  spawn(async () => {
+    for (let i = 0; i < 3; i++) {
+      const s = await l.accept();
+      spawn(silent(s, i > 0));
+    }
+    l.close();
+  });
+  async function silent(s: TcpStream, blocks: bool) {
+    try {
+      if (blocks) {
+        await s.readString();
+        blocked.trySend(true);
+      }
+      while ((await s.readString()).length > 0) {}
+    } catch (e) {}
+    s.close();
+    left.trySend(true);
+  }
+  const c = await connect(`redis://127.0.0.1:${l.port}`);
+  const first = spawn(outcome(c.blpop(["a"], 0)));
+  const second = spawn(outcome(c.brpop(["a"], 0)));
+  await blocked.receive();
+  await blocked.receive();
+  c.close();
+  assertEq(await first, "EBADF: handle is closed");
+  assertEq(await second, "EBADF: handle is closed");
+  for (let i = 0; i < 3; i++) {
+    assertEq(await left.receive(), true);
+  }
+  assertEq(await outcome(c.blpop(["a"], 0)), "EBADF: handle is closed");
+}
+
+// A connection is used again by later calls. One lost while a call waits fails that call, and the
+// next one opens it again.
+export async function test_a_connection_is_kept_and_opened_again() {
+  const l = await listen("127.0.0.1:0");
+  spawn(async () => {
+    const main = await l.accept();
+    const first = await l.accept();
+    for (const n of ["1", "2"]) {
+      await first.readString();
+      await first.write(`*2\r\n$1\r\na\r\n$1\r\n${n}\r\n`);
+    }
+    await first.readString();
+    first.close();
+    const second = await l.accept();
+    l.close();
+    await second.readString();
+    await second.write("*2\r\n$1\r\na\r\n$1\r\n3\r\n");
+    try {
+      while ((await second.readString()).length > 0) {}
+    } catch (e) {}
+    second.close();
+    main.close();
+  });
+  const c = await connect(`redis://127.0.0.1:${l.port}`);
+  assertEq(await outcome(c.blpop(["a"], 0)), "a: 1");
+  assertEq(await outcome(c.blpop(["a"], 0)), "a: 2");
+  assert((await outcome(c.blpop(["a"], 0))).startsWith("ECONNRESET"), "lost while it waited");
+  assertEq(await outcome(c.blpop(["a"], 0)), "a: 3");
+  c.close();
+}
+
+// A client closed while a call's connection is being opened again must not send that call when it is
+// open: it would take an element off the list for no one.
+export async function test_a_call_that_was_ended_is_not_sent() {
+  const [a, b] = streamPair();
+  const url = "redis://127.0.0.1";
+  const line = new Line({ url: url, ca: "", target: parseUrl(url) }, a);
+  line.lost();
+  line.submit(textPayload("BLPOP"), 1, ONE);
+  const left = line.abandon();
+  assertEq(left.waiting.length, 1);
+  assert(left.stream == null, "there is no connection to abort");
+  const [c, d] = streamPair();
+  line.install(c);
+  let sent = "";
+  try {
+    sent = await d.readString();
+  } catch (e) {}
+  assertEq(sent, "");
+  for (const s of [a, b, c, d]) {
+    s.close();
+  }
+}
+
+async function element(
+  s: TcpStream,
+  asked: Channel<bool>,
+  answer: Channel<bool>,
+  left: Channel<bool>,
+) {
+  try {
+    await s.readString();
+    asked.trySend(true);
+    await answer.receive();
+    await s.write("*2\r\n$1\r\na\r\n$1\r\nx\r\n");
+    while ((await s.readString()).length > 0) {}
+  } catch (e) {}
+  s.close();
+  left.trySend(true);
+}
+
+// However many calls waited at once, the client keeps only a few of their connections, and closes
+// those too when it is closed.
+export async function test_only_a_few_idle_connections_are_kept() {
+  const l = await listen("127.0.0.1:0");
+  const asked = channel<bool>();
+  const answer = channel<bool>();
+  const left = channel<bool>();
+  spawn(async () => {
+    const main = await l.accept();
+    for (let i = 0; i < 12; i++) {
+      spawn(element(await l.accept(), asked, answer, left));
+    }
+    l.close();
+    try {
+      while ((await main.readString()).length > 0) {}
+    } catch (e) {}
+    main.close();
+  });
+  const c = await connect(`redis://127.0.0.1:${l.port}`);
+  const calls: Promise<string>[] = [];
+  for (let i = 0; i < 12; i++) {
+    calls.push(spawn(outcome(c.blpop(["a"], 0))));
+  }
+  for (let i = 0; i < 12; i++) {
+    await asked.receive();
+  }
+  answer.close();
+  for (const got of await Promise.all(calls)) {
+    assertEq(got, "a: x");
+  }
+  const kept = MAX_IDLE as i64;
+  for (let i: i64 = 0; i < 12 - kept; i++) {
+    await left.receive();
+  }
+  await sleep(30); // timing: one closed by mistake would show by then
+  assertEq(left.length, 0);
+  c.close();
+  for (let i: i64 = 0; i < kept; i++) {
+    await left.receive();
+  }
+}
+
+async function worker(c: RedisClient, key: string): Promise<i64> {
+  let done: i64 = 0;
+  while (true) {
+    const job = await c.blpop([key], 0);
+    if (job == null || job.value == "stop") {
+      return done;
+    }
+    done++;
+  }
+}
+
+export async function test_many_workers_share_a_queue() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const workers: Promise<i64, RedisError>[] = [];
+  for (let i = 0; i < 20; i++) {
+    workers.push(spawn(worker(c, `${p}jobs`)));
+  }
+  for (let i = 0; i < 25; i++) {
+    const jobs: string[] = [];
+    for (let k = 0; k < 20; k++) {
+      jobs.push(`${i}:${k}`);
+    }
+    await c.rpush(`${p}jobs`, jobs);
+  }
+  const stops: string[] = [];
+  for (let i = 0; i < 20; i++) {
+    stops.push("stop");
+  }
+  await c.rpush(`${p}jobs`, stops);
+  let done: i64 = 0;
+  for (const n of await Promise.all(workers)) {
+    done += n;
+  }
+  assertEq(done, 500);
+  assertEq(await cleanup(c, p), 0);
+  c.close();
+}

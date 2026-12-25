@@ -8,6 +8,7 @@
 import { RawReply } from "./raw_reply";
 import { RedisError } from "./errors";
 import { ARRAY, BYTES, ERROR, INT, NIL, STATUS, STRING } from "./resp";
+import { ListElement, ZMember } from "./types";
 import { asBytes, asText, notText, Text, textAt } from "./text";
 
 /** What a reply node is. */
@@ -145,6 +146,51 @@ export function replyInt(r: RawReply): i64 {
     throw unexpected(r);
   }
   return r.nodes[0].num;
+}
+
+/** An integer reply that may be nil. */
+export function replyNullableInt(r: RawReply): i64 | null {
+  return r.nodes[0].tag == NIL ? null : replyInt(r);
+}
+
+/** What `blpop` gives: the list's key and the element's text; null for nil, when its time is up. */
+export function replyElement(r: RawReply, use: string): ListElement<string> | null {
+  if (r.nodes[0].tag == NIL) {
+    return null;
+  }
+  expectPair(r);
+  return { key: elementKey(r), value: nodeText(r, 2, use) };
+}
+
+/** `replyElement` as the bytes that came. */
+export function replyElementBytes(r: RawReply): ListElement<u8[]> | null {
+  if (r.nodes[0].tag == NIL) {
+    return null;
+  }
+  expectPair(r);
+  return { key: elementKey(r), value: asBytes(textAt(r, 2)) };
+}
+
+function expectPair(r: RawReply) {
+  if (r.nodes[0].tag != ARRAY || r.nodes.length != 3) {
+    throw unexpected(r);
+  }
+}
+
+// The key is one the caller gave, so it is text.
+function elementKey(r: RawReply): string {
+  return r.nodes[1].text;
+}
+
+/** Members and their scores, one after the other (`WITHSCORES`). */
+export function replyMembers(r: RawReply, use: string): ZMember[] {
+  const xs = replyStrings(r, use);
+  const out: ZMember[] = [];
+  out.reserve((xs.length as usize) / 2);
+  for (let i: usize = 0; i + 1 < xs.length; i += 2) {
+    out.push({ member: xs[i], score: parseScore(xs[i + 1]) });
+  }
+  return out;
 }
 
 // That `r` is an array.

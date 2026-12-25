@@ -35,28 +35,38 @@ The full guide: https://veltlang.com/docs/packages/redis/.
     value that is not UTF-8, and names the one to use; the connection stays usable. (`lpop` and
     `rpop` have taken the element off the list by then.) Keys, hash fields, channels and the
     members of sorted sets are text; `call` takes bytes in any place.
-  - Keys and strings: `get(key): string | null`, `getBytes(key): u8[] | null`, `set(key, value,
-    opts: SetOptions { ex?, px?, nx?, xx? } = {}): bool` (false when `nx`/`xx` prevented it),
-    `del(keys): i64`, `exists(keys): i64`, `expire(key, seconds): bool`, `pexpire(key, ms): bool`,
-    `ttl(key)`, `pttl(key)` (-1 no expiry, -2 missing), `persist(key): bool`, `incr`, `incrBy(key,
-    n)`, `decr`, `decrBy` (`i64`), `mget(keys): (string | null)[]`, `mgetBytes(keys): (u8[] |
-    null)[]`, `mset(entries: Map<string, string>)` (or `Map<string, u8[]>`), `keys(pattern):
-    string[]`, `ping(): string`.
-  - Hashes: `hget(key, field): string | null`, `hgetBytes(key, field): u8[] | null`, `hset(key,
-    field, value): i64`, `hmset(key, fields: Map<string, string>): i64`, `hgetall(key): Map<string,
-    string>`, `hgetallBytes(key): Map<string, u8[]>`, `hdel(key, fields): i64`, `hincrBy(key, field,
-    n): i64`, `hlen(key): i64`.
+  - Strings: `get(key): string | null`, `getBytes(key): u8[] | null`, `set(key, value, opts:
+    SetOptions = {}): bool` (false when `nx`/`xx` prevented it) with `SetOptions { ex?, px?, exat?,
+    pxat?, keepttl?, nx?, xx? }`, `getdel(key)`, `getdelBytes(key)`, `getex(key, opts: GetExOptions
+    { ex?, px?, persist? } = {})`, `getexBytes(key, opts)`, `mget(keys): (string | null)[]`,
+    `mgetBytes(keys): (u8[] | null)[]`, `mset(entries: Map<string, string>)` (or `Map<string,
+    u8[]>`), `incr(key)`, `incrBy(key, n)`, `decr(key)`, `decrBy(key, n)` (`i64`). `SETNX` is
+    `set(key, value, { nx: true })`.
+  - Keys: `del(keys): i64`, `exists(keys): i64`, `type(key): string` (`"none"` if missing),
+    `rename(key, newKey)`, `renamenx(key, newKey): bool`, `keys(pattern): string[]`. Expiry:
+    `expire(key, seconds): bool`, `pexpire(key, ms): bool`, `expireat(key, seconds): bool` and
+    `pexpireat(key, ms): bool` (Unix times), `ttl(key)`, `pttl(key)` (-1 no expiry, -2 missing),
+    `persist(key): bool`. And `ping(): string`.
+  - Hashes: `hget(key, field): string | null`, `hgetBytes(key, field): u8[] | null`, `hmget(key,
+    fields): (string | null)[]`, `hmgetBytes(key, fields): (u8[] | null)[]`, `hset(key, field,
+    value): i64`, `hmset(key, fields: Map<string, string>): i64`, `hgetall(key): Map<string,
+    string>`, `hgetallBytes(key): Map<string, u8[]>`, `hexists(key, field): bool`, `hdel(key,
+    fields): i64`, `hincrBy(key, field, n): i64`, `hlen(key): i64`.
   - Lists: `lpush(key, values)`, `rpush(key, values)` (new length), `lpop(key)`, `rpop(key)`
-    (`string | null`), `lpopBytes(key)`, `rpopBytes(key)` (`u8[] | null`),
-    `lrange(key, start, stop): string[]` (negative indexes count from the end),
-    `lrangeBytes(key, start, stop): u8[][]`, `llen(key)`.
+    (`string | null`), `lpopBytes(key)`, `rpopBytes(key)` (`u8[] | null`), `lrange(key, start,
+    stop): string[]` (negative indexes count from the end), `lrangeBytes(key, start, stop): u8[][]`,
+    `ltrim(key, start, stop)`, `llen(key)`.
+  - Lists, waiting for an element: `blpop(keys, seconds): ListElement<string> | null`, `brpop`,
+    `blpopBytes`, `brpopBytes` (`ListElement<u8[]>`), with `ListElement { key, value }`: below.
   - Sets: `sadd(key, members)`, `srem(key, members)` (`i64`), `smembers(key): string[]`,
-    `smembersBytes(key): u8[][]`,
-    `sismember(key, member): bool`, `scard(key)`.
+    `smembersBytes(key): u8[][]`, `sismember(key, member): bool`, `scard(key)`.
   - Sorted sets: `zadd(key, members: ZMember[]): i64` with `ZMember { member, score: f64 }`,
-    `zrange(key, start, stop): string[]`, `zrangeWithScores(...): ZMember[]`,
-    `zscore(key, member): f64 | null`, `zrem(key, members): i64`,
-    `zincrby(key, increment, member): f64`, `zcard(key)`. Infinite scores map to `±inf`.
+    `zrange(key, start, stop): string[]`, `zrangeWithScores(...): ZMember[]`, `zrangebyscore(key,
+    min, max, opts: ScoreRangeOptions { offset?, count? } = {}): string[]`,
+    `zrangebyscoreWithScores(...): ZMember[]`, `zrank(key, member)`, `zrevrank(key, member)` (`i64 |
+    null`), `zscore(key, member): f64 | null`, `zrem(key, members): i64`, `zincrby(key, increment,
+    member): f64`, `zcard(key)`. Infinite scores map to `±inf`; `min` and `max` are numbers or as
+    Redis writes them (`"(5"` leaves out 5, `"-inf"`).
   - Loops over a large collection, a page at a time: `scan(opts)` (keys), `sscan(key, opts)`
     (members), `sscanBytes(key, opts)` (`u8[]`), `hscan(key, opts)` (`[field, value]`),
     `hscanBytes(key, opts)` (`[string, u8[]]`), `zscan(key, opts)` (`ZMember`), all with `opts:
@@ -65,16 +75,17 @@ The full guide: https://veltlang.com/docs/packages/redis/.
     `(string | u8[])[]`.
   - `publish(channel, message): i64` (number of receivers).
   - `pipeline()` / `multi(): RedisPipeline`; `duplicate(): Promise<RedisClient>` (a second
-    connection, e.g. for blocking commands like `BLPOP`); `close()`.
+    connection, e.g. for other commands that wait, like `BLMOVE`); `close()`.
 - `RedisReply { kind: "nil" | "status" | "error" | "int" | "string" | "array"; text; int;
   items }` with `isNull()`, `isError()`, `asString(): string | null`, `asBytes(): u8[] | null`,
   `asInt(): i64 | null`, `asStrings(): string[]`. It keeps the bytes that came: `text`,
   `asString()` and `asStrings()` throw "ENOTUTF8" for a string that is not UTF-8.
-- `RedisPipeline`: queue with `get set del incr incrBy expire hget hset lpush rpush sadd zadd
-  publish` or `call(args)` (all return nothing), then `exec(): Promise<RedisReply[]>`, one
-  reply per command. In a pipeline a rejected command is an `"error"` reply, not a throw; a
-  `multi()` transaction the server aborts throws `RedisError` "EXECABORT". `length` counts the
-  queued commands.
+- `RedisPipeline`: queue with `get set getdel mget del exists incr incrBy expire pexpire hget hset
+  hmget hgetall hdel lpush rpush lpop rpop lrange ltrim sadd srem smembers zadd zrem zrange zscore
+  publish` or `call(args)` (all return nothing), then `exec(): Promise<RedisReply[]>`, one reply per
+  command. In a pipeline a rejected command is an `"error"` reply, not a throw; a `multi()`
+  transaction the server aborts throws `RedisError` "EXECABORT". `length` counts the queued
+  commands.
 - `subscribe(target: string | RedisClient, channels, opts = {}): Promise<RedisSubscriber>` and
   `psubscribe(target, patterns, opts = {})` (glob patterns) open a dedicated connection (to the
   URL, or to the server and database a client uses) and resolve once the server confirmed.
@@ -126,9 +137,40 @@ Notes: the protocol is RESP2, written in Velt; sockets and TLS come from `velt/n
 connection is reopened automatically: commands already sent on it throw `RedisError` "ECONNRESET"
 (they may have run, so they are not resent); later commands wait while the client reconnects with
 exponential backoff (50 ms doubling to 2 s, for up to 10 s; then they throw the connect error and
-the next command tries again). Messages are pulled with `next()` or
-`for await`. The text of status and error replies is always a string (invalid bytes there read as
-U+FFFD). Not available on WebAssembly.
+the next command tries again). Messages are pulled with `next()` or `for await`. The text of status
+and error replies is always a string (invalid bytes there read as U+FFFD). `getdel`, `getex`, `exat`
+and `pxat` need Redis 6.2; everything else works from 6.0 on. Not available on WebAssembly.
+
+## Waiting for an element of a list
+
+`blpop` takes the first element off the first list that has one, and waits for one to be pushed:
+
+```ts
+import { connect } from "redis";
+
+async function main() {
+  const redis = await connect("redis://127.0.0.1:6379");
+  while (true) {
+    const job = await redis.blpop(["jobs:urgent", "jobs"], 30);
+    if (job == null) {
+      break; // nothing for 30 seconds
+    }
+    console.log(`${job.key}: ${job.value}`);
+  }
+  redis.close();
+}
+```
+
+`seconds` is how long to wait, a fraction too; `0` waits for ever, as in Redis. A command that waits
+would hold up all that come after it on its connection, so each call that waits has a connection of
+its own, open as long as it waits. The client keeps up to four of them for later calls and closes
+the others. `close()` ends the calls that wait with `"EBADF"`.
+
+**An element can be lost.** Redis takes it off the list before it sends it. If the connection breaks
+then (`"ECONNRESET"`), or the call was given up, no one has it. So limit the wait with `seconds`: a
+`timeout(redis.blpop(…), ms)` goes on waiting unseen and takes the next element with it. Work that
+must not be lost goes through a stream, or through `LMOVE`, which puts the element on a second list
+until the work is done.
 
 ## Going through a large collection
 
@@ -199,16 +241,17 @@ throws `"ECONNRESET"` and changed nothing.
 
 - `src/lib.velt`: the API (re-exports); `src/client.velt`, `subscriber.velt`, `pipeline.velt`,
   `reply.velt`, `message.velt`, `errors.velt`, `redis_connect_options.velt`, `set_options.velt`,
-  `scan_options.velt`, `z_member.velt`: one type each (`src/types.velt` re-exports the last four).
+  `get_ex_options.velt`, `scan_options.velt`, `score_range.velt`, `list_element.velt`,
+  `z_member.velt`: one type each (`src/types.velt` re-exports the last seven).
 - `src/resp.velt` and `raw_reply.velt`: the wire protocol; `src/url.velt` and `endpoint.velt`:
   connection URLs; `src/encoder.velt`: commands with values, text or bytes, as a `src/payload.velt`;
-  `src/args.velt`: `SET` and its options; `src/text.velt`: a string from the server, which may not
+  `src/args.velt`: commands with options; `src/text.velt`: a string from the server, which may not
   be UTF-8; `src/connection.velt`: TCP or TLS, the handshake and reconnecting;
   `src/read_buffer.velt`: what has arrived; `src/multiplex.velt`, `line.velt`, `reader.velt`,
   `slot.velt`, `waiting.velt`, `outcome.velt`, `failure.velt`: one connection shared by every task;
-  `src/run.velt`: one command; `src/scan.velt`: the scan loops; `src/subscription.velt`: a
-  subscriber's names and the changes to them; `src/inbox.velt`: its messages; `src/backoff.velt`:
-  the waits between attempts.
+  `src/run.velt`: one command; `src/blocking.velt`: commands that wait; `src/scan.velt`: the scan
+  loops; `src/subscription.velt`: a subscriber's names and the changes to them; `src/inbox.velt`:
+  its messages; `src/backoff.velt`: the waits between attempts.
 - `tests/`: `velt test` in this directory. `bytes.test.velt` has the values that are bytes,
   `resubscribe.test.velt` lost subscribers. Most need a server: set `VELT_TEST_REDIS_URL`
   (`redis://host:6379`), and for TLS `VELT_TEST_REDISS_URL` and `VELT_TEST_REDISS_CA` (a PEM file);

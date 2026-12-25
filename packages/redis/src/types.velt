@@ -1,6 +1,9 @@
-// redis (internal): the plain data types of the API: options and a sorted-set member.
+// redis (internal): the plain data types of the API: options, and what some commands give.
 
+export { GetExOptions } from "./get_ex_options";
+export { ListElement } from "./list_element";
 export { RedisConnectOptions } from "./redis_connect_options";
 export { ScanOptions } from "./scan_options";
+export { ScoreBound, ScoreRangeOptions } from "./score_range";
 export { SetOptions } from "./set_options";
 export { ZMember } from "./z_member";
