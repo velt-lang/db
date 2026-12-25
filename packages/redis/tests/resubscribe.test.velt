@@ -450,7 +450,7 @@ export async function test_a_next_whose_time_is_up_takes_no_message() {
     l.close();
     await heard(s);
     await s.write(confirms("subscribe", ["a"]));
-    for (const text of ["1", "2", "3"]) {
+    for (const text of ["1", "2", "3", "4"]) {
       await release.receive();
       await s.write(message("a", text));
     }
@@ -460,15 +460,18 @@ export async function test_a_next_whose_time_is_up_takes_no_message() {
   const impatient = nextWithin(sub, 20);
   const patient = nextWithin(sub, 60000);
   assertEq(await impatient, "ENOMSG");
+  const endless = nextWithin(sub, 9223372036854775807);
   release.trySend(true);
   assertEq(await patient, "1");
+  release.trySend(true);
+  assertEq(await endless, "2");
   assertEq(await nextWithin(sub, 1), "ENOMSG");
   release.trySend(true);
-  assertEq(await nextOf(sub), "a 2");
+  assertEq(await nextOf(sub), "a 3");
   // A channel is used again by later calls, but not while an earlier one's timer may end it.
   const soon = nextWithin(sub, 30);
   release.trySend(true);
-  assertEq(await soon, "3");
+  assertEq(await soon, "4");
   const last = spawn(nextOf(sub));
   await sleep(50); // timing: past the end of the timer before
   sub.close();
