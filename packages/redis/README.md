@@ -1,6 +1,6 @@
-# redis
+# velt/db/redis
 
-`import { connect, subscribe, psubscribe, RedisClient, RedisError, ZMember } from "redis"`. A Redis
+`import { connect, subscribe, psubscribe, RedisClient, RedisError, ZMember } from "velt/db/redis"`. A Redis
 client close to ioredis, written in Velt on `velt/net`, with no native code: strings with expiry,
 counters, hashes, lists, sets, sorted sets, pipelines, `MULTI`/`EXEC` transactions and pub/sub, over
 `redis://` or `rediss://` (TLS). One `RedisClient` is one multiplexed connection: commands from any
@@ -11,12 +11,12 @@ separate `createPool`).
 // package.velt
 dependencies: {
   // From this repository (there is no public registry yet):
-  redis: {
+  "velt/db/redis": {
     git: "https://github.com/velt-lang/db",
     branch: "main",
     path: "packages/redis",
   },
-  // Or a checkout: redis: { path: "../db/packages/redis" },
+  // Or a checkout: "velt/db/redis": { path: "../db/packages/redis" },
 },
 ```
 
@@ -119,7 +119,7 @@ The full guide: https://veltlang.com/docs/packages/redis/.
   `"ENOTUTF8"` for bytes read as text, or `"ENOMSG"` (`next(ms)`).
 
 ```ts
-import { connect, subscribe } from "redis";
+import { connect, subscribe } from "velt/db/redis";
 
 async function main() {
   const redis = await connect("redis://127.0.0.1:6379/0");
@@ -158,7 +158,7 @@ available on WebAssembly.
 ## Time limits
 
 ```ts
-import { connect } from "redis";
+import { connect } from "velt/db/redis";
 
 async function main() {
   const redis = await connect("redis://127.0.0.1:6379", {
@@ -194,7 +194,7 @@ over its limits; a subscriber has no use for `commandTimeout`.
 `blpop` takes the first element off the first list that has one, and waits for one to be pushed:
 
 ```ts
-import { connect } from "redis";
+import { connect } from "velt/db/redis";
 
 async function main() {
   const redis = await connect("redis://127.0.0.1:6379");
@@ -227,7 +227,7 @@ left, ends: its connection is closed and the next element stays on the list.
 A stream keeps its entries, and a group shares them out among consumers: work that must not be lost.
 
 ```ts
-import { connect } from "redis";
+import { connect } from "velt/db/redis";
 
 async function main() {
   const redis = await connect("redis://127.0.0.1:6379");
@@ -259,7 +259,7 @@ Redis allows a field name twice in one entry; the `Map` keeps the last value of 
 loops ask for a page at a time, and commands of other tasks go in between:
 
 ```ts
-import { connect } from "redis";
+import { connect } from "velt/db/redis";
 
 async function main() {
   const redis = await connect("redis://127.0.0.1:6379");
@@ -286,7 +286,7 @@ loop, `"ECONNRESET"` too if the connection is lost while a page is on its way.
 A script runs atomically on the server. One that is used again is a `RedisScript`:
 
 ```ts
-import { connect, RedisScript } from "redis";
+import { connect, RedisScript } from "velt/db/redis";
 
 const TAKE = new RedisScript(`
   local left = tonumber(redis.call("GET", KEYS[1]) or "0")
@@ -322,7 +322,7 @@ published in between are missed, and the subscriber says so:
   message, such as one that must drop a cache.
 
 ```ts
-import { RedisSubscriber, subscribe } from "redis";
+import { RedisSubscriber, subscribe } from "velt/db/redis";
 
 async function dropStale(sub: RedisSubscriber, cache: shared<Mutex<Map<string, string>>>) {
   while (await sub.resubscribed()) {
