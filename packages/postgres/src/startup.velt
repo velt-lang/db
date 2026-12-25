@@ -7,6 +7,7 @@ import { PgStream } from "./transport";
 import { channel } from "velt/sync";
 import {
   AUTHENTICATION,
+  BACKEND_KEY_DATA,
   ERROR_RESPONSE,
   errorFields,
   frameSize,
@@ -52,6 +53,11 @@ function startupPairs(c: PgConfig): string[] {
   if (app != null) {
     pairs.push("application_name");
     pairs.push(app);
+  }
+  const limit = c.statementTimeoutMs;
+  if (limit != null) {
+    pairs.push("statement_timeout");
+    pairs.push(`${limit}`);
   }
   const options = c.options;
   if (options != null) {
@@ -165,8 +171,10 @@ async function saslStep(input: Input, deadline: f64, want: i64): Promise<string>
   }
 }
 
-// Answers what the server asks, until `ReadyForQuery`.
-async function authenticate(c: PgConfig, input: Input, deadline: f64) {
+// Answers what the server asks, until `ReadyForQuery`; the body of `BackendKeyData`, null if the server
+// (or a proxy before it) sent none.
+async function authenticate(c: PgConfig, input: Input, deadline: f64): Promise<u8[] | null> {
+  let key: u8[] | null = null;
   while (true) {
     const at = await nextMessage(input, deadline);
     const b = input.buffer.bytes;
@@ -176,13 +184,17 @@ async function authenticate(c: PgConfig, input: Input, deadline: f64) {
       if (size == 6) {
         input.status = b[at + 5];
       }
-      return;
+      return key;
     }
     if (tag == ERROR_RESPONSE) {
       throw errorOf(errorFields(b, at + 5, at + size));
     }
+    if (tag == BACKEND_KEY_DATA) {
+      key = b.slice(at + 5, at + size);
+      continue;
+    }
     if (tag != AUTHENTICATION) {
-      // Parameters, the key for cancelling, notices.
+      // Parameters, notices.
       continue;
     }
     if (size < 9) {
@@ -229,11 +241,12 @@ async function attempt(
   const deadline = performance.now() + (c.startupTimeoutMs as f64);
   const stream = await socket(c, address, host, deadline);
   const input = new Input(stream, none);
+  let key: u8[] | null = null;
   try {
     const o = new Out(256);
     startup(o, startupPairs(c));
     await send(stream, o);
-    await authenticate(c, input, deadline);
+    key = await authenticate(c, input, deadline);
   } catch (e) {
     stream.abort();
     stream.close();
@@ -242,6 +255,9 @@ async function attempt(
   const home = channel<Input>(1);
   const line = new Line(stream, home, none);
   line.status = input.status;
+  if (key != null) {
+    line.cancelKey = { config: c, address: address, host: host, bytes: key };
+  }
   const conn: Conn = shared(new Mutex<Line>(line));
   input.conn = conn;
   input.parked = true;

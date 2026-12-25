@@ -1,0 +1,14 @@
+// postgres (internal): `CancelKey`, what it takes to stop a connection's statement (cancel.velt).
+
+import { PgConfig } from "./config";
+
+/** Where a connection's server is, and what proves to it that the connection is ours. */
+export struct CancelKey {
+  config: PgConfig;
+  /** `host:port`, the one of the connection string's that was connected to. */
+  address: string;
+  /** The host's name, for TLS. */
+  host: string;
+  /** The process number and secret of `BackendKeyData`, as they came. */
+  bytes: u8[];
+}

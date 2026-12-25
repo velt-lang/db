@@ -1,0 +1,76 @@
+// postgres (internal): `cancel`, stopping what a connection is running.
+//
+// The server takes a `CancelRequest` only as the first message of another connection, with the key it
+// gave the one to stop when that started. It answers nothing: it signals the session, if the key is
+// right, and closes. The statement then fails with "57014", or ended just before.
+
+import { CancelKey } from "./cancel_key";
+import { errorOf, PgError } from "./errors";
+import { cancelRequest, Out } from "./frontend";
+import { Conn } from "./line";
+import { ioError, socket } from "./socket";
+
+// While one of these lives, the connection doesn't go back to its pool: the server's signal may still
+// come, and would stop a statement of the next user.
+class Cancelling {
+  private conn: Conn;
+
+  constructor(conn: Conn) {
+    this.conn = conn;
+  }
+
+  [Symbol.dispose]() {
+    this.conn.with((l) => {
+      l.endCancel();
+    });
+  }
+}
+
+/** Asks the server to stop what the client numbered `generation` runs; nothing if that is nothing. */
+export async function cancel(conn: Conn, generation: i64): Promise<void> throws PgError {
+  const start = conn.with((l) => l.startCancel(generation));
+  if (start.why != null) {
+    throw errorOf(start.why);
+  }
+  const key = start.key;
+  if (key != null) {
+    const cancelling = new Cancelling(conn);
+    await request(key);
+  }
+}
+
+// Sends the request on a connection of its own, encrypted as the first one was, and waits until the
+// server closes it: by then it has signalled the session.
+async function request(key: CancelKey): Promise<void> throws PgError {
+  const deadline = performance.now() + (key.config.startupTimeoutMs as f64);
+  const s = await socket(key.config, key.address, key.host, deadline);
+  try {
+    const o = new Out(32);
+    cancelRequest(o, key.bytes);
+    await s.writeBytes(o.bytes, 0, o.len as number);
+  } catch (e) {
+    s.abort();
+    s.close();
+    throw ioError(e);
+  }
+  let late = false;
+  const rest: u8[] = Buffer.alloc(16);
+  try {
+    let open = true;
+    while (open && !late) {
+      const left = deadline - performance.now();
+      if (left <= 0 || (!s.buffered() && !(await s.tcp.readableWithin(left)))) {
+        late = true;
+      } else {
+        open = s.tryRead(rest, 0, 16) != null;
+      }
+    }
+  } catch (e) {
+    // It closed without a goodbye.
+  }
+  s.abort();
+  s.close();
+  if (late) {
+    throw new PgError("ETIMEDOUT", "the server did not take the request to cancel in time");
+  }
+}

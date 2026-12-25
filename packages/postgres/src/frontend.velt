@@ -2,9 +2,10 @@
 // byte, a length that counts itself, and a body (https://www.postgresql.org/docs/current/protocol-message-formats.html).
 // A `Bind` is written by `Encoder` (encoder.velt), which knows the statement's types.
 
-// StartupMessage's protocol version 3.0, and the code of an SSLRequest.
+// StartupMessage's protocol version 3.0, and the codes of an SSLRequest and a CancelRequest.
 const PROTOCOL_3_0: i64 = 196608;
 const SSL_REQUEST: i64 = 80877103;
+const CANCEL_REQUEST: i64 = 80877102;
 
 /** `src[from..to]` to `dst` at `at`; the caller has checked they are inside both. */
 export function copyBytes(src: u8[], dst: u8[], at: i64, from: i64, to: i64) {
@@ -161,6 +162,15 @@ export function startup(o: Out, pairs: string[]) {
 export function sslRequest(o: Out) {
   o.i32(8);
   o.i32(SSL_REQUEST);
+}
+
+/** `CancelRequest`: `key` is the body of the `BackendKeyData` the server sent. */
+export function cancelRequest(o: Out, key: u8[]) {
+  const at = o.len;
+  o.i32(0);
+  o.i32(CANCEL_REQUEST);
+  o.raw(key);
+  o.patch32(at, o.len - at);
 }
 
 /** `PasswordMessage` (cleartext or md5). */

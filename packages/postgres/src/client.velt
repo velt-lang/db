@@ -3,6 +3,7 @@
 // `Client` is a Copy handle like velt/net's sockets: pass and capture it freely (also into spawned
 // tasks: a client pipelines concurrent queries) and release it once with `close()`.
 
+import { cancel as cancelOn } from "./cancel";
 import { CopyReader } from "./copy_reader";
 import { CopyWriter } from "./copy_writer";
 import { startCopyFrom, startCopyTo } from "./copy_state";
@@ -157,6 +158,18 @@ export struct Client {
    */
   async copyTo(sql: string): Promise<CopyReader> {
     return CopyReader.of(await startCopyTo(this.handle, this.generation, sql));
+  }
+
+  /**
+   * Stops the statement this client is running, from another task: it throws "57014" there, and the
+   * client stays usable (a transaction must be rolled back, as after any error). Of statements sent
+   * together only the running one stops. Resolves once the server has the request, for which it
+   * opens a short connection of its own; does nothing if no statement is running. A statement that
+   * ends at that very moment is not stopped, and one started right behind it may be instead, so
+   * wait for the first one's outcome before the next.
+   */
+  async cancel(): Promise<void> {
+    await cancelOn(this.handle, this.generation);
   }
 
   /**
