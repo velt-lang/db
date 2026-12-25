@@ -1,0 +1,96 @@
+// redis (internal): `Inbox`, a subscriber's messages that nobody took yet, and the calls of `next()`
+// that wait for one. It lives behind the subscriber's lock (subscription.velt), so that giving up
+// answers exactly the calls that wait, each of them once.
+//
+// A call is not handed its message: it is woken, and takes the oldest one there is. So a message is
+// moved once, and one meant for a call that stopped waiting is there for another.
+
+import { Channel, channel } from "velt/sync";
+import { RedisMessage } from "./message";
+
+// What wakes a waiting `next()` (a number, which costs less to send than a failure would).
+/** There is a message to take. */
+export const MESSAGE: u8 = 0;
+/** There will be none: `Subscription.why` says why. */
+export const GAVE_UP: u8 = 1;
+/** Its time is up. */
+export const TIME_UP: u8 = 2;
+
+/** A `next()` in line. */
+export struct Taker {
+  id: i64;
+  wake: Channel<u8>;
+}
+
+// Past this many messages taken from the front, they are dropped once they are half of the array.
+const COMPACT_FROM: usize = 32;
+
+/** The messages of a subscriber, or the calls that wait for one. */
+export class Inbox {
+  // Messages nobody took: `messages[head..]`. Those before are taken, and null.
+  private messages: (RedisMessage | null)[] = [];
+  private head: usize = 0;
+  // The calls that wait, the first one first.
+  private takers: Taker[] = [];
+  private lastId: i64 = 0;
+  // A channel no call waits on, for the next one to use.
+  private spare: Channel<u8> | null = null;
+
+  /** The oldest message; null without one. */
+  take(): RedisMessage | null {
+    if (this.head == this.messages.length) {
+      return null;
+    }
+    const m = this.messages[this.head];
+    this.messages[this.head] = null;
+    this.head++;
+    if (this.head == this.messages.length) {
+      this.messages.length = 0;
+      this.head = 0;
+    } else if (this.head >= COMPACT_FROM && this.head * 2 >= this.messages.length) {
+      this.messages = this.messages.slice(this.head as i64);
+      this.head = 0;
+    }
+    return m;
+  }
+
+  /** A place in line for the next message. */
+  wait(): Taker {
+    const wake = this.spare ?? channel<u8>(1);
+    this.spare = null;
+    this.lastId++;
+    const taker: Taker = { id: this.lastId, wake: wake };
+    this.takers.push(taker);
+    return taker;
+  }
+
+  /** Leaves the line; false if it was woken already. */
+  withdraw(id: i64): bool {
+    const at = this.takers.findIndex((t) => t.id == id);
+    if (at < 0) {
+      return false;
+    }
+    this.takers.splice(at, 1);
+    return true;
+  }
+
+  /** A call is done with its channel. */
+  giveBack(wake: Channel<u8>) {
+    this.spare = wake;
+  }
+
+  /** A message came: wakes the call that waits longest. */
+  deliver(m: RedisMessage) {
+    this.messages.push(m);
+    if (this.takers.length > 0) {
+      this.takers.shift()?.wake.trySend(MESSAGE);
+    }
+  }
+
+  /** Every call that waits, taken out of line. */
+  dismiss(): Taker[] {
+    const takers = this.takers;
+    this.takers = [];
+    return takers;
+  }
+}

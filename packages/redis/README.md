@@ -74,11 +74,14 @@ The full guide: https://veltlang.com/docs/packages/redis/.
 - `subscribe(target: string | RedisClient, channels, opts = {}): Promise<RedisSubscriber>` and
   `psubscribe(target, patterns, opts = {})` (glob patterns) open a dedicated connection (to the
   URL, or to the server and database a client uses) and resolve once the server confirmed.
-- `RedisSubscriber` (a handle): `next(): Promise<RedisMessage | null>` (null after `close()`),
+- `RedisSubscriber` (a handle): `next(ms?): Promise<RedisMessage | null>` (null after `close()`;
+  with `ms`, "ENOMSG" if none came in that many milliseconds),
   `subscribe(channels)`, `unsubscribe(channels)`, `psubscribe(patterns)`, `punsubscribe(patterns)`,
   `resubscribed(): Promise<bool>`, `close()` (from any task; closing again does nothing). A
   subscriber is an `AsyncIterable<RedisMessage, RedisError>`: `for await (const m of sub)` receives
-  messages until `close()`; leaving the loop early keeps the subscription. What it does about a lost
+  messages until `close()`; leaving the loop early keeps the subscription. Tasks may share one: each
+  message goes to one of them. To stop waiting use `next(ms)`: a `timeout(sub.next(), ms)` goes on
+  waiting unseen and takes the next message with it. What it does about a lost
   connection: below.
 - `RedisMessage { channel; message; pattern: string | null; afterGap: bool }` with `messageBytes():
   u8[]` and `channelBytes(): u8[]`; `message` and `channel` throw "ENOTUTF8" when they are not
@@ -86,7 +89,7 @@ The full guide: https://veltlang.com/docs/packages/redis/.
 - `RedisError { code, message }`: `code` is the server's error code for error replies
   (`"WRONGTYPE"`, `"ERR"`, `"NOAUTH"`, `"WRONGPASS"`, `"EXECABORT"`, …), an I/O code
   (`"ECONNREFUSED"`, `"ECONNRESET"`, `"ETIMEDOUT"`, `"EINVAL"` for a bad URL or argument), or
-  `"ENOTUTF8"` for bytes read as text.
+  `"ENOTUTF8"` for bytes read as text, or `"ENOMSG"` (`next(ms)`).
 
 ```ts
 import { connect, subscribe } from "redis";
@@ -155,10 +158,11 @@ async function main() {
 }
 ```
 
-After 10 s without a connection `next()` throws the connect error (`"ECONNREFUSED"`), and calling it
-again tries again. If the server refuses the password or the names (`"NOPERM"`), it throws that at
-once. `subscribe()`, `unsubscribe()` and the two for patterns wait while there is no connection; one
-the server had not confirmed when the connection was lost throws `"ECONNRESET"` and changed nothing.
+After 10 s without a connection every `next()` that waits throws the connect error
+(`"ECONNREFUSED"`), and calling it again tries again. If the server refuses the password or the
+names (`"NOPERM"`), it throws that at once. `subscribe()`, `unsubscribe()` and the two for patterns
+wait while there is no connection; one the server had not confirmed when the connection was lost
+throws `"ECONNRESET"` and changed nothing.
 
 ## Layout and tests
 
@@ -171,8 +175,8 @@ the server had not confirmed when the connection was lost throws `"ECONNRESET"` 
   be UTF-8; `src/connection.velt`: TCP or TLS, the handshake and reconnecting;
   `src/read_buffer.velt`: what has arrived; `src/multiplex.velt`, `line.velt`, `reader.velt`,
   `slot.velt`, `waiting.velt`, `outcome.velt`, `failure.velt`: one connection shared by every task;
-  `src/subscription.velt`: a subscriber's names and the changes to them; `src/backoff.velt`: the
-  waits between attempts.
+  `src/subscription.velt`: a subscriber's names and the changes to them; `src/inbox.velt`: its
+  messages; `src/backoff.velt`: the waits between attempts.
 - `tests/`: `velt test` in this directory. `bytes.test.velt` has the values that are bytes,
   `resubscribe.test.velt` lost subscribers. Most need a server: set `VELT_TEST_REDIS_URL`
   (`redis://host:6379`), and for TLS `VELT_TEST_REDISS_URL` and `VELT_TEST_REDISS_CA` (a PEM file);

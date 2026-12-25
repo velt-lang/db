@@ -4,13 +4,24 @@
 // A change is written under the lock and takes its place in line, as a command does (line.velt): the
 // server confirms changes in the order they were sent, one push for each name. So tasks can change
 // names at once, and one that gives up waiting leaves the others in order.
+//
+// The messages and the calls of `next()` that wait for them are behind the same lock (inbox.velt).
 
 import { TcpStream } from "velt/net";
 import { Channel, channel } from "velt/sync";
 import { AbortController } from "velt/task";
 import { Endpoint } from "./endpoint";
-import { Failure } from "./failure";
+import { closedFailure, Failure } from "./failure";
+import { Inbox, Taker } from "./inbox";
+import { RedisMessage } from "./message";
 import { encodeCommand } from "./resp";
+
+// What `Subscription.install` did with a connection.
+export const CLOSED: u8 = 0;
+/** It works: there is nothing to subscribe to again. */
+export const READY: u8 = 1;
+/** Whether it does shows once the server confirmed the names of before. */
+export const RESTORING: u8 = 2;
 
 /** What became of a change: `failure` is null once the server confirmed every name. */
 export struct Ack {
@@ -42,6 +53,29 @@ export struct Confirmed {
   restored: bool;
 }
 
+/** What `Subscription.next` found: a message, or a place in line, or neither (see `status`). */
+export struct Taken {
+  message: RedisMessage | null;
+  place: Taker | null;
+  /** `WAITS`, `STARTS`, `FAILED` or `ENDED`. */
+  status: u8;
+}
+
+/** There is a message, or a place in line for one. */
+export const WAITS: u8 = 0;
+/** The same, and nothing is reading or reconnecting: the caller starts it. */
+export const STARTS: u8 = 1;
+/** There is no connection, and nobody was told `why` yet. */
+export const FAILED: u8 = 2;
+/** The subscriber is closed. */
+export const ENDED: u8 = 3;
+
+/** What giving up leaves to tell. */
+export struct Abandoned {
+  changes: Change[];
+  takers: Taker[];
+}
+
 /** What a connection's end leaves to do. */
 export struct Dropped {
   changes: Change[];
@@ -61,8 +95,11 @@ export class Subscription {
   private closed: bool = false;
   // Whether a task reads the connection or opens the next one.
   private running: bool = true;
-  // Whether `next()` threw why the last such task gave up.
-  private told: bool = false;
+  /** Why the last such task gave up. */
+  why: Failure = closedFailure();
+  // Whether a `next()` has yet to throw it.
+  private untold: bool = false;
+  private inbox: Inbox = new Inbox();
   // What the server confirmed: subscribed to again after a reconnect.
   private channels: Set<string> = new Set<string>();
   private patterns: Set<string> = new Set<string>();
@@ -112,31 +149,37 @@ export class Subscription {
   private start(): bool {
     const starts = !this.running;
     this.running = true;
+    this.untold = false;
     return starts;
   }
 
-  /** The server confirmed `name`. */
-  confirmed(name: string): Confirmed {
+  /**
+   * The server confirmed one name of the first change in line. The change takes effect with its last
+   * name: one that is cut off halfway fails, and the subscriber listens to what it did before.
+   */
+  confirmed(): Confirmed {
     if (this.sent.length == 0) {
       return { change: null, restored: false };
     }
     const c = this.sent[0];
-    const names = c.patterns ? this.patterns : this.channels;
-    if (c.subscribe) {
-      names.add(name);
-    } else {
-      names.delete(name);
-    }
     this.confirmedNames++;
     if (this.confirmedNames < c.names.length) {
       return { change: null, restored: false };
     }
     this.shift();
-    if (c.done != null) {
-      return { change: c, restored: false };
+    if (c.done == null) {
+      this.restoring--;
+      return { change: null, restored: this.restoring == 0 };
     }
-    this.restoring--;
-    return { change: null, restored: this.restoring == 0 };
+    const names = c.patterns ? this.patterns : this.channels;
+    for (const name of c.names) {
+      if (c.subscribe) {
+        names.add(name);
+      } else {
+        names.delete(name);
+      }
+    }
+    return { change: c, restored: false };
   }
 
   /** The server refused the first change in line, all of it. */
@@ -166,11 +209,10 @@ export class Subscription {
 
   /**
    * The next connection is open: subscribes to every name again, before the changes that waited.
-   * False if the subscriber was closed meanwhile.
    */
-  install(s: TcpStream): bool {
+  install(s: TcpStream): u8 {
     if (this.closed) {
-      return false;
+      return CLOSED;
     }
     this.stream = s;
     for (const patterns of [false, true]) {
@@ -189,36 +231,71 @@ export class Subscription {
         this.waiting.push(c);
       }
     }
-    return true;
+    return this.listens ? RESTORING : READY;
   }
 
-  /** No more attempts, until someone asks for one: the changes that waited. */
-  gaveUp(): Change[] {
+  /** `next()`: the oldest message, or what to do without one. */
+  next(): Taken {
+    const message = this.inbox.take();
+    if (message != null) {
+      return { message: message, place: null, status: WAITS };
+    }
+    if (this.closed) {
+      return { message: null, place: null, status: ENDED };
+    }
+    if (this.untold) {
+      this.untold = false;
+      return { message: null, place: null, status: FAILED };
+    }
+    return { message: null, place: this.inbox.wait(), status: this.start() ? STARTS : WAITS };
+  }
+
+  /** `next()` once more, after it was woken through `wake`, which it needs no more. */
+  nextAfter(wake: Channel<u8>): Taken {
+    this.inbox.giveBack(wake);
+    return this.next();
+  }
+
+  /** A `next()` waited long enough: false if it was woken already. */
+  withdraw(id: i64): bool {
+    return this.inbox.withdraw(id);
+  }
+
+  /** A message came. */
+  deliver(m: RedisMessage) {
+    if (!this.closed) {
+      this.inbox.deliver(m);
+    }
+  }
+
+  /**
+   * No more attempts, until someone asks for one. Every `next()` that waits is told why; without
+   * any, the next one is.
+   */
+  gaveUp(why: Failure): Abandoned {
     this.running = false;
-    this.told = false;
+    const takers = this.inbox.dismiss();
+    this.why = why;
+    this.untold = takers.length == 0;
     const waiting = this.waiting;
     this.waiting = [];
-    return waiting;
+    return { changes: waiting, takers: takers };
   }
 
-  /** `next()` threw why no more messages come. */
-  tell() {
-    this.told = true;
-  }
-
-  /** `next()` wants messages: whether it has to start a task that reconnects. */
-  wants(): bool {
-    return !this.closed && this.told && this.start();
-  }
-
-  /** `close()`: the changes that will not be confirmed, and the socket to abort. */
-  close(): { changes: Change[]; stream: TcpStream | null } {
+  /** `close()`: what waits, for which nothing will come, and the socket to abort. */
+  close(): { left: Abandoned; stream: TcpStream | null } {
     this.closed = true;
     this.back.close();
     this.stop.abort();
     const changes = this.sent.concat(this.waiting);
     this.sent = [];
     this.waiting = [];
-    return { changes: changes, stream: this.stream };
+    const takers = this.inbox.dismiss();
+    this.inbox = new Inbox();
+    return { left: { changes: changes, takers: takers }, stream: this.stream };
+  }
+
+  get isClosed(): bool {
+    return this.closed;
   }
 }
