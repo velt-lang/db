@@ -320,6 +320,23 @@ function compile(s: shared<State>, sql: string, flags: u32): Ptr<sqlite3_stmt> |
   return stmt;
 }
 
+/**
+ * The statement of `sql` compiled for one run, which the caller finalizes; the caller is inside the
+ * gate of an open connection.
+ */
+export function compileOnce(s: shared<State>, sql: string): shared<Info> | SqliteError {
+  const made = compile(s, sql, 0);
+  return made instanceof SqliteError ? made : shared(new Info(made, -1));
+}
+
+/** Finalizes a statement of `compileOnce`; the caller is inside the gate. */
+export function finalize(stmt: Ptr<sqlite3_stmt>) {
+  // SAFETY: inside the gate, and nothing uses the statement after this.
+  unsafe {
+    sqlite3_finalize(stmt);
+  }
+}
+
 /** The statement of `sql`, compiled now or kept from before, for a new handle. */
 export function prepare(s: shared<State>, sql: string): shared<Info> | SqliteError {
   s.enter();
