@@ -264,7 +264,10 @@ export async function test_messages() {
   const second = received(await sub.next());
   assertEq(second.message, "text");
   assertEq(second.messageBytes(), [116, 101, 120, 116]);
-  assertEq(JSON.stringify(second), `{"channel":"${p}a","message":"text","pattern":null}`);
+  assertEq(
+    JSON.stringify(second),
+    `{"channel":"${p}a","message":"text","pattern":null,"afterGap":false}`,
+  );
   sub.close();
 
   // A channel whose name is not text, which a pattern matches.

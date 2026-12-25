@@ -8,6 +8,11 @@ export class RedisMessage {
   #message: Text;
   /** The pattern that matched, for `psubscribe` subscribers; null for channel subscriptions. */
   pattern: string | null;
+  /**
+   * Whether the subscriber lost its connection before this message, the first one since: messages
+   * published in between may be missing.
+   */
+  afterGap: bool;
 
   /** `rawChannel` and `rawMessage` are the bytes of a name or payload that is not UTF-8. */
   constructor(
@@ -16,10 +21,12 @@ export class RedisMessage {
     pattern: string | null,
     rawChannel: u8[] | null = null,
     rawMessage: u8[] | null = null,
+    afterGap: bool = false,
   ) {
     this.#channel = { text: channel, raw: rawChannel };
     this.#message = { text: message, raw: rawMessage };
     this.pattern = pattern;
+    this.afterGap = afterGap;
   }
 
   /**
@@ -38,9 +45,14 @@ export class RedisMessage {
     return asText(this.#message, "messageBytes()");
   }
 
-  /** The message as JSON: `channel`, `message` (which must be text) and `pattern`. */
-  toJSON(): { channel: string; message: string; pattern: string | null } {
-    return { channel: this.channel, message: this.message, pattern: this.pattern };
+  /** The message as JSON: `channel` and `message` (which must be text), `pattern` and `afterGap`. */
+  toJSON(): { channel: string; message: string; pattern: string | null; afterGap: bool } {
+    return {
+      channel: this.channel,
+      message: this.message,
+      pattern: this.pattern,
+      afterGap: this.afterGap,
+    };
   }
 
   /** The bytes of the channel's name. */

@@ -214,29 +214,6 @@ export async function test_close_wakes_a_waiting_next() {
   assert((await waiting) == null, "woken by close");
 }
 
-// A server that goes away fails a waiting `next()`, then every later one.
-export async function test_a_lost_subscriber_connection_fails_next() {
-  const l = await listen("127.0.0.1:0");
-  spawn(async () => {
-    const s = await l.accept();
-    await s.readString();
-    await s.write("*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n");
-    s.close();
-    l.close();
-  });
-  const s = await subscribe(`redis://127.0.0.1:${l.port}`, ["a"]);
-  for (let i = 0; i < 2; i++) {
-    let code = "no error";
-    try {
-      await s.next();
-    } catch (e) {
-      code = e.code.clone();
-    }
-    assertEq(code, "ECONNRESET");
-  }
-  s.close();
-}
-
 // A reply nested past the limit fails the command and ends the connection, where decoding it would
 // overflow the stack, which nothing can catch.
 export async function test_a_reply_nested_too_deep_fails_the_command() {

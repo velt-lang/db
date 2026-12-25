@@ -4,6 +4,7 @@
 import { connect as tcpConnect, connectTls, TcpStream } from "velt/net";
 import { IoError } from "velt/io";
 import { timeout, TimeoutError } from "velt/task";
+import { Backoff } from "./backoff";
 import { Endpoint } from "./endpoint";
 import { RedisError } from "./errors";
 import { closedFailure, Failure, ioFailure, protocolFailure, serverFailure } from "./failure";
@@ -12,13 +13,6 @@ import { Target } from "./url";
 
 // Connecting (TCP + TLS + handshake) fails with `ETIMEDOUT` after this long.
 const CONNECT_TIMEOUT_MS: i64 = 10000;
-
-// How long `reconnect` keeps trying (like ioredis' default of about 20 retries).
-const RECONNECT_WINDOW_MS: f64 = 10000;
-
-// First retry delay of `reconnect`, doubled per attempt up to `MAX_BACKOFF_MS`.
-const FIRST_BACKOFF_MS: i64 = 50;
-const MAX_BACKOFF_MS: i64 = 2000;
 
 /** An opened connection, or why it could not be opened. */
 export struct Opened {
@@ -74,25 +68,23 @@ export async function open(ep: Endpoint): Promise<Opened> {
 }
 
 /**
- * Opens a replacement for a lost connection: retries with exponential backoff for up to
- * `RECONNECT_WINDOW_MS`, then fails with the last error. An error reply to the handshake (bad
- * password, unknown database) is final.
+ * Opens a replacement for a lost connection: tries again as `Backoff` says, then fails with the last
+ * error. An error reply to the handshake (bad password, unknown database) is final.
  */
 export async function reconnect(ep: Endpoint): Promise<Opened> {
-  const start = performance.now();
-  let delay = FIRST_BACKOFF_MS;
+  const backoff = new Backoff();
   while (true) {
     const opened = await open(ep);
     const f = opened.failure;
     if (f == null || f.server) {
       return opened;
     }
-    if (performance.now() - start + (delay as f64) >= RECONNECT_WINDOW_MS) {
+    const ms = backoff.next();
+    if (ms == null) {
       return opened;
     }
     // timing: the backoff between attempts to reach a server that is down
-    await sleep(delay);
-    delay = delay * 2 > MAX_BACKOFF_MS ? MAX_BACKOFF_MS : delay * 2;
+    await sleep(ms);
   }
 }
 
