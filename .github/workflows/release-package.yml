@@ -1,0 +1,134 @@
+# Releases a package without native code: packages/postgres or packages/redis. By hand only (Actions,
+# "release package"). packages/sqlite has release-sqlite.yml, which builds its libraries first.
+#
+# As it starts, it is a dry run: it tests the package, publishes it into a directory and uses it from
+# there, and publishes nothing. With `publish` it goes on, if scripts/release-check.sh agrees:
+#
+#   check      the tests and the try, with no rights
+#   registry   `velt publish`
+#   tag        the tag `<package>-v<version>` with a release, for those who use the package from git;
+#              the only job that may write here
+#
+# If `registry` or `tag` fails, run the failed job again. A published version is never replaced: a
+# change is a new version.
+name: release package
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: The package
+        type: choice
+        options: [postgres, redis]
+        required: true
+      publish:
+        description: Publish the package (otherwise a dry run)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: https://registry.veltpm.com
+
+concurrency:
+  group: release-package-${{ inputs.package }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    env:
+      DIR: ${{ inputs.package }}
+    outputs:
+      tag: ${{ steps.names.outputs.tag }}
+      package: ${{ steps.names.outputs.package }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/velt
+      - name: the release's name, from package.velt
+        id: names
+        run: |
+          cd "packages/$DIR"
+          "$VELT" manifest --json > "$RUNNER_TEMP/manifest.json"
+          echo "package=$(jq -er .name "$RUNNER_TEMP/manifest.json")" | tee -a "$GITHUB_OUTPUT"
+          echo "tag=$DIR-v$(jq -er .version "$RUNNER_TEMP/manifest.json")" | tee -a "$GITHUB_OUTPUT"
+      # Before the long part.
+      - name: may it be published?
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.names.outputs.tag }}
+        run: scripts/release-check.sh "$TAG" "$GITHUB_SHA"
+      # CI tests a commit's changed packages, so a green commit may not have tested this one.
+      - name: PostgreSQL and Redis
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q postgresql redis-server
+          PATH="$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1):$PATH" scripts/services.sh start
+      - name: the package's tests
+        run: scripts/check.sh --release "$DIR"
+      - name: publish it into a directory and use it from there
+        run: scripts/release-try.sh "$DIR"
+
+  registry:
+    if: inputs.publish
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/velt
+      # Again: the checks took a while, and somebody may have had to approve this job.
+      - name: may it still be published?
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: scripts/release-check.sh "$TAG" "$GITHUB_SHA"
+      - name: velt publish
+        env:
+          DIR: ${{ inputs.package }}
+          PACKAGE: ${{ needs.check.outputs.package }}
+        run: |
+          cd "packages/$DIR"
+          # Asked for here, as it lasts 15 minutes. It is sent only to the registry VELT_REGISTRY names.
+          VELT_REGISTRY_TOKEN=$(../../scripts/registry-token.sh "$PACKAGE" "$REGISTRY")
+          export VELT_REGISTRY_TOKEN VELT_REGISTRY="$REGISTRY"
+          "$VELT" publish
+
+  tag:
+    if: inputs.publish
+    needs: [check, registry]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          PACKAGE: ${{ needs.check.outputs.package }}
+        run: |
+          scripts/release-check.sh "$TAG" "$GITHUB_SHA"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            --title "$TAG" --notes "The commit $PACKAGE was published from, for programs that use it from git."

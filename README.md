@@ -41,13 +41,18 @@ scripts/services.sh stop
 `bench/db` compares the clients with Node's and Rust's, and `bench/sqlite` SQLite's rows with
 Rust's.
 
-## Releasing sqlite
+## Releasing
 
-`velt/db/sqlite` is published with SQLite built for its six targets: the files of the release `sqlite-v<version>`,
-where `native.prebuilt` in its `package.velt` points. The workflow
-[release sqlite](.github/workflows/release-sqlite.yml) makes them, started by hand on `main`. As it is
-it only builds and lists the files. With `publish` it creates the tag and the release and then runs
-`velt publish`, unless the commit's CI has not passed or the tag or a release exists.
+Two workflows, started by hand on `main`, each a dry run unless `publish` is chosen. They refuse a commit
+whose CI has not passed, and a version whose tag or release exists.
+
+- [release package](.github/workflows/release-package.yml), for `velt/db/postgres` and `velt/db/redis`:
+  tests the package, publishes it into a directory and uses it from there. With `publish` it then runs
+  `velt publish` and makes the tag `<package>-v<version>` with a release.
+- [release sqlite](.github/workflows/release-sqlite.yml): `velt/db/sqlite` is published with SQLite built
+  for its six targets, the files of the release `sqlite-v<version>`, where `native.prebuilt` in its
+  `package.velt` points. It builds and lists the files. With `publish` it makes the tag and the release
+  and then runs `velt publish`.
 
 Before the first run with `publish`, make the environment `release` (Settings, Environments): GitHub
 would otherwise make it by itself, without any protection.
@@ -56,12 +61,13 @@ would otherwise make it by itself, without any protection.
    could publish.
 2. Required reviewers: at least one person, who approves each job that publishes.
 
-And at <https://veltpm.com>, an owner of the package or of its root adds this repository's workflow
-`release-sqlite.yml` with the environment `release` as a trusted publisher of it. The registry then
-gives each run a token that publishes this package for 15 minutes; no secret is kept here.
+And at <https://veltpm.com>, an owner of the packages or of their root adds this repository's workflows
+with the environment `release` as trusted publishers: `release-sqlite.yml` for `velt/db/sqlite`,
+`release-package.yml` for the other two. The registry then gives each run a token that publishes that
+package for 15 minutes; no secret is kept here.
 
-A released file is never replaced, and every published version keeps its release: installs download from
-it. A change is a new `version` in `package.velt`.
+A published version is never replaced, and every version of sqlite keeps its release: installs download
+from it. A change is a new `version` in `package.velt`.
 
 ## License
 
