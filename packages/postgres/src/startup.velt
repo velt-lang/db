@@ -138,7 +138,7 @@ async function scram(c: PgConfig, input: Input, at: i64, deadline: f64) {
   await send(input.stream, o);
 
   const challenge = await saslStep(input, deadline, AUTH_SASL_CONTINUE);
-  const reply = s.final(challenge);
+  const reply = await s.final(challenge, deadline);
   if (s.problem.length > 0) {
     throw errorOf(authentication(s.problem));
   }

@@ -135,10 +135,19 @@ export struct Client {
       await tx.commit();
       return result;
     } catch (e) {
+      let undone = true;
       if (this.depth() == tx.depth) {
-        await tx.rollback();
+        try {
+          await tx.rollback();
+        } catch (failed) {
+          // `e` says what went wrong first. An enclosing transaction can't go on, so the failures
+          // stay noted, and it rolls back even if its `fn` catches `e`.
+          undone = false;
+        }
       }
-      conn.with((l) => l.failures.reset(failures));
+      if (undone) {
+        conn.with((l) => l.failures.reset(failures));
+      }
       throw e;
     }
   }

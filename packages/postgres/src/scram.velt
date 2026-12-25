@@ -10,8 +10,19 @@ const MAX_ITERATIONS: i64 = 10000000;
 
 const NONCE_BYTES: usize = 18;
 
-/** PBKDF2-HMAC-SHA256 (RFC 8018) with one block of output, which is what SCRAM's `Hi` is. */
-export function pbkdf2(password: u8[], salt: u8[], iterations: i64): u8[] {
+// After how many iterations other tasks get a turn, and the time is looked at (a few milliseconds).
+const TURN: i64 = 4096;
+
+/**
+ * PBKDF2-HMAC-SHA256 (RFC 8018) with one block of output, which is what SCRAM's `Hi` is; null if it
+ * isn't done at `deadline` (`performance.now()`).
+ */
+export async function pbkdf2(
+  password: u8[],
+  salt: u8[],
+  iterations: i64,
+  deadline: f64 = Infinity,
+): Promise<u8[] | null> {
   const first: u8[] = Buffer.alloc((salt.length + 4) as usize);
   copyBytes(salt, first, 0, 0, salt.length as i64);
   first[salt.length] = 0;
@@ -21,6 +32,12 @@ export function pbkdf2(password: u8[], salt: u8[], iterations: i64): u8[] {
   let u = hmacSha256(password, first);
   const out = u.slice();
   for (let i: i64 = 1; i < iterations; i++) {
+    if (i % TURN == 0) {
+      if (performance.now() >= deadline) {
+        return null;
+      }
+      await yieldNow();
+    }
     u = hmacSha256(password, u);
     for (let k: usize = 0; k < out.length; k++) {
       out[k] ^= u[k];
@@ -58,8 +75,11 @@ export class Scram {
     return `n=${this.user},r=${this.nonce}`;
   }
 
-  /** The `client-final-message` for the `server-first-message`; "" with `problem` set if it's bad. */
-  final(serverFirst: string): string {
+  /**
+   * The `client-final-message` for the `server-first-message`; "" with `problem` set if it's bad, or
+   * takes longer than until `deadline` to answer.
+   */
+  async final(serverFirst: string, deadline: f64 = Infinity): Promise<string> {
     let nonce: string | null = null;
     let salt: string | null = null;
     let iterations: i64 = -1;
@@ -87,7 +107,13 @@ export class Scram {
     } catch (e) {
       return this.fail("invalid SCRAM salt");
     }
-    this.salted = pbkdf2(this.password, saltBytes, iterations);
+    const salted = await pbkdf2(this.password, saltBytes, iterations, deadline);
+    if (salted == null) {
+      return this.fail(
+        `the server asks for ${iterations} SCRAM iterations, too many for the time left`,
+      );
+    }
+    this.salted = salted;
     const withoutProof = `c=biws,r=${nonce}`;
     this.auth = `${this.bare()},${serverFirst},${withoutProof}`;
     const clientKey = hmacSha256(this.salted, utf8Encode("Client Key"));

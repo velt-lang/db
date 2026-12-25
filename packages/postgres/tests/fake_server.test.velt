@@ -529,3 +529,83 @@ export async function test_a_statement_with_40000_parameters_is_described() {
   assertEq(await c.execute(`INSERT INTO t (v) VALUES ${marks.join(",")}`, values), 40000);
   c.close();
 }
+
+class Doc {
+  v: i64[];
+
+  constructor(v: i64[]) {
+    this.v = v;
+  }
+}
+
+async function docOutcome(c: Client): Promise<string> {
+  try {
+    const rows: Doc[] = await c.query("SELECT v FROM docs WHERE id = $1", [1]);
+    return rows[0].v.join(",");
+  } catch (e) {
+    return `${e.code} ${e.message}`;
+  }
+}
+
+// A `jsonb` starts with its version, 1: an empty one, or one of another version, is no document.
+export async function test_a_jsonb_without_its_version_is_refused() {
+  const why = `ENOTSUP column "v" has a jsonb without the version 1, which the postgres package cannot decode; cast it, e.g. "v"::text`;
+  const good: u8[] = [1];
+  const script = [
+    prepared([INT4], ["v"], [3802]),
+    selected([row([[]])]),
+    selected([row([join([[2], ascii("7")])])]),
+    selected([row([good.concat(ascii("[7,8]"))])]),
+  ];
+  const c = await connect(fakeUrl(await serve(script)));
+  assertEq(await docOutcome(c), why);
+  assertEq(await docOutcome(c), why);
+  assertEq(await docOutcome(c), "7,8");
+  c.close();
+}
+
+// What `fn` threw is what the caller sees, also when the rollback fails after it.
+export async function test_a_failing_rollback_does_not_hide_the_error() {
+  const begun = join([complete("BEGIN"), msg("Z", [84])]);
+  const refused = join([serverError("XX000", "no rollback"), msg("Z", [69])]);
+  const c = await connect(fakeUrl(await serve([begun, refused])));
+  let seen = "";
+  try {
+    await c.transaction(async (tx) => {
+      throw new Error("mine");
+    });
+  } catch (e) {
+    seen = e.message;
+  }
+  assertEq(seen, "mine");
+  assert(!c.inTransaction, "it's over");
+  c.close();
+}
+
+// A savepoint that can't be rolled back to leaves the enclosing transaction aborted: it is not
+// committed, even if its function catches the inner error.
+export async function test_a_failing_inner_rollback_undoes_the_outer_transaction() {
+  const open: u8[] = [84];
+  const begun = join([complete("BEGIN"), msg("Z", open)]);
+  const saved = join([complete("SAVEPOINT"), msg("Z", open)]);
+  const refused = join([serverError("XX000", "no rollback"), msg("Z", [69])]);
+  const over = join([complete("ROLLBACK"), ready()]);
+  const c = await connect(fakeUrl(await serve([begun, saved, refused, over])));
+  let seen = "";
+  try {
+    await c.transaction(async (tx) => {
+      try {
+        await tx.transaction(async (inner) => {
+          throw new Error("mine");
+        });
+      } catch (e) {
+        seen = e.message;
+      }
+    });
+    seen += ", committed";
+  } catch (e) {
+    seen += `, ${e.message}`;
+  }
+  assertEq(seen, "mine, no rollback");
+  c.close();
+}
