@@ -16,6 +16,7 @@
 
 export { Database, open, OpenOptions } from "./database";
 export { SqliteError } from "./errors";
+export { RowIterator } from "./row_iterator";
 export { RunResult } from "./run_result";
 export { Statement } from "./statement";
 export { Transaction } from "./transaction";

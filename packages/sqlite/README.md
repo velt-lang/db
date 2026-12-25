@@ -48,6 +48,15 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   `all<T>(): T[]`, plus `runWith(params)`, `getWith<T>(params)` and `allWith<T>(params)`, and
   `close()`. `T` is usually inferred from the annotation (`const u: User | null = s.getWith(…)`).
   A statement releases itself when dropped, and preparing the same SQL again is a cache hit.
+- **Rows one at a time**: `iterate<T>()` and `iterateWith<T>(params)` return a `RowIterator<T>`,
+  which reads each row when it is asked for, so a large result never has to fit in memory:
+  `for (const u of s.iterate<User>()) { … }`, or
+  `const rows: RowIterator<User> = s.iterateWith({ age: 30 })`. The connection is free for other
+  statements between two rows. The iterator ends after the last row, on an error, when the loop is
+  left early, with `close()`, or when dropped; until then it holds a read lock on the database, so
+  `DROP TABLE` on the same connection throws `SQLITE_LOCKED`. Changing rows that it has not reached
+  yet may or may not show in it (SQLite leaves that open): use `all` when that matters. Each run
+  compiles its SQL again, so for a few rows `all` is the faster one.
 - **Parameters** bind as their `JSON.stringify` text would, but numbers, strings, bools, string
   enums, `null` and `u8[]` go to SQLite directly, without making the text. An object binds
   `:name`/`@name`/`$name` by field name (extra fields are ignored; a missing one throws
@@ -116,8 +125,8 @@ can't be used there).
 ## Layout
 
 - `src/lib.velt`: the API (re-exports); `src/database.velt`, `statement.velt`, `transaction.velt`,
-  `run_result.velt`, `errors.velt`: one type each; `src/sqlite3.velt`: SQLite's C functions, the only
-  `declare c`s, with `src/connection.velt` (the handle and its gate), `src/book.velt` (its statement cache),
+  `row_iterator.velt`, `run_result.velt`, `errors.velt`: one type each; `src/sqlite3.velt`: SQLite's
+  C functions, the only `declare c`s, with `src/connection.velt` (the handle and its gate), `src/book.velt` (its statement cache),
   `src/info.velt` (what the cache remembers of a statement), `src/compiled.velt` (a stepped statement
   and its current row) and `src/binder.velt` (its parameters).
 - `src/rows/`: rows read into types and parameters bound from them, by code generated for each type
