@@ -1480,3 +1480,117 @@ class with defaults <- ARRAY['\x01'::bytea]: ! column "v": expected i64 (row 0)
 class with defaults <- ARRAY['{"city": "Oslo"}'::jsonb]: ! column "v": expected i64 (row 0)
 class with defaults <- '{2024-02-29 13:45:00+02}'::timestamptz[]: ! column "v": expected i64 (row 0)
 class with defaults <- no column: ! no column for field "v" (row 0)
+JsonValue <- NULL::int8: object {"v":null}
+JsonValue <- 1::int2: number {"v":1}
+JsonValue <- 300::int4: number {"v":300}
+JsonValue <- 9223372036854775807::int8: number {"v":9223372036854776000}
+JsonValue <- 7::oid: number {"v":7}
+JsonValue <- 2.0::float8: number {"v":2}
+JsonValue <- 2.5::float4: number {"v":2.5}
+JsonValue <- 'NaN'::float8: object {"v":null}
+JsonValue <- '-Infinity'::float4: object {"v":null}
+JsonValue <- 12.50::numeric: string {"v":"12.50"}
+JsonValue <- true: boolean {"v":true}
+JsonValue <- false: boolean {"v":false}
+JsonValue <- 'a'::text: string {"v":"a"}
+JsonValue <- '1'::varchar: string {"v":"1"}
+JsonValue <- '\x0102'::bytea: object {"v":[1,2]}
+JsonValue <- '0190a6a8-0000-7000-8000-000000000001'::uuid: string {"v":"0190a6a8-0000-7000-8000-000000000001"}
+JsonValue <- '2024-02-29'::date: string {"v":"2024-02-29"}
+JsonValue <- '13:45:00'::time: string {"v":"13:45:00"}
+JsonValue <- '2024-02-29 13:45:00.123456'::timestamp: string {"v":"2024-02-29T13:45:00.123456"}
+JsonValue <- '2024-02-29 13:45:00+02'::timestamptz: string {"v":"2024-02-29T11:45:00Z"}
+JsonValue <- 'infinity'::timestamptz: string {"v":"infinity"}
+JsonValue <- '1 day 2 hours'::interval: string {"v":"1 day 02:00:00"}
+JsonValue <- '{"city": "Oslo"}'::json: object {"v":{"city":"Oslo"}}
+JsonValue <- '{"city": "Oslo"}'::jsonb: object {"v":{"city":"Oslo"}}
+JsonValue <- '[1, 2]'::jsonb: object {"v":[1,2]}
+JsonValue <- '"a"'::jsonb: string {"v":"a"}
+JsonValue <- 'null'::jsonb: object {"v":null}
+JsonValue <- '{1,2}'::int4[]: object {"v":[1,2]}
+JsonValue <- '{300,NULL}'::int8[]: object {"v":[300,null]}
+JsonValue <- '{{1,2},{3,4}}'::int2[]: object {"v":[[1,2],[3,4]]}
+JsonValue <- '{}'::int4[]: object {"v":[]}
+JsonValue <- '{a,NULL,b}'::text[]: object {"v":["a",null,"b"]}
+JsonValue <- '{1.5,NaN}'::float8[]: object {"v":[1.5,null]}
+JsonValue <- '{t,f}'::bool[]: object {"v":[true,false]}
+JsonValue <- ARRAY['\x01'::bytea]: object {"v":[[1]]}
+JsonValue <- ARRAY['{"city": "Oslo"}'::jsonb]: object {"v":[{"city":"Oslo"}]}
+JsonValue <- '{2024-02-29 13:45:00+02}'::timestamptz[]: object {"v":["2024-02-29T11:45:00Z"]}
+JsonValue <- no column: ! no column for field "v" (row 0)
+JsonValue | null <- NULL::int8: true {"v":null}
+JsonValue | null <- 1::int2: false {"v":1}
+JsonValue | null <- 300::int4: false {"v":300}
+JsonValue | null <- 9223372036854775807::int8: false {"v":9223372036854776000}
+JsonValue | null <- 7::oid: false {"v":7}
+JsonValue | null <- 2.0::float8: false {"v":2}
+JsonValue | null <- 2.5::float4: false {"v":2.5}
+JsonValue | null <- 'NaN'::float8: true {"v":null}
+JsonValue | null <- '-Infinity'::float4: true {"v":null}
+JsonValue | null <- 12.50::numeric: false {"v":"12.50"}
+JsonValue | null <- true: false {"v":true}
+JsonValue | null <- false: false {"v":false}
+JsonValue | null <- 'a'::text: false {"v":"a"}
+JsonValue | null <- '1'::varchar: false {"v":"1"}
+JsonValue | null <- '\x0102'::bytea: false {"v":[1,2]}
+JsonValue | null <- '0190a6a8-0000-7000-8000-000000000001'::uuid: false {"v":"0190a6a8-0000-7000-8000-000000000001"}
+JsonValue | null <- '2024-02-29'::date: false {"v":"2024-02-29"}
+JsonValue | null <- '13:45:00'::time: false {"v":"13:45:00"}
+JsonValue | null <- '2024-02-29 13:45:00.123456'::timestamp: false {"v":"2024-02-29T13:45:00.123456"}
+JsonValue | null <- '2024-02-29 13:45:00+02'::timestamptz: false {"v":"2024-02-29T11:45:00Z"}
+JsonValue | null <- 'infinity'::timestamptz: false {"v":"infinity"}
+JsonValue | null <- '1 day 2 hours'::interval: false {"v":"1 day 02:00:00"}
+JsonValue | null <- '{"city": "Oslo"}'::json: false {"v":{"city":"Oslo"}}
+JsonValue | null <- '{"city": "Oslo"}'::jsonb: false {"v":{"city":"Oslo"}}
+JsonValue | null <- '[1, 2]'::jsonb: false {"v":[1,2]}
+JsonValue | null <- '"a"'::jsonb: false {"v":"a"}
+JsonValue | null <- 'null'::jsonb: true {"v":null}
+JsonValue | null <- '{1,2}'::int4[]: false {"v":[1,2]}
+JsonValue | null <- '{300,NULL}'::int8[]: false {"v":[300,null]}
+JsonValue | null <- '{{1,2},{3,4}}'::int2[]: false {"v":[[1,2],[3,4]]}
+JsonValue | null <- '{}'::int4[]: false {"v":[]}
+JsonValue | null <- '{a,NULL,b}'::text[]: false {"v":["a",null,"b"]}
+JsonValue | null <- '{1.5,NaN}'::float8[]: false {"v":[1.5,null]}
+JsonValue | null <- '{t,f}'::bool[]: false {"v":[true,false]}
+JsonValue | null <- ARRAY['\x01'::bytea]: false {"v":[[1]]}
+JsonValue | null <- ARRAY['{"city": "Oslo"}'::jsonb]: false {"v":[{"city":"Oslo"}]}
+JsonValue | null <- '{2024-02-29 13:45:00+02}'::timestamptz[]: false {"v":["2024-02-29T11:45:00Z"]}
+JsonValue | null <- no column: true {"v":null}
+v?: JsonValue <- NULL::int8: false {}
+v?: JsonValue <- 1::int2: true {"v":1}
+v?: JsonValue <- 300::int4: true {"v":300}
+v?: JsonValue <- 9223372036854775807::int8: true {"v":9223372036854776000}
+v?: JsonValue <- 7::oid: true {"v":7}
+v?: JsonValue <- 2.0::float8: true {"v":2}
+v?: JsonValue <- 2.5::float4: true {"v":2.5}
+v?: JsonValue <- 'NaN'::float8: false {}
+v?: JsonValue <- '-Infinity'::float4: false {}
+v?: JsonValue <- 12.50::numeric: true {"v":"12.50"}
+v?: JsonValue <- true: true {"v":true}
+v?: JsonValue <- false: true {"v":false}
+v?: JsonValue <- 'a'::text: true {"v":"a"}
+v?: JsonValue <- '1'::varchar: true {"v":"1"}
+v?: JsonValue <- '\x0102'::bytea: true {"v":[1,2]}
+v?: JsonValue <- '0190a6a8-0000-7000-8000-000000000001'::uuid: true {"v":"0190a6a8-0000-7000-8000-000000000001"}
+v?: JsonValue <- '2024-02-29'::date: true {"v":"2024-02-29"}
+v?: JsonValue <- '13:45:00'::time: true {"v":"13:45:00"}
+v?: JsonValue <- '2024-02-29 13:45:00.123456'::timestamp: true {"v":"2024-02-29T13:45:00.123456"}
+v?: JsonValue <- '2024-02-29 13:45:00+02'::timestamptz: true {"v":"2024-02-29T11:45:00Z"}
+v?: JsonValue <- 'infinity'::timestamptz: true {"v":"infinity"}
+v?: JsonValue <- '1 day 2 hours'::interval: true {"v":"1 day 02:00:00"}
+v?: JsonValue <- '{"city": "Oslo"}'::json: true {"v":{"city":"Oslo"}}
+v?: JsonValue <- '{"city": "Oslo"}'::jsonb: true {"v":{"city":"Oslo"}}
+v?: JsonValue <- '[1, 2]'::jsonb: true {"v":[1,2]}
+v?: JsonValue <- '"a"'::jsonb: true {"v":"a"}
+v?: JsonValue <- 'null'::jsonb: false {}
+v?: JsonValue <- '{1,2}'::int4[]: true {"v":[1,2]}
+v?: JsonValue <- '{300,NULL}'::int8[]: true {"v":[300,null]}
+v?: JsonValue <- '{{1,2},{3,4}}'::int2[]: true {"v":[[1,2],[3,4]]}
+v?: JsonValue <- '{}'::int4[]: true {"v":[]}
+v?: JsonValue <- '{a,NULL,b}'::text[]: true {"v":["a",null,"b"]}
+v?: JsonValue <- '{1.5,NaN}'::float8[]: true {"v":[1.5,null]}
+v?: JsonValue <- '{t,f}'::bool[]: true {"v":[true,false]}
+v?: JsonValue <- ARRAY['\x01'::bytea]: true {"v":[[1]]}
+v?: JsonValue <- ARRAY['{"city": "Oslo"}'::jsonb]: true {"v":[{"city":"Oslo"}]}
+v?: JsonValue <- '{2024-02-29 13:45:00+02}'::timestamptz[]: true {"v":["2024-02-29T11:45:00Z"]}
+v?: JsonValue <- no column: false {}

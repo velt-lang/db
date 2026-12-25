@@ -59,6 +59,9 @@ type OptNested = { v?: { city: string } };
 type Class = { v: City };
 type Mixed = { v: string | i64 };
 type Names = { v: Record<string, string> };
+type Json = { v: JsonValue };
+type NullJson = { v: JsonValue | null };
+type OptJson = { v?: JsonValue };
 
 /** What each kind of field makes of each kind of value. */
 export async function fieldKinds(url: string): Promise<string[]> {
@@ -103,6 +106,9 @@ export async function fieldKinds(url: string): Promise<string[]> {
     await outcomes<Mixed>(db, "string | i64", (r) => JSON.stringify(r)),
     await outcomes<Names>(db, "Record<string, string>", (r) => JSON.stringify(r)),
     await outcomes<Holder>(db, "class with defaults", (r) => JSON.stringify(r)),
+    await outcomes<Json>(db, "JsonValue", (r) => `${typeof r.v} ${JSON.stringify(r)}`),
+    await outcomes<NullJson>(db, "JsonValue | null", (r) => `${r.v == null} ${JSON.stringify(r)}`),
+    await outcomes<OptJson>(db, "v?: JsonValue", (r) => `${"v" in r} ${JSON.stringify(r)}`),
   ];
   await db.close();
   const out: string[] = [];
