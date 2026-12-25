@@ -3,7 +3,8 @@
     "aarch64-linux-gnu": {
       "c": {
         "declarations": [
-          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb"
+          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb",
+          "959612004f81c5b0e43affc7b064ddcd0db0ca4b11a3792453500df60439793f"
         ],
         "headers": {}
       },
@@ -53,6 +54,7 @@
           "86961f5664ed690cf5b71ad475a0d7902a0ff1fd3628df87edd69af483846663",
           "8699c3c1f15427f818b2f24c27dd135c9b2a32e6f3ad18cf3e682171a480d358",
           "880db08b953745ebc97accc48e55d24505b51d6658484c2f6775bd8f9b6af9d7",
+          "8b64f2a7e702d04ed60fdc9165b2c19c7143316407d21b37cacf25a11e1e3893",
           "9baa8ebcac83bdf1ae484b9d6b63d3355dcc5b4036d8f5f7cdcec88a522244c7",
           "9d0fadce1d452b7edcfe19c0628653125f7491fdd5a3a9d8b01a9092d45ba624",
           "a3754f976435af2ab5c7fd74bab6275159ea0d05bbd522f8fba74858db154acc",
@@ -74,6 +76,7 @@
           "f22ac9ac17e5a884f8475e43efaa2c844c4310f8c069cbaea66ec18e6eb7b3f8",
           "f37eba6b1a935fde0dd1b98b4382b95b125f84d627545eab1b5de0f3194020b4",
           "f54917d5e6b86d5b5aabe70fbc9cc488f99358d637ac51fb79defc07e7a8a845",
+          "f5636749e1a1b08f2c7236b27c0a992e42faf6bf105030e65680e4587cb8b1ee",
           "f7bca807ed21de97a6331e5bc041984269963618239be6329aa2b36937a19c88",
           "f8b690f09ad50531c2f8813af85cd99a0ede79d397c0a0f28c22bb0c8c77ee13",
           "f9b344fea9bdd06eabf8ee9e37a633b906db49f524f4f7304af75960c1c54190",
@@ -90,7 +93,8 @@
     "aarch64-linux-musl": {
       "c": {
         "declarations": [
-          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb"
+          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb",
+          "959612004f81c5b0e43affc7b064ddcd0db0ca4b11a3792453500df60439793f"
         ],
         "headers": {}
       },
@@ -140,6 +144,7 @@
           "86961f5664ed690cf5b71ad475a0d7902a0ff1fd3628df87edd69af483846663",
           "8699c3c1f15427f818b2f24c27dd135c9b2a32e6f3ad18cf3e682171a480d358",
           "880db08b953745ebc97accc48e55d24505b51d6658484c2f6775bd8f9b6af9d7",
+          "8b64f2a7e702d04ed60fdc9165b2c19c7143316407d21b37cacf25a11e1e3893",
           "9baa8ebcac83bdf1ae484b9d6b63d3355dcc5b4036d8f5f7cdcec88a522244c7",
           "9d0fadce1d452b7edcfe19c0628653125f7491fdd5a3a9d8b01a9092d45ba624",
           "a3754f976435af2ab5c7fd74bab6275159ea0d05bbd522f8fba74858db154acc",
@@ -161,6 +166,7 @@
           "f22ac9ac17e5a884f8475e43efaa2c844c4310f8c069cbaea66ec18e6eb7b3f8",
           "f37eba6b1a935fde0dd1b98b4382b95b125f84d627545eab1b5de0f3194020b4",
           "f54917d5e6b86d5b5aabe70fbc9cc488f99358d637ac51fb79defc07e7a8a845",
+          "f5636749e1a1b08f2c7236b27c0a992e42faf6bf105030e65680e4587cb8b1ee",
           "f7bca807ed21de97a6331e5bc041984269963618239be6329aa2b36937a19c88",
           "f8b690f09ad50531c2f8813af85cd99a0ede79d397c0a0f28c22bb0c8c77ee13",
           "f9b344fea9bdd06eabf8ee9e37a633b906db49f524f4f7304af75960c1c54190",
@@ -177,7 +183,8 @@
     "aarch64-macos": {
       "c": {
         "declarations": [
-          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb"
+          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb",
+          "959612004f81c5b0e43affc7b064ddcd0db0ca4b11a3792453500df60439793f"
         ],
         "headers": {}
       },
@@ -227,6 +234,7 @@
           "86961f5664ed690cf5b71ad475a0d7902a0ff1fd3628df87edd69af483846663",
           "8699c3c1f15427f818b2f24c27dd135c9b2a32e6f3ad18cf3e682171a480d358",
           "880db08b953745ebc97accc48e55d24505b51d6658484c2f6775bd8f9b6af9d7",
+          "8b64f2a7e702d04ed60fdc9165b2c19c7143316407d21b37cacf25a11e1e3893",
           "9baa8ebcac83bdf1ae484b9d6b63d3355dcc5b4036d8f5f7cdcec88a522244c7",
           "9d0fadce1d452b7edcfe19c0628653125f7491fdd5a3a9d8b01a9092d45ba624",
           "a3754f976435af2ab5c7fd74bab6275159ea0d05bbd522f8fba74858db154acc",
@@ -248,6 +256,7 @@
           "f22ac9ac17e5a884f8475e43efaa2c844c4310f8c069cbaea66ec18e6eb7b3f8",
           "f37eba6b1a935fde0dd1b98b4382b95b125f84d627545eab1b5de0f3194020b4",
           "f54917d5e6b86d5b5aabe70fbc9cc488f99358d637ac51fb79defc07e7a8a845",
+          "f5636749e1a1b08f2c7236b27c0a992e42faf6bf105030e65680e4587cb8b1ee",
           "f7bca807ed21de97a6331e5bc041984269963618239be6329aa2b36937a19c88",
           "f8b690f09ad50531c2f8813af85cd99a0ede79d397c0a0f28c22bb0c8c77ee13",
           "f9b344fea9bdd06eabf8ee9e37a633b906db49f524f4f7304af75960c1c54190",
@@ -264,7 +273,8 @@
     "aarch64-windows-gnu": {
       "c": {
         "declarations": [
-          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb"
+          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb",
+          "959612004f81c5b0e43affc7b064ddcd0db0ca4b11a3792453500df60439793f"
         ],
         "headers": {}
       },
@@ -314,6 +324,7 @@
           "86961f5664ed690cf5b71ad475a0d7902a0ff1fd3628df87edd69af483846663",
           "8699c3c1f15427f818b2f24c27dd135c9b2a32e6f3ad18cf3e682171a480d358",
           "880db08b953745ebc97accc48e55d24505b51d6658484c2f6775bd8f9b6af9d7",
+          "8b64f2a7e702d04ed60fdc9165b2c19c7143316407d21b37cacf25a11e1e3893",
           "9baa8ebcac83bdf1ae484b9d6b63d3355dcc5b4036d8f5f7cdcec88a522244c7",
           "9d0fadce1d452b7edcfe19c0628653125f7491fdd5a3a9d8b01a9092d45ba624",
           "a3754f976435af2ab5c7fd74bab6275159ea0d05bbd522f8fba74858db154acc",
@@ -335,6 +346,7 @@
           "f22ac9ac17e5a884f8475e43efaa2c844c4310f8c069cbaea66ec18e6eb7b3f8",
           "f37eba6b1a935fde0dd1b98b4382b95b125f84d627545eab1b5de0f3194020b4",
           "f54917d5e6b86d5b5aabe70fbc9cc488f99358d637ac51fb79defc07e7a8a845",
+          "f5636749e1a1b08f2c7236b27c0a992e42faf6bf105030e65680e4587cb8b1ee",
           "f7bca807ed21de97a6331e5bc041984269963618239be6329aa2b36937a19c88",
           "f8b690f09ad50531c2f8813af85cd99a0ede79d397c0a0f28c22bb0c8c77ee13",
           "f9b344fea9bdd06eabf8ee9e37a633b906db49f524f4f7304af75960c1c54190",
@@ -351,7 +363,8 @@
     "x86_64-linux-gnu": {
       "c": {
         "declarations": [
-          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb"
+          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb",
+          "959612004f81c5b0e43affc7b064ddcd0db0ca4b11a3792453500df60439793f"
         ],
         "headers": {}
       },
@@ -401,6 +414,7 @@
           "86961f5664ed690cf5b71ad475a0d7902a0ff1fd3628df87edd69af483846663",
           "8699c3c1f15427f818b2f24c27dd135c9b2a32e6f3ad18cf3e682171a480d358",
           "880db08b953745ebc97accc48e55d24505b51d6658484c2f6775bd8f9b6af9d7",
+          "8b64f2a7e702d04ed60fdc9165b2c19c7143316407d21b37cacf25a11e1e3893",
           "9baa8ebcac83bdf1ae484b9d6b63d3355dcc5b4036d8f5f7cdcec88a522244c7",
           "9d0fadce1d452b7edcfe19c0628653125f7491fdd5a3a9d8b01a9092d45ba624",
           "a3754f976435af2ab5c7fd74bab6275159ea0d05bbd522f8fba74858db154acc",
@@ -422,6 +436,7 @@
           "f22ac9ac17e5a884f8475e43efaa2c844c4310f8c069cbaea66ec18e6eb7b3f8",
           "f37eba6b1a935fde0dd1b98b4382b95b125f84d627545eab1b5de0f3194020b4",
           "f54917d5e6b86d5b5aabe70fbc9cc488f99358d637ac51fb79defc07e7a8a845",
+          "f5636749e1a1b08f2c7236b27c0a992e42faf6bf105030e65680e4587cb8b1ee",
           "f7bca807ed21de97a6331e5bc041984269963618239be6329aa2b36937a19c88",
           "f8b690f09ad50531c2f8813af85cd99a0ede79d397c0a0f28c22bb0c8c77ee13",
           "f9b344fea9bdd06eabf8ee9e37a633b906db49f524f4f7304af75960c1c54190",
@@ -438,7 +453,8 @@
     "x86_64-linux-musl": {
       "c": {
         "declarations": [
-          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb"
+          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb",
+          "959612004f81c5b0e43affc7b064ddcd0db0ca4b11a3792453500df60439793f"
         ],
         "headers": {}
       },
@@ -488,6 +504,7 @@
           "86961f5664ed690cf5b71ad475a0d7902a0ff1fd3628df87edd69af483846663",
           "8699c3c1f15427f818b2f24c27dd135c9b2a32e6f3ad18cf3e682171a480d358",
           "880db08b953745ebc97accc48e55d24505b51d6658484c2f6775bd8f9b6af9d7",
+          "8b64f2a7e702d04ed60fdc9165b2c19c7143316407d21b37cacf25a11e1e3893",
           "9baa8ebcac83bdf1ae484b9d6b63d3355dcc5b4036d8f5f7cdcec88a522244c7",
           "9d0fadce1d452b7edcfe19c0628653125f7491fdd5a3a9d8b01a9092d45ba624",
           "a3754f976435af2ab5c7fd74bab6275159ea0d05bbd522f8fba74858db154acc",
@@ -509,6 +526,7 @@
           "f22ac9ac17e5a884f8475e43efaa2c844c4310f8c069cbaea66ec18e6eb7b3f8",
           "f37eba6b1a935fde0dd1b98b4382b95b125f84d627545eab1b5de0f3194020b4",
           "f54917d5e6b86d5b5aabe70fbc9cc488f99358d637ac51fb79defc07e7a8a845",
+          "f5636749e1a1b08f2c7236b27c0a992e42faf6bf105030e65680e4587cb8b1ee",
           "f7bca807ed21de97a6331e5bc041984269963618239be6329aa2b36937a19c88",
           "f8b690f09ad50531c2f8813af85cd99a0ede79d397c0a0f28c22bb0c8c77ee13",
           "f9b344fea9bdd06eabf8ee9e37a633b906db49f524f4f7304af75960c1c54190",
@@ -525,7 +543,8 @@
     "x86_64-macos": {
       "c": {
         "declarations": [
-          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb"
+          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb",
+          "959612004f81c5b0e43affc7b064ddcd0db0ca4b11a3792453500df60439793f"
         ],
         "headers": {}
       },
@@ -575,6 +594,7 @@
           "86961f5664ed690cf5b71ad475a0d7902a0ff1fd3628df87edd69af483846663",
           "8699c3c1f15427f818b2f24c27dd135c9b2a32e6f3ad18cf3e682171a480d358",
           "880db08b953745ebc97accc48e55d24505b51d6658484c2f6775bd8f9b6af9d7",
+          "8b64f2a7e702d04ed60fdc9165b2c19c7143316407d21b37cacf25a11e1e3893",
           "9baa8ebcac83bdf1ae484b9d6b63d3355dcc5b4036d8f5f7cdcec88a522244c7",
           "9d0fadce1d452b7edcfe19c0628653125f7491fdd5a3a9d8b01a9092d45ba624",
           "a3754f976435af2ab5c7fd74bab6275159ea0d05bbd522f8fba74858db154acc",
@@ -596,6 +616,7 @@
           "f22ac9ac17e5a884f8475e43efaa2c844c4310f8c069cbaea66ec18e6eb7b3f8",
           "f37eba6b1a935fde0dd1b98b4382b95b125f84d627545eab1b5de0f3194020b4",
           "f54917d5e6b86d5b5aabe70fbc9cc488f99358d637ac51fb79defc07e7a8a845",
+          "f5636749e1a1b08f2c7236b27c0a992e42faf6bf105030e65680e4587cb8b1ee",
           "f7bca807ed21de97a6331e5bc041984269963618239be6329aa2b36937a19c88",
           "f8b690f09ad50531c2f8813af85cd99a0ede79d397c0a0f28c22bb0c8c77ee13",
           "f9b344fea9bdd06eabf8ee9e37a633b906db49f524f4f7304af75960c1c54190",
@@ -612,7 +633,8 @@
     "x86_64-windows-gnu": {
       "c": {
         "declarations": [
-          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb"
+          "574fc6215ae475741460696b8957ab1443c9ecffad507da17bb728004047edcb",
+          "959612004f81c5b0e43affc7b064ddcd0db0ca4b11a3792453500df60439793f"
         ],
         "headers": {}
       },
@@ -662,6 +684,7 @@
           "86961f5664ed690cf5b71ad475a0d7902a0ff1fd3628df87edd69af483846663",
           "8699c3c1f15427f818b2f24c27dd135c9b2a32e6f3ad18cf3e682171a480d358",
           "880db08b953745ebc97accc48e55d24505b51d6658484c2f6775bd8f9b6af9d7",
+          "8b64f2a7e702d04ed60fdc9165b2c19c7143316407d21b37cacf25a11e1e3893",
           "9baa8ebcac83bdf1ae484b9d6b63d3355dcc5b4036d8f5f7cdcec88a522244c7",
           "9d0fadce1d452b7edcfe19c0628653125f7491fdd5a3a9d8b01a9092d45ba624",
           "a3754f976435af2ab5c7fd74bab6275159ea0d05bbd522f8fba74858db154acc",
@@ -683,6 +706,7 @@
           "f22ac9ac17e5a884f8475e43efaa2c844c4310f8c069cbaea66ec18e6eb7b3f8",
           "f37eba6b1a935fde0dd1b98b4382b95b125f84d627545eab1b5de0f3194020b4",
           "f54917d5e6b86d5b5aabe70fbc9cc488f99358d637ac51fb79defc07e7a8a845",
+          "f5636749e1a1b08f2c7236b27c0a992e42faf6bf105030e65680e4587cb8b1ee",
           "f7bca807ed21de97a6331e5bc041984269963618239be6329aa2b36937a19c88",
           "f8b690f09ad50531c2f8813af85cd99a0ede79d397c0a0f28c22bb0c8c77ee13",
           "f9b344fea9bdd06eabf8ee9e37a633b906db49f524f4f7304af75960c1c54190",
@@ -724,6 +748,27 @@
             "int": "14"
           }
         },
+        "SQLITE_DESERIALIZE_FREEONCLOSE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "1"
+          }
+        },
+        "SQLITE_DESERIALIZE_READONLY": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "4"
+          }
+        },
+        "SQLITE_DESERIALIZE_RESIZEABLE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "2"
+          }
+        },
         "SQLITE_DETERMINISTIC": {
           "declared": "i32",
           "c_type": "int",
@@ -904,6 +949,27 @@
           "c_type": "int",
           "value": {
             "int": "14"
+          }
+        },
+        "SQLITE_DESERIALIZE_FREEONCLOSE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "1"
+          }
+        },
+        "SQLITE_DESERIALIZE_READONLY": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "4"
+          }
+        },
+        "SQLITE_DESERIALIZE_RESIZEABLE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "2"
           }
         },
         "SQLITE_DETERMINISTIC": {
@@ -1088,6 +1154,27 @@
             "int": "14"
           }
         },
+        "SQLITE_DESERIALIZE_FREEONCLOSE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "1"
+          }
+        },
+        "SQLITE_DESERIALIZE_READONLY": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "4"
+          }
+        },
+        "SQLITE_DESERIALIZE_RESIZEABLE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "2"
+          }
+        },
         "SQLITE_DETERMINISTIC": {
           "declared": "i32",
           "c_type": "int",
@@ -1268,6 +1355,27 @@
           "c_type": "int",
           "value": {
             "int": "14"
+          }
+        },
+        "SQLITE_DESERIALIZE_FREEONCLOSE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "1"
+          }
+        },
+        "SQLITE_DESERIALIZE_READONLY": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "4"
+          }
+        },
+        "SQLITE_DESERIALIZE_RESIZEABLE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "2"
           }
         },
         "SQLITE_DETERMINISTIC": {
@@ -1452,6 +1560,27 @@
             "int": "14"
           }
         },
+        "SQLITE_DESERIALIZE_FREEONCLOSE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "1"
+          }
+        },
+        "SQLITE_DESERIALIZE_READONLY": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "4"
+          }
+        },
+        "SQLITE_DESERIALIZE_RESIZEABLE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "2"
+          }
+        },
         "SQLITE_DETERMINISTIC": {
           "declared": "i32",
           "c_type": "int",
@@ -1632,6 +1761,27 @@
           "c_type": "int",
           "value": {
             "int": "14"
+          }
+        },
+        "SQLITE_DESERIALIZE_FREEONCLOSE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "1"
+          }
+        },
+        "SQLITE_DESERIALIZE_READONLY": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "4"
+          }
+        },
+        "SQLITE_DESERIALIZE_RESIZEABLE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "2"
           }
         },
         "SQLITE_DETERMINISTIC": {
@@ -1816,6 +1966,27 @@
             "int": "14"
           }
         },
+        "SQLITE_DESERIALIZE_FREEONCLOSE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "1"
+          }
+        },
+        "SQLITE_DESERIALIZE_READONLY": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "4"
+          }
+        },
+        "SQLITE_DESERIALIZE_RESIZEABLE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "2"
+          }
+        },
         "SQLITE_DETERMINISTIC": {
           "declared": "i32",
           "c_type": "int",
@@ -1996,6 +2167,27 @@
           "c_type": "int",
           "value": {
             "int": "14"
+          }
+        },
+        "SQLITE_DESERIALIZE_FREEONCLOSE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "1"
+          }
+        },
+        "SQLITE_DESERIALIZE_READONLY": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "4"
+          }
+        },
+        "SQLITE_DESERIALIZE_RESIZEABLE": {
+          "declared": "u32",
+          "c_type": "int",
+          "value": {
+            "int": "2"
           }
         },
         "SQLITE_DETERMINISTIC": {

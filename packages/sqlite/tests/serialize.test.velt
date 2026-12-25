@@ -1,0 +1,316 @@
+// A database as bytes, and a database made of them.
+import { Database, deserialize, open, SqliteError, SqlValue } from "../src/lib";
+import { existsSync, readFileBytesSync, removeSync, writeFileSync } from "velt/fs";
+import { tmpdir } from "velt/os";
+import { uuidv4 } from "velt/random/uuid";
+
+function failure(body: () => void throws Error): string {
+  try {
+    body();
+  } catch (e) {
+    return `${e instanceof SqliteError ? e.code : "?"}: ${e.message}`;
+  }
+  return "no error";
+}
+
+function setup(path: string, wal: bool): Database {
+  const db = open(path, { wal: wal });
+  db.exec("CREATE TABLE t (n INTEGER, s TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b')");
+  return db;
+}
+
+function sum(db: Database): i64 {
+  return db.prepare("SELECT total(n) FROM t").get<[i64]>()?.[0] ?? -1;
+}
+
+function removeAll(path: string) {
+  for (const end of ["", "-wal", "-shm"]) {
+    if (existsSync(path + end)) {
+      removeSync(path + end);
+    }
+  }
+}
+
+export function test_a_copy_that_is_independent() {
+  const db = setup(":memory:", false);
+  const bytes = db.serialize();
+  const copy = deserialize(bytes);
+  assertEq(sum(copy), 3);
+  assertEq(copy.pragma("integrity_check"), "ok");
+  copy.exec("INSERT INTO t VALUES (10, 'c')");
+  db.exec("DELETE FROM t");
+  assertEq(sum(copy), 13);
+  assertEq(sum(db), 0);
+  // The bytes are nobody's but the caller's.
+  assertEq(sum(deserialize(bytes)), 3);
+  db.close();
+  assertEq(sum(copy), 13);
+  copy.close();
+}
+
+export function test_the_bytes_are_those_of_a_file() {
+  const path = `${tmpdir()}/sqlite-serialize-${uuidv4()}.db`;
+  const db = setup(":memory:", false);
+  writeFileSync(path, db.serialize());
+  const file = open(path, { fileMustExist: true });
+  assertEq(sum(file), 3);
+  file.close();
+  const read = deserialize(readFileBytesSync(path));
+  assertEq(sum(read), 3);
+  read.close();
+  db.close();
+  removeAll(path);
+}
+
+// What is only in the WAL file yet is in the bytes, and they open although memory has no WAL.
+export function test_a_database_in_wal_mode() {
+  const path = `${tmpdir()}/sqlite-serialize-${uuidv4()}.db`;
+  const db = setup(path, true);
+  const copy = deserialize(db.serialize());
+  assertEq(sum(copy), 3);
+  copy.exec("INSERT INTO t VALUES (4, 'd')");
+  assertEq(sum(copy), 7);
+  copy.close();
+  db.close();
+  removeAll(path);
+}
+
+export function test_a_copy_grows() {
+  const db = setup(":memory:", false);
+  const copy = deserialize(db.serialize());
+  copy.exec(`
+    WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 2000)
+    INSERT INTO t SELECT 0, hex(zeroblob(1000)) FROM c`);
+  assertEq(copy.prepare("SELECT count(*) FROM t").get<[i64]>()?.[0], 2002);
+  assert(copy.serialize().length > 4000000);
+  assertEq(copy.pragma("integrity_check"), "ok");
+  copy.close();
+  db.close();
+}
+
+export function test_an_empty_database() {
+  const db = open(":memory:");
+  for (const bytes of [db.serialize(), [] as u8[]]) {
+    const copy = deserialize(bytes);
+    copy.exec("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (5)");
+    assertEq(sum(copy), 5);
+    copy.close();
+  }
+  db.close();
+}
+
+export function test_read_only() {
+  const db = setup(":memory:", false);
+  const copy = deserialize(db.serialize(), { readonly: true });
+  assertEq(sum(copy), 3);
+  assertEq(
+    failure(() => {
+      copy.exec("DELETE FROM t");
+    }),
+    "SQLITE_READONLY: attempt to write a readonly database",
+  );
+  copy.close();
+  db.close();
+}
+
+export function test_a_time_limit() {
+  const db = setup(":memory:", false);
+  const copy = deserialize(db.serialize(), { statementTimeout: 20 });
+  assert(
+    failure(() => {
+      copy.exec(
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT max(x) FROM c",
+      );
+    }).startsWith("SQLITE_INTERRUPT"),
+  );
+  copy.close();
+  db.close();
+}
+
+export function test_bytes_that_are_no_database() {
+  const text: u8[] = [];
+  for (let i = 0; i < 5000; i++) {
+    text.push((i % 251) as u8);
+  }
+  assertEq(
+    failure(() => {
+      deserialize(text);
+    }),
+    "SQLITE_NOTADB: file is not a database",
+  );
+  assert(
+    failure(() => {
+      deserialize([1 as u8, 2 as u8, 3 as u8]);
+    }).startsWith("SQLITE_NOTADB"),
+  );
+  // Cut short, or with a page destroyed: an error, now or when that is read.
+  const db = setup(":memory:", false);
+  const bytes = db.serialize();
+  assert(
+    failure(() => {
+      sum(deserialize(bytes.slice(0, 4096)));
+    }).startsWith("SQLITE_CORRUPT"),
+  );
+  for (let i = 4096; i < bytes.length; i++) {
+    bytes[i] = 255 as u8;
+  }
+  assert(
+    failure(() => {
+      sum(deserialize(bytes));
+    }).startsWith("SQLITE_CORRUPT"),
+  );
+  db.close();
+}
+
+export function test_what_an_open_transaction_wrote() {
+  const db = setup(":memory:", false);
+  const seen = db.transaction(() => {
+    db.exec("INSERT INTO t VALUES (100, 'z')");
+    const copy = deserialize(db.serialize());
+    const n = sum(copy);
+    copy.close();
+    return n;
+  });
+  assertEq(seen, 103);
+  db.close();
+}
+
+export function test_between_two_rows() {
+  const db = setup(":memory:", false);
+  const seen: i64[] = [];
+  for (const row of db.prepare("SELECT n FROM t ORDER BY n").iterate<[i64]>()) {
+    seen.push(row[0]);
+    const copy = deserialize(db.serialize());
+    assertEq(sum(copy), 3);
+    copy.close();
+  }
+  assertEq(seen, [1, 2]);
+  db.close();
+}
+
+export function test_the_bytes_may_change_afterwards() {
+  const db = setup(":memory:", false);
+  const bytes = db.serialize();
+  const copy = deserialize(bytes);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = 0;
+  }
+  assertEq(sum(copy), 3);
+  assertEq(copy.pragma("integrity_check"), "ok");
+  copy.close();
+  db.close();
+}
+
+// Uses everything in a database of damaged bytes; "" or the error's code.
+function useDamaged(bytes: u8[]): string {
+  let db: Database | null = null;
+  let code = "";
+  try {
+    const opened = deserialize(bytes);
+    db = opened;
+    opened.prepare("SELECT n, s FROM t WHERE s > 'b' ORDER BY s").all<SqlValue[]>();
+    opened.prepare("SELECT total(n) FROM t").all<SqlValue[]>();
+    opened.exec("INSERT INTO t VALUES (5, 'new'); DELETE FROM t WHERE n < 100; VACUUM");
+    opened.serialize();
+  } catch (e) {
+    code = e.code;
+  }
+  db?.close();
+  return code;
+}
+
+// Behind a good header: an error or a result, whichever, but the program goes on.
+export function test_damaged_bytes() {
+  const db = setup(":memory:", false);
+  db.exec(`
+    CREATE INDEX by_s ON t (s);
+    WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 300)
+    INSERT INTO t SELECT x, 'text number ' || x FROM c`);
+  const good = db.serialize();
+  assertEq(useDamaged(good.slice()), "");
+  const codes = new Set<string>();
+  // The last two: a damaged row may say that it is gigabytes long.
+  const known = [
+    "",
+    "SQLITE_NOTADB",
+    "SQLITE_ERROR",
+    "SQLITE_FULL",
+    "SQLITE_NOMEM",
+    "SQLITE_TOOBIG",
+  ];
+  let seed: i64 = 12345;
+  const next = (below: i64) => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return (seed >> 8) % below;
+  };
+  const size = good.length as i64;
+  for (let i = 0; i < 400; i++) {
+    let bytes = good.slice();
+    if (i % 4 == 0) {
+      bytes = good.slice(0, (100 + next(size - 100)) as number);
+    } else {
+      // A few bytes anywhere after the header's first part, or many in a row.
+      const run: i64 = i % 4 == 1 ? 200 : 1;
+      for (let k = 0; k < 8; k++) {
+        const at = 24 + next(size - 24 - run);
+        for (let j = at; j < at + run; j++) {
+          bytes[j] = next(256) as u8;
+        }
+      }
+    }
+    codes.add(useDamaged(bytes));
+  }
+  for (const code of codes) {
+    assert(known.includes(code) || code.startsWith("SQLITE_CORRUPT"), code);
+  }
+  assert(codes.has("SQLITE_CORRUPT"));
+  db.close();
+}
+
+export function test_a_closed_connection_and_a_function() {
+  const db = setup(":memory:", false);
+  const same = db;
+  db.function("bytes_now", () => same.serialize().length);
+  assert(
+    failure(() => {
+      db.exec("SELECT bytes_now()");
+    }).startsWith("SQLITE_MISUSE"),
+  );
+  db.close();
+  assertEq(
+    failure(() => {
+      db.serialize();
+    }),
+    "SQLITE_MISUSE: The database connection is not open",
+  );
+}
+
+async function write(db: Database, id: i64): Promise<i64> {
+  for (let i: i64 = 0; i < 40; i++) {
+    db.transaction(() => {
+      db.exec(`INSERT INTO t VALUES (${id}, 'x'); INSERT INTO t VALUES (${-id}, 'y')`);
+    });
+  }
+  return 0;
+}
+
+async function copyAll(db: Database): Promise<i64> {
+  let good: i64 = 0;
+  for (let i = 0; i < 40; i++) {
+    const copy = deserialize(db.serialize());
+    if (copy.pragma("integrity_check") == "ok") {
+      good++;
+    }
+    copy.close();
+  }
+  return good;
+}
+
+export async function test_copies_while_others_write() {
+  const db = setup(":memory:", false);
+  const writers = [spawn(write(db, 1000)), spawn(write(db, 2000))];
+  const readers = [spawn(copyAll(db)), spawn(copyAll(db))];
+  await Promise.allSettled(writers);
+  assertEq((await Promise.all(readers)).reduce((a, b) => a + b, 0), 80);
+  db.close();
+}

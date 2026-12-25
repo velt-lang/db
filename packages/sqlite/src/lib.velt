@@ -16,7 +16,15 @@
 
 export { Aggregate } from "./aggregate";
 export { Column } from "./column";
-export { BackupOptions, Database, open, OpenOptions, PrepareOptions } from "./database";
+export { DeserializeOptions } from "./deserialize_options";
+export {
+  BackupOptions,
+  Database,
+  deserialize,
+  open,
+  OpenOptions,
+  PrepareOptions,
+} from "./database";
 export { SqliteError } from "./errors";
 export { FunctionOptions } from "./function_options";
 export { RowIterator } from "./row_iterator";

@@ -21,6 +21,8 @@ import { defineAggregate, defineFunction } from "./functions/define";
 import { FunctionOptions } from "./function_options";
 import { Statement } from "./statement";
 import { SAVEPOINT, Transaction } from "./transaction";
+import { DeserializeOptions } from "./deserialize_options";
+import { deserialize as deserializeState, serialize as serializeOf } from "./serialize";
 import { OpenOptions } from "./open_options";
 import { PrepareOptions } from "./prepare_options";
 import { limitOf } from "./time_limit";
@@ -43,6 +45,20 @@ export struct Database {
     const db: Database = { handle: shared(state) };
     if (opts.wal ?? false) {
       db.pragma("journal_mode = WAL");
+    }
+    return db;
+  }
+
+  /** Makes an in-memory database of `bytes`: what `deserialize(bytes, opts)` does. */
+  static deserialize(bytes: readonly u8[], opts: DeserializeOptions = {}): Database {
+    const limit = limitOf(opts.statementTimeout);
+    const db: Database = { handle: shared(deserializeState(bytes, opts.readonly ?? false, limit)) };
+    // SQLite only looks at the bytes when it reads the first page.
+    try {
+      db.pragma("schema_version");
+    } catch (e) {
+      db.close();
+      throw e;
     }
     return db;
   }
@@ -188,6 +204,19 @@ export struct Database {
   }
 
   /**
+   * The whole database as the bytes of a file, which `deserialize` makes a database again; written to
+   * a file they are one that `open` takes. What an open transaction of this connection has written is
+   * in it.
+   */
+  serialize(): u8[] {
+    const bytes = serializeOf(this.handle);
+    if (bytes instanceof SqliteError) {
+      throw bytes;
+    }
+    return bytes;
+  }
+
+  /**
    * Stops what another task runs on this connection: that call throws "SQLITE_INTERRUPT". Without
    * anything running it does nothing. An iterator that is open counts as running, so its next row
    * throws, and so does any other call until it has ended. A write that is stopped inside a
@@ -214,6 +243,14 @@ export struct Database {
  */
 export function open(path: string, opts: OpenOptions = {}): Database {
   return Database.open(path, opts);
+}
+
+/**
+ * A new in-memory database with the content of `bytes`, those of a database file or of
+ * `Database.serialize`; they are copied. Bytes that are no database throw "SQLITE_NOTADB".
+ */
+export function deserialize(bytes: readonly u8[], opts: DeserializeOptions = {}): Database {
+  return Database.deserialize(bytes, opts);
 }
 
 export { BackupOptions } from "./backup_options";

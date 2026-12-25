@@ -45,7 +45,7 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   Methods: `exec(sql)` (a script, no parameters), `prepare(sql, opts = {}): Statement`,
   `pragma(source): string` (first value, for example `"wal"`), `inTransaction`,
   `transaction(fn)`, `begin(): Transaction`, `backup(path, opts = {})`, `function(…)`,
-  `aggregate(…)`, `interrupt()` and `close()`.
+  `aggregate(…)`, `serialize()`, `interrupt()` and `close()`.
 - `Statement`: `run(): RunResult { changes, lastInsertRowid }`, `get<T>(): T | null`,
   `all<T>(): T[]`, plus `runWith(params)`, `getWith<T>(params)` and `allWith<T>(params)`,
   `columns()` and `close()`. `T` is usually inferred from the annotation
@@ -122,6 +122,14 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   A database file brings its own SQL along: views, triggers, defaults and indexes, which run when
   the program reads or writes a table. So set it for every function that does something or tells
   something (sends, deletes, reads a file or a secret) if the program opens files it didn't make.
+- `serialize(): u8[]` gives the whole database, in memory or not, as the bytes of a file, and
+  `deserialize(bytes, opts = {}): Database` makes a new in-memory database of such bytes, copying
+  them. Options: `readonly` and `statementTimeout`. Bytes that are no database throw
+  `SQLITE_NOTADB`; damaged ones may only throw `SQLITE_CORRUPT` once a call reads the damaged part.
+  Such a database can grow to 1 GB. If the bytes come from somebody else, their views and triggers
+  do too: see `directOnly` above.
+- SQLite's loadable extensions aren't supported: a path given at run time would bring in native code
+  that the program never allowed (`allowNative`). FTS5, R-Tree and JSON are built in.
 - **Stopping a call**: `statementTimeout` in milliseconds, for every call of a connection
   (`open(path, { statementTimeout: 500 })`) or of one statement (`prepare(sql, { statementTimeout:
   5000 })`, which goes before it; `Infinity` is no limit). It is for one `run`, `get`, `all`, `exec`
@@ -219,6 +227,22 @@ function main() {
 ```
 
 ```ts
+import { deserialize, open } from "sqlite";
+import { readFileBytesSync, writeFileSync } from "velt/fs";
+
+// Saves an in-memory database as a file, and loads that into memory again.
+function main() {
+  const db = open(":memory:");
+  db.exec("CREATE TABLE notes (text TEXT); INSERT INTO notes VALUES ('hello')");
+  writeFileSync("notes.db", db.serialize());
+  db.close();
+  const copy = deserialize(readFileBytesSync("notes.db"));
+  console.log(copy.prepare("SELECT text FROM notes").get<[string]>()?.[0]); // hello
+  copy.close();
+}
+```
+
+```ts
 import { open } from "sqlite";
 
 class User {
@@ -266,12 +290,13 @@ can't be used there).
 
 - `src/lib.velt`: the API (re-exports); `src/database.velt`, `statement.velt`, `transaction.velt`,
   `row_iterator.velt`, `run_result.velt`, `open_options.velt`, `prepare_options.velt`,
-  `backup_options.velt`, `function_options.velt`, `aggregate.velt`, `column.velt`, `errors.velt`:
-  one type each; `src/backup.velt`: the copying; `src/time_limit.velt`: how long a call may take;
-  `src/sqlite3.velt`: SQLite's C functions, the only `declare c`s, with `src/connection.velt` (the
-  handle and its gate), `src/book.velt` (its statement cache), `src/info.velt` (what the cache
-  remembers of a statement), `src/compiled.velt` (a stepped statement and its current row) and
-  `src/binder.velt` (its parameters).
+  `backup_options.velt`, `function_options.velt`, `deserialize_options.velt`, `aggregate.velt`,
+  `column.velt`, `errors.velt`: one type each; `src/backup.velt`: the copying; `src/serialize.velt`:
+  a database as bytes; `src/time_limit.velt`: how long a call may take; `src/sqlite3.velt`: SQLite's
+  C functions, the only `declare c`s, with `src/connection.velt` (the handle and its gate),
+  `src/book.velt` (its statement cache), `src/info.velt` (what the cache remembers of a statement),
+  `src/compiled.velt` (a stepped statement and its current row) and `src/binder.velt` (its
+  parameters).
 - `src/functions/`: SQL functions written in Velt: `define.velt` makes them, `calling.velt` knows
   which thread runs one, `generate/` writes each one's call from its types.
 - `src/rows/`: rows read into types and parameters bound from them, by code generated for each type
