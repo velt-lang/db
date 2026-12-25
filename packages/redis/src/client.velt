@@ -526,6 +526,36 @@ export struct RedisClient {
     return scanMembers(this.handle, key, opts);
   }
 
+  // --- Scripts ---
+
+  /**
+   * Runs a Lua script atomically: `KEYS` are the keys it uses, `ARGV` the other arguments, text or
+   * bytes. This sends the whole script; for one that is used again, see `RedisScript`.
+   */
+  async eval<V extends (string | u8[]) = string>(
+    script: string,
+    keys: string[] = [],
+    args: readonly V[] = [],
+  ): Promise<RedisReply> {
+    const head = ["EVAL", script, `${keys.length}`, ...keys];
+    return replyTree(await runWith(this.handle, head, args));
+  }
+
+  /** `eval` of a script the server has, by the SHA-1 of its text; throws "NOSCRIPT" if it doesn't. */
+  async evalsha<V extends (string | u8[]) = string>(
+    sha: string,
+    keys: string[] = [],
+    args: readonly V[] = [],
+  ): Promise<RedisReply> {
+    const head = ["EVALSHA", sha, `${keys.length}`, ...keys];
+    return replyTree(await runWith(this.handle, head, args));
+  }
+
+  /** Gives the server a script without running it; its SHA-1, for `evalsha`. */
+  async scriptLoad(script: string): Promise<string> {
+    return replyText(await run(this.handle, ["SCRIPT", "LOAD", script]), "call") ?? "";
+  }
+
   // --- Pub/sub, pipelines, connections ---
 
   /** Publishes a message; the number of subscribers that received it. */

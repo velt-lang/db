@@ -235,6 +235,42 @@ export class RedisPipeline {
     this.#out.arg(member);
   }
 
+  eval<V extends (string | u8[]) = string>(
+    script: string,
+    keys: string[] = [],
+    args: readonly V[] = [],
+  ) {
+    this.start("EVAL", 2 + keys.length + args.length);
+    this.#out.arg(script);
+    this.#out.arg(`${keys.length}`);
+    for (const k of keys) {
+      this.#out.arg(k);
+    }
+    for (const a of args) {
+      this.#out.value(a);
+    }
+  }
+
+  /**
+   * `evalsha` of a script the server must have (`client.scriptLoad`): if it doesn't, the reply is the
+   * error "NOSCRIPT", and the other commands have run all the same.
+   */
+  evalsha<V extends (string | u8[]) = string>(
+    sha: string,
+    keys: string[] = [],
+    args: readonly V[] = [],
+  ) {
+    this.start("EVALSHA", 2 + keys.length + args.length);
+    this.#out.arg(sha);
+    this.#out.arg(`${keys.length}`);
+    for (const k of keys) {
+      this.#out.arg(k);
+    }
+    for (const a of args) {
+      this.#out.value(a);
+    }
+  }
+
   publish<V extends (string | u8[])>(channel: string, message: V) {
     this.start("PUBLISH", 2);
     this.#out.arg(channel);
