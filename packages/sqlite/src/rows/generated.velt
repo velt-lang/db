@@ -11,7 +11,6 @@ import {
   missingColumn,
   rowAsJson,
   rowsAsJson,
-  sqlValue,
   wrongCell,
   wrongCount,
 } from "./cell";

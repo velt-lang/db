@@ -2,6 +2,8 @@
 // compiled, and its last failure.
 
 import { Ptr } from "velt/ffi";
+import { Callback } from "./functions/callback";
+import { Calling } from "./functions/calling";
 import { Info } from "./info";
 import { sqlite3_finalize, sqlite3_free } from "./sqlite3";
 
@@ -26,6 +28,13 @@ export class Book {
   // The failure that took a whole transaction with it (`State.holdTransaction`).
   lostCode: string = "";
   lostMessage: string = "";
+  // The program's SQL functions: whether one runs, and what keeps them alive, by name and number of
+  // arguments.
+  calling: shared<Calling> = shared(new Calling());
+  functions: Map<string, Callback> = new Map<string, Callback>();
+  // Those nothing calls any more. What they hold may use the connection as it goes, so they are only
+  // dropped once this mutex and the gate are open (`State.dropFunctions`).
+  gone: Callback[] = [];
   // The deadline of calls with a time limit (time_limit.velt); made for the first one.
   deadline: Ptr<void> | null = null;
 

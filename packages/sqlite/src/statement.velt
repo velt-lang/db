@@ -47,7 +47,7 @@ export class Statement {
     }
     const s = this.#state;
     s.enter();
-    if (!s.open || s.owes) {
+    if (!s.open || s.blocked) {
       const e = s.notReady();
       if (e != null) {
         s.leave();

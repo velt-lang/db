@@ -29,20 +29,6 @@ export function wrongCount(expected: i64, count: i64, row: i64): Error {
   return new Error(`expected ${expected} column(s), found ${count}${inRow(row)}`);
 }
 
-/** Cell `c`, of kind `k` and not NULL, as the value SQLite holds (`SqlValue`). */
-export function sqlValue(src: Compiled, c: i64, k: u8): i64 | f64 | string | u8[] {
-  if (k == K_INTEGER || k == K_BOOL) {
-    return src.int(c);
-  }
-  if (k == K_REAL) {
-    return src.float(c);
-  }
-  if (k == K_BLOB) {
-    return src.blob(c);
-  }
-  return src.text(c);
-}
-
 /**
  * Cell `c`, of kind `k` and not NULL, as an `F` that no single cell is: an object or an array, out
  * of a column declared `JSON`, whose text is parsed; or, for `value`, a type a cell's own value may

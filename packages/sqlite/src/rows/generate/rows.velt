@@ -149,7 +149,7 @@ export function rowInto(req: InstanceRequest, out: Output): void {
 }
 
 /** Writes the code that reads rows of one type by column. */
-class Reader {
+export class Reader {
   out: Output;
   model: Model;
   row: Type;
@@ -158,6 +158,8 @@ class Reader {
   shape: string;
   /** The fields, a tuple's elements, or the one element every column of an array or a record is. */
   targets: Target[] = [];
+  /** Are the columns a function's arguments? Those have no declared type, so no `bool` of its own. */
+  ofCall: bool = false;
 
   constructor(req: InstanceRequest, out: Output) {
     this.out = out;
@@ -208,6 +210,26 @@ class Reader {
     return false;
   }
 
+  /** Reports a parameter that no argument of SQL can be. */
+  refusesParameters(): bool {
+    if (this.shape != BY_POSITION && this.shape != INTO_ARRAY) {
+      this.out.error(
+        "an SQL function has either named parameters or `...xs: T[]` alone, for any number",
+        -1,
+      );
+      return true;
+    }
+    for (const t of this.targets) {
+      const undefinedToo = t.nothing == "undefined";
+      if (undefinedToo || !isOneCell(this.out, this.model, t.type)) {
+        const what = this.model.type(t.declared).display;
+        this.out.error(`a parameter of an SQL function cannot be \`${what}\``, -1);
+        return true;
+      }
+    }
+    return false;
+  }
+
   // Are the first 16 columns' fields kept in one word (`map`: 4 bits each, the field's index plus
   // one, 0 for none), so that matching the columns allocates nothing?
   private packed(): bool {
@@ -236,16 +258,21 @@ class Reader {
 
   // `one` for a tuple: its elements are the columns, in order and all of them.
   private tuple(row: string): void {
-    const out = this.out;
+    const values = this.elements(row);
+    this.out.line(`const x: ${this.rowName} = [${values.join(", ")}];`);
+  }
+
+  /** The code that reads a tuple's elements into a new local each; their names. */
+  elements(row: string): string[] {
     const n = this.targets.length as i64;
-    out.line(`if (count != ${n}) { throw wrongCount(${n}, count, ${row}); }`);
+    this.out.line(`if (count != ${n}) { throw wrongCount(${n}, count, ${row}); }`);
     const values: string[] = [];
     for (let i: i64 = 0; i < n; i++) {
       const t = this.targets[i];
       this.element(t, `v${i}`, `${i}`, row);
       values.push(`v${i}`);
     }
-    out.line(`const x: ${this.rowName} = [${values.join(", ")}];`);
+    return values;
   }
 
   // `one` for an array or a record: each column is an element of the one type.
@@ -445,7 +472,8 @@ class Reader {
       out.line(`if (!${range.length > 0 ? `(ok && ${range})` : "ok"}) { ${wrong(type.repr)} }`);
       out.line(`${into} = ${type.repr == "i64" ? "n" : `n as ${type.repr}`};`);
     } else if (type.kind == "boolean") {
-      out.line(`if (k != K_BOOL) { ${wrong("boolean")} }`);
+      const zeroOne = `(k == K_INTEGER && (${src}.int(c) == 0 || ${src}.int(c) == 1))`;
+      out.line(`if (!${this.ofCall ? zeroOne : "(k == K_BOOL)"}) { ${wrong("boolean")} }`);
       out.line(`${into} = ${src}.int(c) != 0;`);
     } else if (type.kind == "string") {
       out.line(`if (k != K_TEXT && k != K_JSON) { ${wrong("string")} }`);
@@ -457,7 +485,7 @@ class Reader {
       if (t.nothing.length == 0) {
         out.line(`if (k == K_NULL) { ${wrong(type.display)} }`);
       }
-      out.line(`${into} = sqlValue(${src}, c, k);`);
+      out.line(`${into} = ${src}.value(c, k);`);
     } else {
       this.other(t, into, name, row, wrong);
     }

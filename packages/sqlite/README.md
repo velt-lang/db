@@ -44,8 +44,8 @@ pool and back would cost. Run a long query inside `spawn(...)`.
 - `Database` is a handle, so you can pass it around and capture it in handlers and tasks.
   Methods: `exec(sql)` (a script, no parameters), `prepare(sql, opts = {}): Statement`,
   `pragma(source): string` (first value, for example `"wal"`), `inTransaction`,
-  `transaction(fn)`, `begin(): Transaction`, `backup(path, opts = {})`,
-  `interrupt()` and `close()`.
+  `transaction(fn)`, `begin(): Transaction`, `backup(path, opts = {})`, `function(…)`,
+  `aggregate(…)`, `interrupt()` and `close()`.
 - `Statement`: `run(): RunResult { changes, lastInsertRowid }`, `get<T>(): T | null`,
   `all<T>(): T[]`, plus `runWith(params)`, `getWith<T>(params)` and `allWith<T>(params)`,
   `columns()` and `close()`. `T` is usually inferred from the annotation
@@ -99,6 +99,28 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   to the database's `timeout`, then throws `SQLITE_BUSY`; a transaction open on this connection that
   has written is such a lock, so don't call it inside one. A write of another connection makes the
   copying start over. After an error the file is as it was before.
+- **SQL functions**: `function(name, fn, opts = {})` makes `fn` a function SQL can call on this
+  connection: `db.function("half", (x: f64) => x / 2)`. The types of the parameters say what SQL may
+  pass (numbers, `bool` for 0 and 1, `string`, a string enum or literals, `u8[]`, `SqlValue`, and
+  `T | null` where NULL may come); anything else throws `SQLITE_MISMATCH`. `(...xs: f64[])` takes
+  any number of arguments. The result has one of the same types, or is NULL for a function that
+  returns nothing. Two functions of one name with different numbers of arguments are two functions.
+- `aggregate(name, { start, step, result }, opts = {})` makes one like `sum`: `start` gives the
+  state of a group, `step(state, ...args)` the state after one more row, `result(state)` what SQL
+  gets, also for a group without rows. Sliding windows (`OVER (ORDER BY ...)`) can't use it.
+- An error a function throws ends the statement and is thrown there: a `SqliteError` with its own
+  `code` and message, any other as `SQLITE_ERROR` with its message. After an error in `step`,
+  `result` isn't called. A panic ends the program. A function runs in the middle of a statement, on
+  whatever thread that is on, so
+  - it can't use the same connection: that throws `SQLITE_MISUSE` (other tasks wait their turn);
+  - what it counts or collects belongs in a `shared` value, or the program doesn't compile;
+  - it can't be replaced while a statement uses it: that throws `SQLITE_BUSY`.
+- Options of both: `deterministic`, for a function that always gives the same for the same
+  arguments. SQLite may then call it less often, and allows it in indexes and generated columns;
+  nothing checks the promise. `directOnly`, for a function that only the program's own SQL may call.
+  A database file brings its own SQL along: views, triggers, defaults and indexes, which run when
+  the program reads or writes a table. So set it for every function that does something or tells
+  something (sends, deletes, reads a file or a secret) if the program opens files it didn't make.
 - **Stopping a call**: `statementTimeout` in milliseconds, for every call of a connection
   (`open(path, { statementTimeout: 500 })`) or of one statement (`prepare(sql, { statementTimeout:
   5000 })`, which goes before it; `Infinity` is no limit). It is for one `run`, `get`, `all`, `exec`
@@ -166,6 +188,38 @@ function main() {
 ```ts
 import { open } from "sqlite";
 
+class Values {
+  all: f64[] = [];
+}
+
+function main() {
+  const db = open(":memory:");
+  db.exec("CREATE TABLE marks (name TEXT, mark REAL)");
+  db.exec("INSERT INTO marks VALUES ('Ann', 4), ('ann', 9), ('Bob', 5), ('ANN', 5)");
+  db.function("folded", (s: string) => s.toLowerCase(), { deterministic: true });
+  db.exec("CREATE INDEX marks_by_name ON marks (folded(name))");
+  db.aggregate("median", {
+    start: () => new Values(),
+    step: (v: Values, x: f64) => {
+      v.all.push(x);
+      return v;
+    },
+    result: (v: Values) => {
+      const sorted = v.all.toSorted((a, b) => a - b);
+      return sorted.length == 0 ? null : sorted[Math.floor(sorted.length / 2)];
+    },
+  });
+  const sql = "SELECT folded(name), median(mark) FROM marks GROUP BY 1 ORDER BY 1";
+  for (const [name, mark] of db.prepare(sql).iterate<[string, f64]>()) {
+    console.log(name, mark); // ann 5, bob 5
+  }
+  db.close();
+}
+```
+
+```ts
+import { open } from "sqlite";
+
 class User {
   id: i64;
   name: string;
@@ -211,12 +265,14 @@ can't be used there).
 
 - `src/lib.velt`: the API (re-exports); `src/database.velt`, `statement.velt`, `transaction.velt`,
   `row_iterator.velt`, `run_result.velt`, `open_options.velt`, `prepare_options.velt`,
-  `backup_options.velt`, `column.velt`, `errors.velt`: one type each; `src/backup.velt`: the
-  copying; `src/time_limit.velt`: how long a call may take; `src/sqlite3.velt`: SQLite's C
-  functions, the only `declare c`s, with `src/connection.velt` (the handle and its gate),
-  `src/book.velt` (its statement cache), `src/info.velt` (what the cache remembers of a statement),
-  `src/compiled.velt` (a stepped statement and its current row) and `src/binder.velt` (its
-  parameters).
+  `backup_options.velt`, `function_options.velt`, `aggregate.velt`, `column.velt`, `errors.velt`:
+  one type each; `src/backup.velt`: the copying; `src/time_limit.velt`: how long a call may take;
+  `src/sqlite3.velt`: SQLite's C functions, the only `declare c`s, with `src/connection.velt` (the
+  handle and its gate), `src/book.velt` (its statement cache), `src/info.velt` (what the cache
+  remembers of a statement), `src/compiled.velt` (a stepped statement and its current row) and
+  `src/binder.velt` (its parameters).
+- `src/functions/`: SQL functions written in Velt: `define.velt` makes them, `calling.velt` knows
+  which thread runs one, `generate/` writes each one's call from its types.
 - `src/rows/`: rows read into types and parameters bound from them, by code generated for each type
   at compile time (`src/rows/generate/`).
 - `native/`: SQLite's amalgamation, unchanged; to update it, replace both files with a release's,

@@ -1,0 +1,275 @@
+// sqlite (internal): SQL functions written in Velt.
+//
+// SQLite calls a plain C function (`run`, `endGroup`) with the memory given to it for the function,
+// which says what to call from there: a `NativeCallback`, whose closure has the program's function.
+// SQLite frees that memory itself; the callback lives in the connection's `Book`, until the function is
+// replaced or nothing can call it any more. Only a program that defines functions has the callbacks'
+// code, since only `keep`'s closures know of them.
+//
+// A call happens inside the connection's gate (`Calling`), and no error may leave it: an error goes
+// to SQLite as text, which stops the statement, and to `Calling`, which has it for whoever reports
+// the statement's failure.
+
+import { CallbackContext, CFunction, NativeCallback, Ptr } from "velt/ffi";
+import { Aggregate } from "../aggregate";
+import { cString, State } from "../connection";
+import { codeName, SQLITE_MISUSE, SqliteError } from "../errors";
+import { FunctionOptions } from "../function_options";
+import {
+  SQLITE_DETERMINISTIC,
+  SQLITE_DIRECTONLY,
+  SQLITE_INTERRUPT,
+  SQLITE_NOMEM,
+  SQLITE_OK,
+  SQLITE_UTF8,
+  sqlite3,
+  sqlite3_aggregate_context,
+  sqlite3_context,
+  sqlite3_create_function_v2,
+  sqlite3_free,
+  sqlite3_is_interrupted,
+  sqlite3_malloc64,
+  sqlite3_user_data,
+  sqlite3_value,
+} from "../sqlite3";
+import { Arguments } from "./arguments";
+import { Call, Callback } from "./callback";
+import { Calling } from "./calling";
+import { arityOf, callInto, finishInto, stepInto } from "./generated";
+import { Group, Groups } from "./groups";
+import { Finish, Program, Step } from "./program";
+import { Answer } from "./answer";
+
+type Values = Ptr<Ptr<sqlite3_value>>;
+
+// The memory a function has at SQLite: two pointers, the callback's C function and its context.
+const BYTES: u64 = 16;
+
+function pass(call: Ptr<sqlite3_context>, n: i32, values: Values | null) {
+  // SAFETY: SQLite's pointer to the memory `define` gave it, whose callback is kept meanwhile.
+  unsafe {
+    const own = sqlite3_user_data(call);
+    const fn = Ptr.read(Ptr.cast<CFunction<Call>>(own), 0);
+    const target = Ptr.read(Ptr.cast<CallbackContext>(own), 1);
+    fn(target, call, n, values);
+  }
+}
+
+// What SQLite calls for a function, and for each row of an aggregate.
+function run(call: Ptr<sqlite3_context>, n: i32, values: Values): void {
+  pass(call, n, values);
+}
+
+// What SQLite calls at the end of an aggregate's group, also when the query was given up.
+function endGroup(call: Ptr<sqlite3_context>): void {
+  pass(call, -1, null);
+}
+
+function forget(memory: Ptr<void>): void {
+  // SAFETY: memory of `define`, which SQLite is done with.
+  unsafe {
+    sqlite3_free(memory);
+  }
+}
+
+/** What a call needs of its connection. */
+class Site {
+  db: Ptr<sqlite3>;
+  calling: shared<Calling>;
+
+  constructor(s: shared<State>) {
+    this.db = s.db;
+    this.calling = s.calling;
+  }
+
+  /** Begins a call; false, having said so, when it can't run. */
+  begin(to: Answer): bool {
+    if (!this.calling.begin()) {
+      to.code(SQLITE_NOMEM);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Ends a call. SQLite looks only now and then whether it is to stop, and a short statement would be
+   * over before that: so a call during which that came, or the time ran out, says so itself.
+   */
+  end(to: Answer, failure: SqliteError | null) {
+    this.calling.end();
+    if (failure != null) {
+      this.calling.threw(failure);
+      to.error(failure);
+      return;
+    }
+    // SAFETY: the connection is open while a statement of it runs.
+    let stop = unsafe { sqlite3_is_interrupted(this.db) } != 0;
+    if (!stop) {
+      stop = this.calling.late();
+    }
+    if (stop) {
+      to.code(SQLITE_INTERRUPT);
+    }
+  }
+}
+
+function asSqliteError(e: Error): SqliteError {
+  return e instanceof SqliteError
+    ? new SqliteError(e.code, e.message)
+    : new SqliteError("SQLITE_ERROR", e.message);
+}
+
+/** Makes `fn` the SQL function `name`. */
+export function defineFunction<P extends any[], R>(
+  s: shared<State>,
+  name: string,
+  fn: (...args: P) => R throws Error,
+  opts: FunctionOptions,
+): SqliteError | null {
+  const site = shared(new Site(s));
+  const called = name.clone();
+  const program = new Program<P, R>(fn);
+  const callback = new NativeCallback<Call>((call, n, values) => {
+    const to = new Answer(call);
+    if (values === null || !site.begin(to)) {
+      return;
+    }
+    let failure: SqliteError | null = null;
+    try {
+      callInto<P, R>(new Arguments(called, n, values), to, program);
+    } catch (e) {
+      failure = asSqliteError(e);
+    }
+    site.end(to, failure);
+  });
+  return define(s, name, arityOf<P>(), opts, shared(callback), false);
+}
+
+/** Makes the SQL function `name` of an aggregate. */
+export function defineAggregate<S, P extends any[], R>(
+  s: shared<State>,
+  name: string,
+  of: Aggregate<S, P, R>,
+  opts: FunctionOptions,
+): SqliteError | null {
+  const site = shared(new Site(s));
+  const called = name.clone();
+  const groups = shared(new Mutex<Groups<S>>(new Groups<S>()));
+  const start = of.start;
+  const step = new Step<P, S>(of.step);
+  const finish = new Finish<S, R>(of.result);
+  const callback = new NativeCallback<Call>((call, n, values) => {
+    const to = new Answer(call);
+    // SQLite keeps the group's number, 0 before its first row.
+    // SAFETY: the call is running; SQLite gives this group the same zeroed memory each time.
+    const memory = unsafe { sqlite3_aggregate_context(call, 8) };
+    if (memory === null) {
+      to.code(SQLITE_NOMEM);
+      return;
+    }
+    if (!site.begin(to)) {
+      return;
+    }
+    // SAFETY: the 8 bytes above.
+    let id = unsafe { Ptr.read(Ptr.cast<i64>(memory), 0) };
+    let failure: SqliteError | null = null;
+    try {
+      if (id == 0) {
+        id = groups.with((g) => g.open());
+        // SAFETY: the 8 bytes above.
+        unsafe {
+          Ptr.write(Ptr.cast<i64>(memory), 0, id);
+        }
+        const first = new Group<S>(start());
+        groups.with((g) => {
+          g.put(id, first);
+        });
+      }
+      // Without a state a step of this group threw: SQLite ends it all the same.
+      const group = groups.with((g) => g.take(id));
+      if (group != null && values === null) {
+        finishInto<S, R>(to, group, finish);
+      } else if (group != null && values !== null) {
+        stepInto<P, S>(new Arguments(called, n, values), group, step);
+        groups.with((g) => {
+          g.put(id, group);
+        });
+      }
+    } catch (e) {
+      failure = asSqliteError(e);
+    }
+    if (n < 0) {
+      groups.with((g) => {
+        g.close(id);
+      });
+    }
+    site.end(to, failure);
+  });
+  return define(s, name, arityOf<P>(), opts, shared(callback), true);
+}
+
+// Tells SQLite of a function, and keeps its callback.
+function define(
+  s: shared<State>,
+  name: string,
+  arity: i32,
+  opts: FunctionOptions,
+  callback: Callback,
+  aggregate: bool,
+): SqliteError | null {
+  s.enter();
+  const e = defineInside(s, name, arity, opts, callback, aggregate);
+  s.leave();
+  s.dropFunctions();
+  return e;
+}
+
+function defineInside(
+  s: shared<State>,
+  name: string,
+  arity: i32,
+  opts: FunctionOptions,
+  callback: Callback,
+  aggregate: bool,
+): SqliteError | null {
+  const notReady = s.notReady();
+  if (notReady != null) {
+    return notReady;
+  }
+  const text = cString(name);
+  if (text instanceof SqliteError) {
+    return s.note(text);
+  }
+  const flags =
+    SQLITE_UTF8 |
+    ((opts.deterministic ?? false) ? SQLITE_DETERMINISTIC : 0) |
+    ((opts.directOnly ?? false) ? SQLITE_DIRECTONLY : 0);
+  // SAFETY: SQLite's allocator; the memory is SQLite's to free from the call on, also if that fails.
+  unsafe {
+    const memory = sqlite3_malloc64(BYTES);
+    if (memory === null) {
+      return s.note(new SqliteError(codeName(SQLITE_NOMEM), "out of memory"));
+    }
+    Ptr.write(Ptr.cast<CFunction<Call>>(memory), 0, callback.fn);
+    Ptr.write(Ptr.cast<CallbackContext>(memory), 1, callback.context);
+    const rc = sqlite3_create_function_v2(
+      s.db,
+      text,
+      arity,
+      flags,
+      memory,
+      aggregate ? null : run,
+      aggregate ? run : null,
+      aggregate ? endGroup : null,
+      forget,
+    );
+    if (rc != SQLITE_OK) {
+      // SQLite doesn't say what is wrong with a name.
+      return rc == SQLITE_MISUSE
+        ? s.note(new SqliteError(codeName(rc), "a function's name has at most 255 bytes"))
+        : s.failure();
+    }
+  }
+  s.keepFunction(`${name.toLowerCase()}/${arity}`, callback);
+  return null;
+}

@@ -1,0 +1,45 @@
+// sqlite (internal): `Groups`, the states of an aggregate function for the groups being worked on.
+// A state is taken out for a step and put back after it, so that it is never copied: a step may add
+// to an array of any length.
+
+/** A group's state. */
+export class Group<S> {
+  state: S;
+  constructor(state: S) {
+    this.state = state;
+  }
+}
+
+/**
+ * The groups by number, from 1. SQLite works on one group at a time, but a query may use an
+ * aggregate in several places. (What is taken out must come straight from a `with` on the mutex
+ * around this: the compiler takes what a function of ours returns for shared.)
+ */
+export class Groups<S> {
+  private slots: Group<S>[][] = [];
+  private free: i64[] = [];
+
+  /** The number of a new group. */
+  open(): i64 {
+    const free = this.free.pop();
+    if (free != null) {
+      return free;
+    }
+    this.slots.push([]);
+    return this.slots.length as i64;
+  }
+
+  put(id: i64, group: Group<S>) {
+    this.slots[id - 1].push(group);
+  }
+
+  /** Takes the state of group `id`; null after a step that failed, which didn't put it back. */
+  take(id: i64): Group<S> | null {
+    return this.slots[id - 1].pop() ?? null;
+  }
+
+  /** Group `id` is over, and its number free. */
+  close(id: i64) {
+    this.free.push(id);
+  }
+}

@@ -1,0 +1,573 @@
+// SQL functions written in Velt: what goes in and out, errors, and the connection meanwhile.
+import { Database, open, RowIterator, SqliteError, SqlValue, Statement } from "../src/lib";
+
+type Level = "low" | "high";
+
+enum Size {
+  Small = "s",
+  Large = "l",
+}
+
+class Mine extends Error {
+  constructor() {
+    super("mine");
+  }
+}
+
+function failure(body: () => void throws Error): string {
+  try {
+    body();
+  } catch (e) {
+    return `${e instanceof SqliteError ? e.code : "?"}: ${e.message}`;
+  }
+  return "no error";
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setTimeout(() => resolve(), ms);
+  });
+}
+
+// The next number of the iterator, or why there is none.
+function nextOf(rows: shared<Mutex<RowIterator<[i64]>>>): string {
+  return rows.with((r) => {
+    try {
+      const n = r.next().value;
+      return n == null ? "end" : `${n[0]}`;
+    } catch (e) {
+      return `${e.code}: ${e.message}`;
+    }
+  });
+}
+
+function end(rows: shared<Mutex<RowIterator<[i64]>>>) {
+  rows.with((r) => {
+    r.close();
+  });
+}
+
+function values(db: Database, sql: string): string {
+  return JSON.stringify(db.prepare(sql).get<SqlValue[]>());
+}
+
+export function test_arguments_and_results() {
+  const db = open(":memory:");
+  const more: i64 = 3;
+  db.function("plus", (a: i64, b: i64) => a + b + more);
+  db.function("half", (x: f64) => x / 2);
+  db.function("same", (v: SqlValue): SqlValue => v);
+  db.function("size", (s: string | null) => s == null ? null : s.length);
+  db.function("negate", (b: bool) => !b);
+  db.function("bytes", (b: u8[]) => [...b, 0 as u8]);
+  db.function("level", (l: Level): Level => l == "low" ? "high" : "low");
+  db.function("sized", (s: Size): Size => s == Size.Small ? Size.Large : Size.Small);
+  db.function("silent", (n: i64) => {});
+  db.function("fixed", () => "always");
+  assertEq(values(db, "SELECT plus(1, 2), half(5), half(0.5)"), "[6,2.5,0.25]");
+  assertEq(
+    values(
+      db,
+      "SELECT same(9223372036854775807), same(-9223372036854775808), same(1.5), same('é')",
+    ),
+    '[9223372036854775807,-9223372036854775808,1.5,"é"]',
+  );
+  assertEq(
+    values(db, "SELECT same(NULL), hex(same(x'00ff')), typeof(same(x'')), typeof(same(1e300))"),
+    '[null,"00FF","blob","real"]',
+  );
+  assertEq(values(db, "SELECT size('abc'), size(NULL), size('')"), "[3,null,0]");
+  assertEq(values(db, "SELECT negate(1), negate(0), hex(bytes(x'01'))"), '[0,1,"0100"]');
+  assertEq(values(db, "SELECT level('low'), sized('l')"), '["high","s"]');
+  assertEq(values(db, "SELECT silent(1), fixed()"), '[null,"always"]');
+  // An f64 result is a REAL also when it is whole.
+  assertEq(values(db, "SELECT typeof(half(4)), typeof(plus(1, 1))"), '["real","integer"]');
+  db.close();
+}
+
+export function test_any_number_of_arguments() {
+  const db = open(":memory:");
+  db.function("joined", (...xs: string[]) => xs.join("-"));
+  db.function("kinds", (...xs: SqlValue[]) => xs.length);
+  // One with a fixed number goes before it.
+  db.function("joined", (one: string) => `only ${one}`);
+  assertEq(values(db, "SELECT joined(), joined('a'), joined('a', 'b')"), '["","only a","a-b"]');
+  assertEq(values(db, "SELECT kinds(1, 'a', NULL, x'00')"), "[4]");
+  db.close();
+}
+
+export function test_arguments_that_do_not_fit() {
+  const db = open(":memory:");
+  db.function("plus", (a: i64, b: i64) => a + b);
+  db.function("small", (n: u8) => n);
+  db.function("level", (l: Level) => l);
+  db.function("negate", (b: bool) => !b);
+  for (const wrong of ["2", "'1'", "1.0", "NULL"]) {
+    assertEq(
+      failure(() => {
+        values(db, `SELECT negate(${wrong})`);
+      }),
+      "SQLITE_MISMATCH: argument 1 of negate(): expected boolean",
+    );
+  }
+  assertEq(
+    failure(() => {
+      values(db, "SELECT plus(1, 'x')");
+    }),
+    "SQLITE_MISMATCH: argument 2 of plus(): expected i64",
+  );
+  assertEq(
+    failure(() => {
+      values(db, "SELECT plus(NULL, 1)");
+    }),
+    "SQLITE_MISMATCH: argument 1 of plus(): expected i64",
+  );
+  assertEq(
+    failure(() => {
+      values(db, "SELECT small(256)");
+    }),
+    "SQLITE_MISMATCH: argument 1 of small(): expected u8",
+  );
+  assertEq(
+    failure(() => {
+      values(db, "SELECT level('middle')");
+    }),
+    'SQLITE_MISMATCH: argument 1 of level(): expected one of "low", "high"',
+  );
+  assert(
+    failure(() => {
+      values(db, "SELECT plus(1)");
+    }).startsWith("SQLITE_ERROR: wrong number of arguments to function plus()"),
+  );
+  db.close();
+}
+
+export function test_what_a_function_throws_comes_out() {
+  const db = open(":memory:");
+  db.exec("CREATE TABLE t (n INTEGER)");
+  db.function("check_it", (n: i64) => {
+    if (n == 2) {
+      throw new Mine();
+    }
+    if (n == 3) {
+      throw new SqliteError("MY_CODE", "three");
+    }
+    return n;
+  });
+  const query = db.prepare("SELECT check_it(value) FROM json_each(?)");
+  assertEq(query.allWith<[i64], string[]>(["[1,4]"]).length, 2);
+  assertEq(
+    failure(() => {
+      query.allWith<[i64], string[]>(["[1,2]"]);
+    }),
+    "SQLITE_ERROR: mine",
+  );
+  assertEq(
+    failure(() => {
+      query.getWith<[i64], string[]>(["[3]"]);
+    }),
+    "MY_CODE: three",
+  );
+  assertEq(
+    failure(() => {
+      db.exec("INSERT INTO t VALUES (check_it(3))");
+    }),
+    "MY_CODE: three",
+  );
+  let seen: i64 = 0;
+  assertEq(
+    failure(() => {
+      for (const row of query.iterateWith<[i64], string[]>(["[1,3,4]"])) {
+        seen += row[0];
+      }
+    }),
+    "MY_CODE: three",
+  );
+  assertEq(seen, 1);
+  // The next failure is its own.
+  assert(
+    failure(() => {
+      db.exec("nonsense");
+    }).startsWith("SQLITE_ERROR: near"),
+  );
+  assertEq(query.getWith<[i64], string[]>(["[5]"])?.[0], 5);
+  db.close();
+}
+
+export function test_an_error_undoes_the_transaction() {
+  const db = open(":memory:");
+  db.exec("CREATE TABLE t (n INTEGER)");
+  db.function("refuse", (): i64 => {
+    throw new SqliteError("MY_CODE", "no");
+  });
+  assertEq(
+    failure(() => {
+      db.transaction(() => {
+        db.exec("INSERT INTO t VALUES (1)");
+        try {
+          db.exec("INSERT INTO t VALUES (refuse())");
+        } catch {
+          // It fails the transaction all the same.
+        }
+        db.exec("INSERT INTO t VALUES (2)");
+      });
+    }),
+    "MY_CODE: no",
+  );
+  assertEq(values(db, "SELECT count(*) FROM t"), "[0]");
+  db.close();
+}
+
+const REFUSED = "SQLITE_MISUSE: An SQL function can't use the connection that is calling it";
+
+export function test_the_same_connection_is_refused() {
+  const db = open(":memory:");
+  db.exec("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1), (2)");
+  const same = db;
+  const uses: [string, () => void throws Error][] = [
+    [
+      "prepare",
+      () => {
+        same.prepare("SELECT 1");
+      },
+    ],
+    [
+      "exec",
+      () => {
+        same.exec("DELETE FROM t");
+      },
+    ],
+    [
+      "pragma",
+      () => {
+        same.pragma("user_version");
+      },
+    ],
+    [
+      "transaction",
+      () => {
+        same.transaction(() => 1);
+      },
+    ],
+    [
+      "close",
+      () => {
+        same.close();
+      },
+    ],
+    [
+      "backup",
+      () => {
+        same.backup("never-made.db");
+      },
+    ],
+    [
+      "function",
+      () => {
+        same.function("late", () => 1);
+      },
+    ],
+  ];
+  for (const [name, use] of uses) {
+    db.function("again", () => {
+      use();
+      return 1;
+    });
+    assertEq(`${name} ${failure(() => {
+        values(db, "SELECT again()");
+      })}`, `${name} ${REFUSED}`);
+  }
+  // A function that catches it goes on, and so does everything after.
+  db.function(
+    "again",
+    () => failure(() => {
+      same.exec("DELETE FROM t");
+    }),
+  );
+  assertEq(values(db, "SELECT again()"), JSON.stringify([REFUSED]));
+  assertEq(values(db, "SELECT count(*) FROM t"), "[2]");
+  // Asking whether a transaction is open runs nothing.
+  db.function("again", () => same.inTransaction);
+  assertEq(values(db, "SELECT again()"), "[0]");
+  db.close();
+}
+
+export function test_statements_of_the_connection_are_refused_too() {
+  const db = open(":memory:");
+  const held = shared(new Mutex<Statement>(db.prepare("SELECT 1")));
+  const rows = shared(new Mutex<RowIterator<[i64]>>(db.prepare("SELECT 2").iterate<[i64]>()));
+  db.function(
+    "get_it",
+    () => held.with((s) => {
+      try {
+        return `${s.get<[i64]>()?.[0]}`;
+      } catch (e) {
+        return `${e.code}: ${e.message}`;
+      }
+    }),
+  );
+  db.function("next_it", () => nextOf(rows));
+  assertEq(values(db, "SELECT get_it()"), JSON.stringify([REFUSED]));
+  assertEq(values(db, "SELECT next_it()"), JSON.stringify([REFUSED]));
+  // The iterator is not over for that.
+  assertEq(nextOf(rows), "2");
+  // Ending one runs nothing, so it may.
+  db.function("end_it", () => {
+    end(rows);
+    held.with((s) => {
+      s.close();
+    });
+  });
+  assertEq(values(db, "SELECT end_it()"), "[null]");
+  assertEq(values(db, "SELECT 3"), "[3]");
+  db.close();
+}
+
+export function test_another_connection_is_fine() {
+  const db = open(":memory:");
+  const other = open(":memory:");
+  other.exec("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (7)");
+  other.function("deep", (n: i64) => n * 2);
+  db.function("fetch", () => other.prepare("SELECT deep(n) FROM t").get<[i64]>()?.[0] ?? 0);
+  assertEq(values(db, "SELECT fetch(), fetch()"), "[14,14]");
+  other.close();
+  db.close();
+}
+
+async function ask(db: Database, asked: shared<Atomic<bool>>): Promise<string> {
+  asked.store(true, "release");
+  return failure(() => {
+    assertEq(values(db, "SELECT 5"), "[5]");
+  });
+}
+
+async function runSlow(db: Database): Promise<string> {
+  return values(db, "SELECT slow()");
+}
+
+// Only the task inside the function is refused: another one waits its turn.
+export async function test_another_task_waits_for_the_function() {
+  const db = open(":memory:");
+  const running = shared(new Atomic<bool>(false));
+  const go = shared(new Atomic<bool>(false));
+  const asked = shared(new Atomic<bool>(false));
+  db.function("slow", () => {
+    running.store(true, "release");
+    const end = performance.now() + 10000;
+    while (!go.load("acquire") && performance.now() < end) {}
+    return 1;
+  });
+  const slow = spawn(runSlow(db));
+  while (!running.load("acquire")) {
+    await sleep(1);
+  }
+  const other = spawn(ask(db, asked));
+  while (!asked.load("acquire")) {
+    await sleep(1);
+  }
+  await sleep(30);
+  go.store(true, "release");
+  assertEq(await slow, "[1]");
+  assertEq(await other, "no error");
+  db.close();
+}
+
+export function test_an_interrupt_out_of_a_function() {
+  const db = open(":memory:");
+  const same = db;
+  let calls = shared(new Atomic<i64>(0));
+  db.function("stop_it", () => {
+    calls.add(1, "acqrel");
+    same.interrupt();
+    return 1;
+  });
+  // Also in a statement too short for SQLite to look whether it is to stop.
+  assert(
+    failure(() => {
+      values(db, "SELECT stop_it()");
+    }).startsWith("SQLITE_INTERRUPT"),
+  );
+  assertEq(calls.load("acquire"), 1);
+  assertEq(values(db, "SELECT 1"), "[1]");
+  db.close();
+}
+
+export function test_the_time_runs_out_in_a_function() {
+  const db = open(":memory:");
+  db.function("wait_ms", (ms: f64) => {
+    const end = performance.now() + ms;
+    while (performance.now() < end) {}
+    return 1;
+  });
+  const query = db.prepare("SELECT wait_ms(?)", { statementTimeout: 20 });
+  assertEq(
+    failure(() => {
+      query.getWith<[i64], f64[]>([60]);
+    }),
+    "SQLITE_INTERRUPT: interrupted: it took longer than 20 ms",
+  );
+  assertEq(query.getWith<[i64], f64[]>([0])?.[0], 1);
+  // The limit was that call's.
+  assertEq(db.prepare("SELECT wait_ms(40)").get<[i64]>()?.[0], 1);
+  db.close();
+}
+
+export function test_replacing_a_function() {
+  const db = open(":memory:");
+  db.function("version", () => 1);
+  const query = db.prepare("SELECT version()");
+  assertEq(query.get<[i64]>()?.[0], 1);
+  db.function("VERSION", () => 2);
+  assertEq(query.get<[i64]>()?.[0], 2);
+  // Not while a statement is under way: the old one stays.
+  const rows = db.prepare("SELECT version() FROM json_each('[1,2]')").iterate<[i64]>();
+  assertEq(rows.next().value?.[0], 2);
+  assert(
+    failure(() => {
+      db.function("version", () => 3);
+    }).startsWith("SQLITE_BUSY"),
+  );
+  assertEq(rows.next().value?.[0], 2);
+  rows.close();
+  db.function("version", () => 3);
+  assertEq(query.get<[i64]>()?.[0], 3);
+  db.close();
+}
+
+// `holder()`, which has a statement and an iterator of the connection.
+function defineHolder(db: Database) {
+  const s = shared(new Mutex<Statement>(db.prepare("SELECT 4")));
+  const rows = shared(new Mutex<RowIterator<[i64]>>(db.prepare("SELECT 5").iterate<[i64]>()));
+  db.function("holder", () => {
+    s.with((x) => {});
+    rows.with((x) => {});
+    return 1;
+  });
+}
+
+// What a function holds goes with it, also what uses the connection as it goes.
+export function test_a_function_lets_go_of_what_it_holds() {
+  const db = open(":memory:");
+  defineHolder(db);
+  assertEq(values(db, "SELECT holder()"), "[1]");
+  db.function("holder", () => 2);
+  assertEq(values(db, "SELECT holder()"), "[2]");
+  defineHolder(db);
+  db.close();
+}
+
+export function test_closing_while_an_iterator_uses_a_function() {
+  const db = open(":memory:");
+  db.function("twice", (n: i64) => n * 2);
+  const rows = db.prepare("SELECT twice(value) FROM json_each('[1,2,3]')").iterate<[i64]>();
+  assertEq(rows.next().value?.[0], 2);
+  db.close();
+  assertEq(
+    failure(() => {
+      rows.next();
+    }),
+    "SQLITE_MISUSE: The database connection is not open",
+  );
+  assertEq(
+    failure(() => {
+      db.function("twice", (n: i64) => n);
+    }),
+    "SQLITE_MISUSE: The database connection is not open",
+  );
+}
+
+export function test_deterministic_functions() {
+  const db = open(":memory:");
+  const calls = shared(new Atomic<i64>(0));
+  db.exec("CREATE TABLE t (name TEXT); INSERT INTO t VALUES ('B'), ('a')");
+  db.function("folded", (s: string) => s.toLowerCase());
+  assert(
+    failure(() => {
+      db.exec("CREATE INDEX by_name ON t (folded(name))");
+    }).includes("non-deterministic"),
+  );
+  db.function(
+    "folded",
+    (s: string) => {
+      calls.add(1, "acqrel");
+      return s.toLowerCase();
+    },
+    { deterministic: true },
+  );
+  db.exec("CREATE INDEX by_name ON t (folded(name))");
+  assertEq(db.prepare("SELECT name FROM t WHERE folded(name) = 'b'").all<[string]>().length, 1);
+  // Once for all rows.
+  calls.store(0, "release");
+  db.prepare("SELECT folded('X') FROM json_each('[1,2,3,4]')").all<[string]>();
+  assertEq(calls.load("acquire"), 1);
+  db.close();
+}
+
+export function test_direct_only_functions() {
+  const db = open(":memory:");
+  db.function("effect", () => 1, { directOnly: true });
+  db.function("harmless", () => 2);
+  db.exec("CREATE VIEW bad AS SELECT effect() AS v; CREATE VIEW good AS SELECT harmless() AS v");
+  assertEq(values(db, "SELECT effect(), v FROM good"), "[1,2]");
+  assertEq(
+    failure(() => {
+      values(db, "SELECT v FROM bad");
+    }),
+    "SQLITE_ERROR: unsafe use of effect()",
+  );
+  db.close();
+}
+
+export function test_names() {
+  const db = open(":memory:");
+  assertEq(
+    failure(() => {
+      db.function("a\0b", () => 1);
+    }).startsWith("SQLITE_MISMATCH"),
+    true,
+  );
+  db.function("größe 2", () => 1);
+  assertEq(values(db, 'SELECT "größe 2"()'), "[1]");
+  assert(
+    failure(() => {
+      db.function("x".repeat(300), () => 1);
+    }).startsWith("SQLITE_MISUSE"),
+  );
+  db.close();
+}
+
+async function sumOf(db: Database, from: i64): Promise<i64> {
+  let sum: i64 = 0;
+  const s = db.prepare("SELECT plus(value, ?) FROM json_each('[1,2,3]')");
+  for (let i: i64 = 0; i < 50; i++) {
+    for (const row of s.allWith<[i64], i64[]>([from])) {
+      sum += row[0];
+    }
+    if (
+      failure(() => {
+        db.prepare("SELECT refuse(?)").getWith<[i64], i64[]>([from]);
+      }) !=
+      `MY_CODE: ${from}`
+    ) {
+      return -1;
+    }
+  }
+  return sum;
+}
+
+export async function test_functions_from_many_tasks() {
+  const db = open(":memory:");
+  db.function("plus", (a: i64, b: i64) => a + b);
+  db.function("refuse", (n: i64): i64 => {
+    throw new SqliteError("MY_CODE", `${n}`);
+  });
+  const tasks: Promise<i64>[] = [];
+  for (let t: i64 = 0; t < 16; t++) {
+    tasks.push(spawn(sumOf(db, t)));
+  }
+  const sums = await Promise.all(tasks);
+  for (let t: i64 = 0; t < 16; t++) {
+    assertEq(sums[t], 50 * (6 + 3 * t));
+  }
+  db.close();
+}
