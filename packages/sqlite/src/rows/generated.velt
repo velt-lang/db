@@ -5,11 +5,21 @@
 import { Binder } from "../binder";
 import { Compiled } from "../compiled";
 import { K_BLOB, K_BOOL, K_INTEGER, K_JSON, K_NULL, K_REAL, K_TEXT } from "./kinds";
-import { exactInteger, jsonCell, missingColumn, rowAsJson, rowsAsJson, wrongCell } from "./cell";
+import {
+  exactInteger,
+  jsonCell,
+  missingColumn,
+  rowAsJson,
+  rowsAsJson,
+  sqlValue,
+  wrongCell,
+  wrongCount,
+} from "./cell";
 
 /**
- * Every remaining row of `src` as a `T`: by column when `T` is an object, a struct or a class, else
- * through the rows' JSON text. Throws for a row that does not fit.
+ * Every remaining row of `src` as a `T`: by column when `T` is an object, a struct, a class, a tuple,
+ * an array or a record of what one cell holds, else through the rows' JSON text. Throws for a row
+ * that does not fit.
  */
 export declare generated("./generate/rows") function rowsInto<T>(src: Compiled): T[] throws Error;
 

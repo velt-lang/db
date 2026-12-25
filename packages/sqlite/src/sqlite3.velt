@@ -84,6 +84,18 @@ export declare c("sqlite3") function sqlite3_errstr(code: i32): Ptr<u8>;
 
 export declare c("sqlite3") function sqlite3_column_count(s: Ptr<sqlite3_stmt>): i32;
 export declare c("sqlite3") function sqlite3_column_name(s: Ptr<sqlite3_stmt>, i: i32): Ptr<u8>;
+export declare c("sqlite3") function sqlite3_column_database_name(
+  s: Ptr<sqlite3_stmt>,
+  i: i32,
+): Ptr<u8> | null;
+export declare c("sqlite3") function sqlite3_column_table_name(
+  s: Ptr<sqlite3_stmt>,
+  i: i32,
+): Ptr<u8> | null;
+export declare c("sqlite3") function sqlite3_column_origin_name(
+  s: Ptr<sqlite3_stmt>,
+  i: i32,
+): Ptr<u8> | null;
 export declare c("sqlite3") function sqlite3_column_decltype(
   s: Ptr<sqlite3_stmt>,
   i: i32,

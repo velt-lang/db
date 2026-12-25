@@ -1,0 +1,53 @@
+// sqlite (internal): `Column`, what SQLite knows of a column of a statement's rows, as
+// `Statement.columns()` gives it.
+
+import { Ptr, readCString } from "velt/ffi";
+import {
+  sqlite3_column_count,
+  sqlite3_column_database_name,
+  sqlite3_column_decltype,
+  sqlite3_column_name,
+  sqlite3_column_origin_name,
+  sqlite3_column_table_name,
+  sqlite3_stmt,
+} from "./sqlite3";
+
+/** A column of the rows a statement gives. */
+export struct Column {
+  /** Its name in the rows: what `AS` says, else the column's own name or the expression's text. */
+  name: string;
+  /** The column of a table its values come from; `null` for an expression, as the next three. */
+  column: string | null;
+  /** The table that column is in: its own name, also when the statement gives it another. */
+  table: string | null;
+  /** The database that table is in: `main`, `temp` or the name it was attached under. */
+  database: string | null;
+  /** The type the column is declared with, as written there; also `null` when it has none. */
+  type: string | null;
+}
+
+// SQLite's text `p`, which is NULL where there is nothing to say.
+function textOf(p: Ptr<u8> | null): string | null {
+  // SAFETY: SQLite's text is NUL-terminated and valid until the statement is finalized.
+  return p === null ? null : unsafe { readCString(p) };
+}
+
+/** The columns of the open statement `stmt`; the caller is inside the gate. */
+export function columnsOf(stmt: Ptr<sqlite3_stmt>): Column[] {
+  const columns: Column[] = [];
+  // SAFETY: the statement is open.
+  const n = unsafe { sqlite3_column_count(stmt) };
+  for (let i: i32 = 0; i < n; i++) {
+    // SAFETY: the statement is open and has a column `i`.
+    unsafe {
+      columns.push({
+        name: textOf(sqlite3_column_name(stmt, i)) ?? "",
+        column: textOf(sqlite3_column_origin_name(stmt, i)),
+        table: textOf(sqlite3_column_table_name(stmt, i)),
+        database: textOf(sqlite3_column_database_name(stmt, i)),
+        type: textOf(sqlite3_column_decltype(stmt, i)),
+      });
+    }
+  }
+  return columns;
+}
