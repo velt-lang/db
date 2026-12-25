@@ -23,7 +23,8 @@ The full guide: https://veltlang.com/docs/packages/postgres/.
 - `connect(url): Promise<Client>`. `url` is `postgres://user:password@host:port/db?options` or
   a libpq string (`host=… user=… dbname=…`). Supported options include `connect_timeout`,
   `application_name`, `sslmode` and `statement_timeout`: milliseconds after which the server stops
-  a statement, which then throws `"57014"` and leaves its connection usable.
+  a statement, which then throws `"57014"` and leaves its connection usable; and `max_reply_size`
+  (below).
 - `Client` is a handle, so you can pass it around and capture it in tasks. Concurrent
   queries on one client are pipelined on its connection. Methods:
   - `query<T, P>(sql, params): T[]`, `queryOne<T, P>(sql, params): T | null`,
@@ -114,8 +115,8 @@ The full guide: https://veltlang.com/docs/packages/postgres/.
   `"ECONNREFUSED"` (and the other velt/io names), `"ECONNRESET"` (connection lost),
   `"ETIMEDOUT"` (also: no free connection within `waitTimeout`), `"ECLOSED"` (closed client or
   ended pool), `"ENOMSG"` (no notification in time), `"EINVAL"` (connection string or parameters),
-  `"ETLS"`, `"ENOTSUP"` (a column type that can't be decoded) and `"EMISMATCH"` (a row that
-  doesn't fit `T`).
+  `"ETLS"`, `"ENOTSUP"` (a column type that can't be decoded), `"EMISMATCH"` (a row that
+  doesn't fit `T`) and `"EMSGSIZE"` (a reply over `max_reply_size`).
 - **TLS**, as libpq has it, through `velt/net`:
   - `disable` is plain text.
   - `prefer` (the default) and `require` send `SSLRequest`. A server that answers `S` gets TLS on
@@ -284,6 +285,14 @@ async function main() {
   closes what the server kept.
 - Each page is a round trip. For a result that fits in memory `query` is quicker.
 
+**A limit.** `max_reply_size=<bytes>` in the connection string is the most the server may send for
+one request (one page of `iterate`, one whole batch); without it, or with 0, there is no limit. It
+protects the program's memory from a query that returns far more than was thought, and from a
+server that isn't to be trusted. Past it the request throws `"EMSGSIZE"` and the connection ends, so
+that the rest needn't be read: requests behind it on the same client throw `"ECONNRESET"`, and a
+pool opens another. For `copyTo`, and for a listener, it holds for each message (a row, a
+notification) instead. Decoded rows take more memory than their bytes in the reply.
+
 ## LISTEN and NOTIFY
 
 ```ts
@@ -355,7 +364,7 @@ reads its own reply.
   `pg_type.velt`, `values.velt`, `temporal.velt`, `network.velt`, `array_json.velt`, `json_params.velt`.
 - `tests/`: `velt test` in this directory. `values`, `auth`, `config`, `placeholders`,
   `fake_server`, `negotiation`, `abandon`, `line`, `wire`, `encoder`, `statement_cache` and
-  `waiter_line`, `pool_limits`, `cancel`, `iterate` and `listener` need no server for most of what they test; the rest need one: set `VELT_TEST_PG_URL`
+  `waiter_line`, `pool_limits`, `cancel`, `iterate`, `reply_size` and `listener` need no server for most of what they test; the rest need one: set `VELT_TEST_PG_URL`
   (`postgres://user:password@host/db`), without which they do nothing. `VELT_TEST_PG_MD5_URL`,
   `VELT_TEST_PG_SCRAM_URL`, `VELT_TEST_PG_PASSWORD_URL` (cleartext) and `VELT_TEST_PG_TLS_URL`
   add the password exchanges and TLS;

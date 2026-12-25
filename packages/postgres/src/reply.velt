@@ -16,7 +16,7 @@ import {
   rowsAffected,
   u32At,
 } from "./backend";
-import { failure, protocol } from "./failure";
+import { failure, protocol, tooLarge } from "./failure";
 import { copyFail, Out } from "./frontend";
 import { Input } from "./input";
 
@@ -28,7 +28,12 @@ export function scanArrived(input: Input): bool {
   if (scanned(input)) {
     return true;
   }
-  const shift = input.buffer.makeRoom();
+  const buf = input.buffer;
+  if (buf.end - buf.pos > buf.cap) {
+    input.broken = tooLarge(buf.cap);
+    return true;
+  }
+  const shift = buf.makeRoom();
   if (shift != 0) {
     shifted(input, shift);
   }
@@ -75,6 +80,11 @@ function scanned(input: Input): bool {
       input.status = b[p + 5];
       input.scan = p + size;
       input.replyEnd = input.scan;
+      // Here too, or it would depend on how the reply's bytes arrived.
+      if (input.scan - buf.pos > buf.cap) {
+        input.broken = tooLarge(buf.cap);
+        return true;
+      }
       input.done = true;
       input.at = buf.pos;
       return true;

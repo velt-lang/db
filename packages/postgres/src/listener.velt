@@ -26,7 +26,15 @@ import {
 import { Backoff } from "./backoff";
 import { parseConfig, PgConfig } from "./config";
 import { errorOf, PgError } from "./errors";
-import { closed, connectionClosed, Failure, invalid, ioFailure, protocol } from "./failure";
+import {
+  closed,
+  connectionClosed,
+  Failure,
+  invalid,
+  ioFailure,
+  protocol,
+  tooLarge,
+} from "./failure";
 import { Input } from "./input";
 import { Change, CLOSED, FAILED, Listening, Outcome, READY, STARTS } from "./listening";
 import { GAVE_UP, Taker, TIME_UP } from "./mailbox";
@@ -145,6 +153,10 @@ class Arrivals {
           return null;
         }
         if (size == 0) {
+          if (buf.end - buf.pos > buf.cap) {
+            this.error = tooLarge(buf.cap);
+            return null;
+          }
           buf.makeRoom();
           if (!(await input.fill())) {
             this.error = this.error ?? connectionClosed();

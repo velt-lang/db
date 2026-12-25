@@ -17,7 +17,15 @@ import {
 } from "./backend";
 import { PgConfig } from "./config";
 import { errorOf, PgError } from "./errors";
-import { authentication, connectionClosed, Failure, failure, invalid, protocol } from "./failure";
+import {
+  authentication,
+  connectionClosed,
+  Failure,
+  failure,
+  invalid,
+  protocol,
+  tooLarge,
+} from "./failure";
 import { Out, passwordMessage, saslInitial, saslResponse, startup } from "./frontend";
 import { Input } from "./input";
 import { Conn, Line } from "./line";
@@ -79,6 +87,9 @@ async function nextMessage(input: Input, deadline: f64): Promise<i64> throws PgE
       const at = buf.pos;
       buf.pos = at + size;
       return at;
+    }
+    if (buf.end - buf.pos > buf.cap) {
+      throw errorOf(tooLarge(buf.cap));
     }
     buf.makeRoom();
     const s = input.stream;
@@ -240,7 +251,7 @@ async function attempt(
 ): Promise<Conn> throws PgError {
   const deadline = performance.now() + (c.startupTimeoutMs as f64);
   const stream = await socket(c, address, host, deadline);
-  const input = new Input(stream, none);
+  const input = new Input(stream, none, c.maxReplySize);
   let key: u8[] | null = null;
   try {
     const o = new Out(256);

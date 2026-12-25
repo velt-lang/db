@@ -17,7 +17,7 @@ import {
 } from "./backend";
 import { finish, lose, noted, park, readWhole, refused, takeTurn } from "./connection";
 import { errorOf, PgError } from "./errors";
-import { closed, connectionClosed, failure, ioFailure, protocol } from "./failure";
+import { closed, connectionClosed, failure, ioFailure, protocol, tooLarge } from "./failure";
 import { copyDone, copyFail, Out } from "./frontend";
 import { Input } from "./input";
 import { refuseCopy } from "./reply";
@@ -305,6 +305,10 @@ export async function copyRead(h: CopyHandle): Promise<u8[]> throws PgError {
         h.with((c) => c.release());
         throw lose(conn, input, protocol(`a message of ${u32At(b, p + 1)} bytes`));
       }
+      if (size > buf.cap) {
+        h.with((c) => c.release());
+        throw lose(conn, input, tooLarge(buf.cap));
+      }
       if (size == 0) {
         break;
       }
@@ -336,6 +340,10 @@ export async function copyRead(h: CopyHandle): Promise<u8[]> throws PgError {
       }
       finish(conn, input);
       return [];
+    }
+    if (buf.end - buf.pos > buf.cap) {
+      h.with((c) => c.release());
+      throw lose(conn, input, tooLarge(buf.cap));
     }
     buf.makeRoom();
     let more = false;

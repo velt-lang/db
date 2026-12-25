@@ -43,10 +43,10 @@ export function test_replies_go_in_the_order_of_the_requests() {
   const b = l.sendSimple(1, "b");
   const c = l.sendSimple(1, "c");
   assert(a.first && !b.first && !c.first, "one is first");
-  l.next(IDLE).turn.trySend(new Input(plainStream(x), n0));
+  l.next(IDLE).turn.trySend(new Input(plainStream(x), n0, 1 << 40));
   assert(c.turn.tryReceive() == null, "not c's turn");
   assert(b.turn.tryReceive() != null, "b's");
-  l.next(IDLE).turn.trySend(new Input(plainStream(x), n0));
+  l.next(IDLE).turn.trySend(new Input(plainStream(x), n0, 1 << 40));
   assert(c.turn.tryReceive() != null, "c's");
   assert(l.next(IDLE).idle, "and then nobody");
   x.close();
