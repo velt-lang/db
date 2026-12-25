@@ -22,6 +22,14 @@ export { RedisMessage } from "./message";
 export { RedisPipeline } from "./pipeline";
 export { RedisReply, RedisReplyKind } from "./reply";
 export { RedisScript } from "./script";
+export {
+  Claimed,
+  PendingSummary,
+  StreamEntry,
+  XAddOptions,
+  XReadGroupOptions,
+  XReadOptions,
+} from "./stream_types";
 export { psubscribe, RedisSubscriber, subscribe } from "./subscriber";
 export {
   GetExOptions,
