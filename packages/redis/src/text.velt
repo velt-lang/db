@@ -1,0 +1,44 @@
+// redis (internal): `Text`, a string the server sent, which may hold any bytes.
+//
+// Replies are decoded as UTF-8, which is what nearly all of them are. Bytes that are not UTF-8 are
+// kept as they came: read as text they would come back changed, and a program that writes such a
+// value back would destroy its data. So reading them as text fails instead.
+
+import { utf8Encode } from "velt/encoding";
+import { RawReply } from "./raw_reply";
+import { RedisError } from "./errors";
+import { BYTES } from "./resp";
+
+/** A string from the server: `raw` holds its bytes if they are not UTF-8, else `text` is it. */
+export struct Text {
+  text: string;
+  raw: u8[] | null;
+}
+
+/** Bytes were read as text; `use` is what reads them as they are. */
+export function notText(use: string): RedisError {
+  return new RedisError("ENOTUTF8", `the value is not UTF-8 text: read it with ${use}`);
+}
+
+/** The bytes of node `i` of `r` if they are not UTF-8, else null. */
+export function rawAt(r: RawReply, i: usize): u8[] | null {
+  return r.tags[i] == BYTES ? (r.raws?.[r.nums[i] as usize] ?? null) : null;
+}
+
+/** Node `i` of `r`. */
+export function textAt(r: RawReply, i: usize): Text {
+  return { text: r.strs[i], raw: rawAt(r, i) };
+}
+
+/** `t` as text; `use` is what the error of one that is not text names. */
+export function asText(t: Text, use: string): string {
+  if (t.raw != null) {
+    throw notText(use);
+  }
+  return t.text;
+}
+
+/** `t` as the bytes that came. */
+export function asBytes(t: Text): u8[] {
+  return t.raw ?? utf8Encode(t.text);
+}

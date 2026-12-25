@@ -1,33 +1,36 @@
-// redis (internal): the argument lists of commands that take options or maps.
+// redis (internal): the encoding of commands that take options.
 
+import { Encoder, Payload } from "./encoder";
 import { SetOptions } from "./types";
 
 /** `SET key value [EX s] [PX ms] [NX] [XX]`. */
-export function setArgs(key: string, value: string, opts: SetOptions): string[] {
-  const args = ["SET", key, value];
-  if (opts.ex != null) {
-    args.push("EX");
-    args.push(`${opts.ex}`);
+export function setPayload<V extends (string | u8[])>(
+  key: string,
+  value: V,
+  opts: SetOptions,
+): Payload {
+  const ex = opts.ex;
+  const px = opts.px;
+  const nx = opts.nx ?? false;
+  const xx = opts.xx ?? false;
+  const e = new Encoder();
+  e.command(3 + (ex != null ? 2 : 0) + (px != null ? 2 : 0) + (nx ? 1 : 0) + (xx ? 1 : 0));
+  e.arg("SET");
+  e.arg(key);
+  e.value(value);
+  if (ex != null) {
+    e.arg("EX");
+    e.arg(`${ex}`);
   }
-  if (opts.px != null) {
-    args.push("PX");
-    args.push(`${opts.px}`);
+  if (px != null) {
+    e.arg("PX");
+    e.arg(`${px}`);
   }
-  if (opts.nx ?? false) {
-    args.push("NX");
+  if (nx) {
+    e.arg("NX");
   }
-  if (opts.xx ?? false) {
-    args.push("XX");
+  if (xx) {
+    e.arg("XX");
   }
-  return args;
-}
-
-/** `head` followed by every key and value of `pairs`. */
-export function withPairs(head: string[], pairs: Map<string, string>): string[] {
-  const args = head;
-  for (const [k, v] of pairs) {
-    args.push(k);
-    args.push(v);
-  }
-  return args;
+  return e.payload();
 }

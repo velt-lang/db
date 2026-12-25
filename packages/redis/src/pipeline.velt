@@ -1,12 +1,12 @@
 // redis (internal): `RedisPipeline`, commands queued locally and sent together by `exec()`.
 //
-// Queued commands are one flat `string[]` plus the argument count of each command: `exec()` encodes
-// the whole batch in one pass and it is written at once.
+// A command is encoded when it is queued, all of them into one buffer, which `exec()` writes at once.
 
+import { utf8Encode } from "velt/encoding";
 import { Client } from "./line";
 import { isClosed, send } from "./multiplex";
 import { BATCH, TRANSACTION } from "./slot";
-import { encodeCommand } from "./resp";
+import { Encoder, Payload } from "./encoder";
 import { RedisReply, replyItems, scoreArg } from "./reply";
 import { closedHandle, RedisError } from "./errors";
 
@@ -17,86 +17,123 @@ import { closedHandle, RedisError } from "./errors";
 export class RedisPipeline {
   #handle: Client;
   #atomic: bool;
-  #args: string[] = [];
-  #counts: u64[] = [];
+  // The queued commands; a transaction's after its `MULTI`.
+  #out: Encoder = new Encoder();
+  #count: usize = 0;
+  // A command without a name was queued.
+  #malformed: bool = false;
 
   /** Use `client.pipeline()` / `client.multi()`. */
   constructor(handle: Client, atomic: bool) {
     this.#handle = handle;
     this.#atomic = atomic;
+    if (atomic) {
+      this.#out.all(["MULTI"]);
+    }
   }
 
   /** Number of queued commands. */
   get length(): usize {
-    return this.#counts.length;
+    return this.#count;
   }
 
-  /** Queues any command (`args[0]` is its name). */
-  call(args: string[]) {
-    for (const a of args) {
-      this.#args.push(a);
-    }
-    this.#counts.push(args.length as u64);
+  /** Queues any command (`args[0]` is its name); any argument may be bytes. */
+  call<V extends (string | u8[])>(args: readonly V[]) {
+    this.#malformed = this.#malformed || args.length == 0;
+    this.#count++;
+    this.#out.all(args);
   }
 
-  private add(name: string, args: string[]) {
-    this.#args.push(name);
-    for (const a of args) {
-      this.#args.push(a);
-    }
-    this.#counts.push((args.length + 1) as u64);
+  // Starts a command that has `args` arguments after its name.
+  private start(name: string, args: usize) {
+    this.#count++;
+    this.#out.command(args + 1);
+    this.#out.arg(name);
   }
 
   get(key: string) {
-    this.add("GET", [key]);
+    this.start("GET", 1);
+    this.#out.arg(key);
   }
 
-  set(key: string, value: string) {
-    this.add("SET", [key, value]);
+  set<V extends (string | u8[])>(key: string, value: V) {
+    this.start("SET", 2);
+    this.#out.arg(key);
+    this.#out.value(value);
   }
 
   del(keys: string[]) {
-    this.add("DEL", keys);
+    this.start("DEL", keys.length);
+    for (const v of keys) {
+      this.#out.value(v);
+    }
   }
 
   incr(key: string) {
-    this.add("INCR", [key]);
+    this.start("INCR", 1);
+    this.#out.arg(key);
   }
 
   incrBy(key: string, n: i64) {
-    this.add("INCRBY", [key, `${n}`]);
+    this.start("INCRBY", 2);
+    this.#out.arg(key);
+    this.#out.arg(`${n}`);
   }
 
   expire(key: string, seconds: i64) {
-    this.add("EXPIRE", [key, `${seconds}`]);
+    this.start("EXPIRE", 2);
+    this.#out.arg(key);
+    this.#out.arg(`${seconds}`);
   }
 
   hget(key: string, field: string) {
-    this.add("HGET", [key, field]);
+    this.start("HGET", 2);
+    this.#out.arg(key);
+    this.#out.arg(field);
   }
 
-  hset(key: string, field: string, value: string) {
-    this.add("HSET", [key, field, value]);
+  hset<V extends (string | u8[])>(key: string, field: string, value: V) {
+    this.start("HSET", 3);
+    this.#out.arg(key);
+    this.#out.arg(field);
+    this.#out.value(value);
   }
 
-  lpush(key: string, values: string[]) {
-    this.add("LPUSH", [key, ...values]);
+  lpush<V extends (string | u8[])>(key: string, values: readonly V[]) {
+    this.start("LPUSH", values.length + 1);
+    this.#out.arg(key);
+    for (const v of values) {
+      this.#out.value(v);
+    }
   }
 
-  rpush(key: string, values: string[]) {
-    this.add("RPUSH", [key, ...values]);
+  rpush<V extends (string | u8[])>(key: string, values: readonly V[]) {
+    this.start("RPUSH", values.length + 1);
+    this.#out.arg(key);
+    for (const v of values) {
+      this.#out.value(v);
+    }
   }
 
-  sadd(key: string, members: string[]) {
-    this.add("SADD", [key, ...members]);
+  sadd<V extends (string | u8[])>(key: string, members: readonly V[]) {
+    this.start("SADD", members.length + 1);
+    this.#out.arg(key);
+    for (const v of members) {
+      this.#out.value(v);
+    }
   }
 
   zadd(key: string, score: f64, member: string) {
-    this.add("ZADD", [key, scoreArg(score), member]);
+    this.start("ZADD", 3);
+    this.#out.arg(key);
+    this.#out.arg(scoreArg(score));
+    this.#out.arg(member);
   }
 
-  publish(channel: string, message: string) {
-    this.add("PUBLISH", [channel, message]);
+  publish<V extends (string | u8[])>(channel: string, message: V) {
+    this.start("PUBLISH", 2);
+    this.#out.arg(channel);
+    this.#out.value(message);
   }
 
   /**
@@ -105,22 +142,13 @@ export class RedisPipeline {
    * throw. For `multi()`, a transaction the server aborts (EXECABORT) throws `RedisError`.
    */
   async exec(): Promise<RedisReply[]> {
-    const out = new StringBuilder();
-    if (this.#atomic) {
-      encodeCommand(out, ["MULTI"], 0, 1);
+    if (this.#malformed) {
+      throw new RedisError("EINVAL", "malformed Redis pipeline");
     }
-    let at: usize = 0;
-    for (const n of this.#counts) {
-      if (n == 0) {
-        throw new RedisError("EINVAL", "malformed Redis pipeline");
-      }
-      encodeCommand(out, this.#args, at, at + (n as usize));
-      at += n as usize;
-    }
-    const commands = this.#counts.length as i64;
+    const commands = this.#count as i64;
+    const queued = this.#out.payload();
     if (this.#atomic) {
-      encodeCommand(out, ["EXEC"], 0, 1);
-      return replyItems(await send(this.#handle, out.toString(), commands + 2, TRANSACTION));
+      return replyItems(await send(this.#handle, ended(queued), commands + 2, TRANSACTION));
     }
     if (commands == 0) {
       // Nothing to send, but a closed client still says so.
@@ -129,6 +157,13 @@ export class RedisPipeline {
       }
       return [];
     }
-    return replyItems(await send(this.#handle, out.toString(), commands, BATCH));
+    return replyItems(await send(this.#handle, queued, commands, BATCH));
   }
+}
+
+// A transaction's commands with the `EXEC` that ends them (added here, so that a pipeline can be
+// sent again).
+function ended(queued: Payload): Payload {
+  const exec = "*1\r\n$4\r\nEXEC\r\n";
+  return typeof queued === "string" ? queued + exec : queued.concat(utf8Encode(exec));
 }

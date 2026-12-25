@@ -22,6 +22,7 @@ import { TcpStream } from "velt/net";
 import { IoError } from "velt/io";
 import { Channel } from "velt/sync";
 import { open, reconnect } from "./connection";
+import { Payload } from "./encoder";
 import { Endpoint } from "./endpoint";
 import { closedHandle, errorOf, RedisError } from "./errors";
 import { closedFailure, Failure, ioFailure } from "./failure";
@@ -48,9 +49,9 @@ export async function openClient(ep: Endpoint): Promise<Client> throws RedisErro
 }
 
 /** Sends `payload` and waits for its reply; a failure throws, `EBADF` for a closed client. */
-export async function send(
+export async function send<P extends Payload>(
   client: Client,
-  payload: string,
+  payload: P,
   want: i64,
   kind: u8,
 ): Promise<RawReply> throws RedisError {

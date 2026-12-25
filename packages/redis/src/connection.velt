@@ -104,12 +104,12 @@ async function handshake(s: TcpStream, t: Target, deadline: f64): Promise<Failur
   if (password != null) {
     const user = t.user;
     const auth = user == null ? ["AUTH", password] : ["AUTH", user, password];
-    encodeCommand(out, auth, 0, auth.length);
+    encodeCommand(out, auth);
     commands++;
   }
   if (t.db != 0) {
     const select = ["SELECT", `${t.db}`];
-    encodeCommand(out, select, 0, select.length);
+    encodeCommand(out, select);
     commands++;
   }
   if (commands == 0) {
