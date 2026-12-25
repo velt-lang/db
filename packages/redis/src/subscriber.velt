@@ -2,11 +2,12 @@
 // `psubscribe`, which open one.
 //
 // A subscriber owns its own connection in subscribed mode. One task (`run`) parses what the server
-// pushes: `message` / `pmessage` go to a queue that `next()` drains, or `for await (const m of sub)`
-// (nothing stores callbacks); (un)subscribe confirmations complete the calls of `subscribe()` and
-// `unsubscribe()` in order (subscription.velt), so those return once the server has applied them (a
-// message published afterwards is guaranteed to arrive). `close()` (from any task) makes pending and
-// later `next()` calls return null, which ends a `for await` loop.
+// pushes: `message` / `pmessage` wake the `next()` that waits longest, or are kept for a later one
+// or for `for await (const m of sub)` (nothing stores callbacks); (un)subscribe confirmations
+// complete the calls of `subscribe()` and `unsubscribe()` in order (subscription.velt), so those
+// return once the server has applied them (a message published afterwards is guaranteed to arrive).
+// `close()` (from any task) makes pending and later `next()` calls return null, which ends a
+// `for await` loop.
 //
 // When the connection ends, the same task opens another as `Backoff` says and subscribes to every
 // name again. Redis keeps nothing for a subscriber that is away, so the next message says that some
@@ -15,36 +16,25 @@
 
 import { TcpStream } from "velt/net";
 import { IoError } from "velt/io";
-import { Channel, channel } from "velt/sync";
-import { AbortSignal } from "velt/task";
+import { channel } from "velt/sync";
+import { AbortController, AbortSignal } from "velt/task";
 import { Backoff } from "./backoff";
 import { open } from "./connection";
 import { Endpoint } from "./endpoint";
 import { closedHandle, errorOf, RedisError } from "./errors";
 import { closedFailure, Failure, ioFailure, protocolFailure, serverFailure } from "./failure";
+import { GAVE_UP, Taker, TIME_UP } from "./inbox";
 import { RedisMessage } from "./message";
 import { RedisClient } from "./client";
-import { RawReply } from "./raw_reply";
+import { RawReply, ReplyNode } from "./raw_reply";
 import { ReadBuffer } from "./read_buffer";
 import { ARRAY, ERROR, Parser } from "./resp";
-import { Ack, Change, Subscription } from "./subscription";
+import { Ack, Change, CLOSED, FAILED, READY, STARTS, Subscription } from "./subscription";
 import { RedisConnectOptions } from "./types";
-import { Text, textAt } from "./text";
 import { parseUrl } from "./url";
 
-// A message on its way to `next()`, or (`failure`) why there will be no more.
-struct Event {
-  failure: Failure | null;
-  message: RedisMessage | null;
-}
-
-// The state and the queue of a subscriber: copies share them. No more than that: a copy, one for
-// each `next()`, counts a reference for each.
-struct Handle {
-  state: shared<Mutex<Subscription>>;
-  // Closed by `close()`, which is how every copy knows.
-  events: Channel<Event>;
-}
+// Copies of a subscriber share its state.
+type Handle = shared<Mutex<Subscription>>;
 
 // Why reading a connection ended; `final` if another one would not help.
 struct Ended {
@@ -56,11 +46,6 @@ function answer(changes: Change[], failure: Failure | null) {
   for (const c of changes) {
     c.done?.trySend({ failure: failure });
   }
-}
-
-// Node `i` of a push, "" if it is shorter.
-function at(r: RawReply, i: usize): Text {
-  return i < r.nodes.length ? textAt(r, i) : { text: "", raw: null };
 }
 
 // Reads a subscriber's connections, one after another.
@@ -75,7 +60,7 @@ class Pushes {
 
   constructor(h: Handle) {
     this.h = h;
-    this.stop = h.state.with((l) => l.stop.signal);
+    this.stop = h.with((l) => l.stop.signal);
   }
 
   // Reads `first`, and every connection after it, until the subscriber is closed or no other can be
@@ -84,7 +69,7 @@ class Pushes {
     const h = this.h;
     if (first == null) {
       // An earlier task lost the connection and gave up.
-      this.gap = h.state.with((l) => l.listens);
+      this.gap = h.with((l) => l.listens);
     }
     let stream = first;
     let why = closedFailure();
@@ -92,7 +77,7 @@ class Pushes {
       if (stream != null) {
         const ended = await this.read(stream);
         why = ended.why;
-        const lost = h.state.with((l) => l.lost());
+        const lost = h.with((l) => l.lost());
         stream.abort();
         stream.close();
         this.gap = this.gap || lost.gap;
@@ -109,10 +94,10 @@ class Pushes {
       }
       // timing: the backoff between attempts to reach a server that is down
       await Promise.race([sleep(ms), this.stop.whenAborted()]);
-      if (h.events.closed) {
+      if (h.with((l) => l.isClosed)) {
         return;
       }
-      const opened = await open(h.state.with((l) => l.ep));
+      const opened = await open(h.with((l) => l.ep));
       stream = opened.stream;
       if (stream == null) {
         why = opened.failure ?? closedFailure();
@@ -121,16 +106,22 @@ class Pushes {
         }
       } else {
         const s = stream;
-        if (!h.state.with((l) => l.install(s))) {
+        const installed = h.with((l) => l.install(s));
+        if (installed == CLOSED) {
           s.abort();
           s.close();
           return;
         }
+        if (installed == READY) {
+          this.backoff = null;
+        }
       }
     }
-    if (!h.events.closed) {
-      answer(h.state.with((l) => l.gaveUp()), why);
-      h.events.trySend({ failure: why, message: null });
+    const reason = why;
+    const left = h.with((l) => l.gaveUp(reason));
+    answer(left.changes, why);
+    for (const taker of left.takers) {
+      taker.wake.trySend(GAVE_UP);
     }
   }
 
@@ -170,7 +161,7 @@ class Pushes {
     const h = this.h;
     if (r.nodes[0].tag == ERROR) {
       const why = serverFailure(r.nodes[0].text);
-      const c = h.state.with((l) => l.refused());
+      const c = h.with((l) => l.refused());
       if (c != null && c.done == null) {
         return why;
       }
@@ -180,26 +171,25 @@ class Pushes {
     if (r.nodes[0].tag != ARRAY || r.nodes[0].num == 0) {
       return null;
     }
-    const kind = r.nodes[1].text.toLowerCase();
-    if (kind == "message") {
-      this.message(at(r, 2), at(r, 3), null);
-    } else if (kind == "pmessage") {
-      this.message(at(r, 3), at(r, 4), at(r, 2).text);
+    const kind = r.nodes[1].text;
+    if (kind == "message" && r.nodes.length == 4) {
+      this.message(r.nodes[2], r.nodes[3], null);
+    } else if (kind == "pmessage" && r.nodes.length == 5) {
+      this.message(r.nodes[3], r.nodes[4], r.nodes[2].text);
     } else if (
       kind == "subscribe" || kind == "psubscribe" || kind == "unsubscribe" || kind == "punsubscribe"
     ) {
-      const name = at(r, 2).text;
-      const confirmed = h.state.with((l) => l.confirmed(name));
+      const confirmed = h.with((l) => l.confirmed());
       confirmed.change?.done?.trySend({ failure: null });
       if (confirmed.restored) {
         this.backoff = null;
-        h.state.with((l) => l.back).trySend(true);
+        h.with((l) => l.back).trySend(true);
       }
     }
     return null;
   }
 
-  private message(channel: Text, message: Text, pattern: string | null) {
+  private message(channel: ReplyNode, message: ReplyNode, pattern: string | null) {
     const m = new RedisMessage(
       channel.text,
       message.text,
@@ -209,12 +199,29 @@ class Pushes {
       this.gap,
     );
     this.gap = false;
-    this.h.events.trySend({ failure: null, message: m });
+    this.h.with((l) => l.deliver(m));
   }
 }
 
-async function run(h: Handle, first: TcpStream | null) {
-  await new Pushes(h).run(first);
+// What wakes the `next()` at `place`, or "ENOMSG" at `deadline`. The channel can't be used again: its
+// timer may still look at it.
+async function wokenBefore(h: Handle, place: Taker, deadline: f64): Promise<u8 | null> {
+  const woken = new AbortController();
+  spawn(expire(h, place, deadline, woken.signal));
+  const w = await place.wake.receive();
+  woken.abort();
+  return w;
+}
+
+// Ends the wait of a `next()` at `deadline`, unless `woken` is aborted before. It takes it out of
+// line first, so no message wakes a call that is gone.
+async function expire(h: Handle, place: Taker, deadline: f64, woken: AbortSignal) {
+  // timing: the limit the caller asked for
+  const left = Math.ceil(Math.max(0, deadline - performance.now())) as i64;
+  await Promise.race([sleep(left), woken.whenAborted()]);
+  if (h.with((l) => l.withdraw(place.id))) {
+    place.wake.trySend(TIME_UP);
+  }
 }
 
 // Sends one (un)subscribe command and waits until the server confirmed every name.
@@ -225,19 +232,19 @@ async function change(
   subscribe: bool,
 ): Promise<void> throws RedisError {
   if (names.length == 0) {
-    if (h.events.closed) {
+    if (h.with((l) => l.isClosed)) {
       throw closedHandle();
     }
     return;
   }
   const done = channel<Ack>(1);
   const c: Change = { subscribe: subscribe, patterns: patterns, names: names, done: done };
-  const requested = h.state.with((l) => l.request(c));
+  const requested = h.with((l) => l.request(c));
   if (requested.closed) {
     throw closedHandle();
   }
   if (requested.starts) {
-    spawn(run(h, null));
+    spawn(new Pushes(h).run(null));
   }
   const failed = (await done.receive())?.failure;
   if (failed != null) {
@@ -262,11 +269,8 @@ export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError>
     if (stream == null) {
       throw errorOf(opened.failure ?? closedFailure());
     }
-    const h: Handle = {
-      state: shared(new Mutex<Subscription>(new Subscription(ep, stream.clone()))),
-      events: channel<Event>(),
-    };
-    spawn(run(h, stream));
+    const h: Handle = shared(new Mutex<Subscription>(new Subscription(ep, stream.clone())));
+    spawn(new Pushes(h).run(stream));
     const sub: RedisSubscriber = { handle: h };
     try {
       await change(h, names, patterns, true);
@@ -281,30 +285,42 @@ export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError>
    * The next message; null once `close()` was called. After a lost connection it waits while the
    * subscriber reconnects and subscribes again; the first message since then has `afterGap` set.
    * Throws `RedisError` when that failed for 10 s ("ECONNREFUSED"), or when the server refuses the
-   * password or the names; calling it again then tries again.
+   * password or the names: every call that waits throws it, and one after that tries again. Tasks
+   * may share a subscriber: each message goes to one of them.
+   *
+   * With `ms`, it throws "ENOMSG" if none came in that many milliseconds. Use this rather than
+   * `timeout(sub.next(), ms)`: a call that is given up from outside goes on waiting, and takes the
+   * next message with it.
    */
-  async next(): Promise<RedisMessage | null> {
-    if (this.handle.events.closed) {
-      return null;
-    }
-    // A message that is already here costs no more than taking it.
+  async next(ms: i64 | null = null): Promise<RedisMessage | null> {
     const h = this.handle;
-    let e = h.events.tryReceive();
-    if (e == null) {
-      if (h.state.with((l) => l.wants())) {
-        spawn(run(h, null));
-      }
-      e = await h.events.receive();
-      if (e == null || h.events.closed) {
+    let taken = h.with((l) => l.next());
+    const deadline = ms == null ? 0.0 : performance.now() + (ms as f64);
+    while (taken.message == null) {
+      const place = taken.place;
+      if (place == null) {
+        if (taken.status == FAILED) {
+          throw errorOf(h.with((l) => l.why));
+        }
         return null;
       }
+      if (taken.status == STARTS) {
+        spawn(new Pushes(h).run(null));
+      }
+      const woken = ms == null ? await place.wake.receive() : await wokenBefore(h, place, deadline);
+      if (woken == null) {
+        return null;
+      }
+      if (woken == GAVE_UP) {
+        throw errorOf(h.with((l) => l.why));
+      }
+      if (woken == TIME_UP) {
+        throw new RedisError("ENOMSG", `no message came in ${ms} ms`);
+      }
+      // Another call may have been quicker: then it waits again.
+      taken = ms == null ? h.with((l) => l.nextAfter(place.wake)) : h.with((l) => l.next());
     }
-    const f = e.failure;
-    if (f != null) {
-      h.state.with((l) => l.tell());
-      throw errorOf(f);
-    }
-    return e.message;
+    return taken.message;
   }
 
   /**
@@ -314,8 +330,8 @@ export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError>
    */
   async resubscribed(): Promise<bool> {
     const h = this.handle;
-    const back = await h.state.with((l) => l.back).receive();
-    return back != null && !h.events.closed;
+    const back = await h.with((l) => l.back).receive();
+    return back != null && !h.with((l) => l.isClosed);
   }
 
   /**
@@ -362,14 +378,16 @@ export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError>
    */
   close() {
     const h = this.handle;
-    if (h.events.closed) {
+    if (h.with((l) => l.isClosed)) {
       return;
     }
-    h.events.close();
-    const left = h.state.with((l) => l.close());
-    left.stream?.abort();
+    const { left, stream } = h.with((l) => l.close());
+    stream?.abort();
     const closed = closedHandle();
     answer(left.changes, { code: closed.code, message: closed.message, server: false });
+    for (const taker of left.takers) {
+      taker.wake.close();
+    }
   }
 }
 
