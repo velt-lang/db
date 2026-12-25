@@ -166,11 +166,13 @@ would hold up all that come after it on its connection, so each call that waits 
 its own, open as long as it waits. The client keeps up to four of them for later calls and closes
 the others. `close()` ends the calls that wait with `"EBADF"`.
 
-**An element can be lost.** Redis takes it off the list before it sends it. If the connection breaks
-then (`"ECONNRESET"`), or the call was given up, no one has it. So limit the wait with `seconds`: a
-`timeout(redis.blpop(…), ms)` goes on waiting unseen and takes the next element with it. Work that
-must not be lost goes through a stream, or through `LMOVE`, which puts the element on a second list
-until the work is done.
+**An element can be lost.** Redis takes it off the list before it sends it: if the connection breaks
+then (`"ECONNRESET"`), no one has it. Work that must not be lost goes through a stream, or through
+`LMOVE`, which puts the element on a second list until the work is done.
+
+To stop waiting, use `seconds`. A `timeout(redis.blpop(…), ms)` leaves the call running unseen, and
+it takes the next element with it. A call whose task is dropped, such as a request whose client
+left, ends: its connection is closed and the next element stays on the list.
 
 ## Going through a large collection
 
