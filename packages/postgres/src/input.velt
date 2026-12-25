@@ -58,7 +58,7 @@ import { renderValue } from "./values";
 /** A connection's reading end (see the module header). */
 export class Input {
   /** The bytes arrived and not taken yet. */
-  buffer: ReadBuffer = new ReadBuffer();
+  buffer: ReadBuffer;
   stream: PgStream;
   // TLS: what the last read said is buffered past it (`PgStream.tryReadTls`), so the next one needs
   // no lock to know whether to wait first. Only a read changes it; a new `Input` reads first, since
@@ -102,7 +102,9 @@ export class Input {
   /** Why a value could not be read, once rows were read. */
   failure: Failure | null = null;
 
-  constructor(stream: PgStream, none: shared<Prepared>) {
+  /** `cap`: `PgConfig.maxReplySize`. */
+  constructor(stream: PgStream, none: shared<Prepared>, cap: i64) {
+    this.buffer = new ReadBuffer(cap);
     this.stream = stream;
     this.more = stream.tls != null;
     this.statement = none;
@@ -405,7 +407,7 @@ export class Input {
     const conn = this.conn;
     if (!this.parked && conn != null) {
       const buf = this.buffer;
-      spawn(drainAbandoned(conn, this.stream, buf.bytes.slice(buf.pos, buf.end)));
+      spawn(drainAbandoned(conn, this.stream, buf.bytes.slice(buf.pos, buf.end), buf.cap));
     }
   }
 }

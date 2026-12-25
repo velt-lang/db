@@ -1,0 +1,190 @@
+// `max_reply_size`: a server that sends more than that for one request loses its connection. Against a
+// fake server, and a real one (VELT_TEST_PG_URL, tests/support/pg.velt).
+import { Client, connect, createPool, PgError } from "../src/lib";
+import { parseConfig } from "../src/config";
+import { simple, takeTurn } from "../src/connection";
+import { Conn } from "../src/line";
+import { openConnection } from "../src/startup";
+import { complete, cstr, fakeUrl, join, msg, prepared, ready, row, serve } from "./support/fake";
+import { pgUrl } from "./support/pg";
+import { listen } from "velt/net";
+
+class T {
+  t: string;
+
+  constructor(t: string) {
+    this.t = t;
+  }
+}
+
+const SQL = "SELECT t FROM x";
+
+function capped(port: number, bytes: i64): string {
+  return `${fakeUrl(port)}&max_reply_size=${bytes}`;
+}
+
+function filled(n: i64): u8[] {
+  const b: u8[] = Buffer.alloc(n as usize);
+  b.fill(97);
+  return b;
+}
+
+// A reply of exactly `size` bytes: one row.
+function reply(size: i64): u8[] {
+  const end = join([complete("SELECT 1"), ready()]);
+  const frame: i64 = 4 + 1 + 2 + 4;
+  const bound = msg("2");
+  const text = size - ((bound.length + end.length) as i64) - frame;
+  const out = join([bound, row([filled(text)]), end]);
+  assertEq(out.length as i64, size);
+  return out;
+}
+
+async function outcome(c: Client): Promise<string> {
+  try {
+    const rows: T[] = await c.select(SQL);
+    return `${rows.length} rows`;
+  } catch (e) {
+    return e instanceof PgError ? `${e.code} ${e.message}` : "other";
+  }
+}
+
+// Whether a reply is too large doesn't depend on how its bytes arrive.
+export async function test_the_limit_is_exact() {
+  const pieces: i64[] = [0, 700];
+  for (const piece of pieces) {
+    const script = [prepared([], ["t"], [25]), reply(5000), reply(5001)];
+    const c = await connect(capped(await serve(script, piece), 5000));
+    assertEq(await outcome(c), "1 rows");
+    assertEq(await outcome(c), "EMSGSIZE the server's reply is over max_reply_size (5000 bytes)");
+    assertEq((await outcome(c)).slice(0, 10), "ECONNRESET");
+    c.close();
+  }
+}
+
+// A row announced as large is not waited for to its end.
+export async function test_a_message_that_never_ends() {
+  const half = reply(100000).slice(0, 40000);
+  const c = await connect(capped(await serve([prepared([], ["t"], [25]), half]), 5000));
+  assertEq((await outcome(c)).slice(0, 8), "EMSGSIZE");
+  c.close();
+}
+
+export async function test_zero_is_no_limit() {
+  const c = await connect(
+    capped(await serve([prepared([], ["t"], [25]), reply(3000000)], 200000), 0),
+  );
+  assertEq(await outcome(c), "1 rows");
+  c.close();
+}
+
+async function copied(chunks: u8[][]): Promise<string> {
+  const out: u8[] = [0, 0, 1, 0, 0];
+  const script = join([
+    msg("H", out),
+    ...chunks.map((b) => msg("d", b)),
+    msg("c"),
+    complete("COPY 1"),
+    ready(),
+  ]);
+  const c = await connect(capped(await serve([script]), 5000));
+  const r = await c.copyTo("COPY x TO STDOUT");
+  let total: usize = 0;
+  try {
+    while (true) {
+      const b = await r.read();
+      if (b == null) {
+        break;
+      }
+      total += b.length;
+    }
+  } catch (e) {
+    c.close();
+    return e instanceof PgError ? e.code : "other";
+  }
+  c.close();
+  return `${total}`;
+}
+
+// What a copy brings may be longer than that: it is handed on as it comes.
+export async function test_a_copy_has_the_limit_on_each_message() {
+  assertEq(await copied([filled(4000), filled(4000), filled(4000)]), "12000");
+  assertEq(await copied([filled(4000), filled(5000)]), "EMSGSIZE");
+}
+
+// Asks, and goes away before the reply came, as a dropped task does.
+async function goAway(conn: Conn) {
+  const s = conn.with((l) => l.sendSimple(l.lease(), "large"));
+  const input = await takeTurn(conn, s);
+  assert(!input.parked, "its reply is owed");
+}
+
+export async function test_a_reply_nobody_waits_for() {
+  const script = [reply(100000), join([complete("SELECT 1"), ready()])];
+  const conn = await openConnection(parseConfig(capped(await serve(script), 5000)));
+  await goAway(conn);
+  let seen = "";
+  try {
+    await simple(conn, conn.with((l) => l.lease()), "next");
+    seen = "it went on";
+  } catch (e) {
+    seen = e.code;
+  }
+  assertEq(seen, "ECONNRESET");
+}
+
+// A server that answers the startup with a message it never ends.
+export async function test_the_login_has_the_limit_too() {
+  const l = await listen("127.0.0.1:0");
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    try {
+      await s.read();
+      await s.writeBytes(msg("N", filled(200000)).slice(0, 100000));
+      while ((await s.read()).length > 0) {}
+    } catch (e) {
+      // The client left.
+    }
+    s.close();
+  });
+  let code = "connected";
+  try {
+    const c = await connect(capped(l.port, 5000));
+    c.close();
+  } catch (e) {
+    code = e instanceof PgError ? e.code : "other";
+  }
+  assertEq(code, "EMSGSIZE");
+}
+
+export async function test_a_real_server() {
+  const url = pgUrl();
+  if (url == null) {
+    return;
+  }
+  const db = createPool({
+    url: `${url}${url.includes("?") ? "&" : "?"}max_reply_size=100000`,
+    max: 1,
+    waitTimeout: 20000,
+  });
+  const sql = "SELECT repeat('a', $1::int4) AS t";
+  assertEq((await db.queryOne<T, i64[]>(sql, [90000]))?.t.length, 90000);
+  let code = "";
+  try {
+    await db.queryOne<T, i64[]>(sql, [3000000]);
+  } catch (e) {
+    code = e instanceof PgError ? e.code : "other";
+  }
+  assertEq(code, "EMSGSIZE");
+  // The pool opens another connection.
+  assertEq((await db.queryOne<T, i64[]>(sql, [10]))?.t, "aaaaaaaaaa");
+  // Page by page, more than that goes through.
+  let total: usize = 0;
+  const many = "SELECT repeat('a', 1000) AS t FROM generate_series(1, $1::int4)";
+  for await (const x of db.iterate<T, i64[]>(many, [1000], 50)) {
+    total += x.t.length;
+  }
+  assertEq(total, 1000000);
+  db.end();
+}

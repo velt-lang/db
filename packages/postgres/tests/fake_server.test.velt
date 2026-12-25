@@ -271,7 +271,7 @@ export async function test_close_lets_a_request_in_flight_finish() {
 
 // A reply much larger than the buffer moves few bytes, and the buffer doesn't stay large.
 export function test_the_read_buffer_grows_by_doubling_and_lets_go() {
-  const b = new ReadBuffer();
+  const b = new ReadBuffer(1 << 40);
   let total: i64 = 0;
   for (let i: i64 = 0; i < 2000; i++) {
     b.makeRoom();

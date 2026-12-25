@@ -7,10 +7,13 @@ import { Input } from "./input";
 import { finish, readWhole } from "./connection";
 import { giveBackBorrowed } from "./pool_state";
 
-/** Reads the reply of the request whose `Input` was dropped, holding `leftover` of it. */
-export async function drainAbandoned(conn: Conn, stream: PgStream, leftover: u8[]) {
+/**
+ * Reads the reply of the request whose `Input` was dropped, holding `leftover` of it; `cap` is that
+ * `Input`'s.
+ */
+export async function drainAbandoned(conn: Conn, stream: PgStream, leftover: u8[], cap: i64) {
   const none = conn.with((l) => l.noStatement);
-  const input = new Input(stream, none);
+  const input = new Input(stream, none, cap);
   input.conn = conn;
   input.buffer.load(leftover);
   input.begin(none);
