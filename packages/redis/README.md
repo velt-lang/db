@@ -57,6 +57,10 @@ The full guide: https://veltlang.com/docs/packages/redis/.
     `zrange(key, start, stop): string[]`, `zrangeWithScores(...): ZMember[]`,
     `zscore(key, member): f64 | null`, `zrem(key, members): i64`,
     `zincrby(key, increment, member): f64`, `zcard(key)`. Infinite scores map to `±inf`.
+  - Loops over a large collection, a page at a time: `scan(opts)` (keys), `sscan(key, opts)`
+    (members), `sscanBytes(key, opts)` (`u8[]`), `hscan(key, opts)` (`[field, value]`),
+    `hscanBytes(key, opts)` (`[string, u8[]]`), `zscan(key, opts)` (`ZMember`), all with `opts:
+    ScanOptions { match?, count?, type? } = {}` and for `for await`: below.
   - `call(args): RedisReply` runs any command (`args[0]` is its name); `args` is a `string[]`, or a
     `(string | u8[])[]`.
   - `publish(channel, message): i64` (number of receivers).
@@ -126,6 +130,34 @@ the next command tries again). Messages are pulled with `next()` or
 `for await`. The text of status and error replies is always a string (invalid bytes there read as
 U+FFFD). Not available on WebAssembly.
 
+## Going through a large collection
+
+`keys`, `hgetall` and `smembers` give everything at once and hold up the server meanwhile. The scan
+loops ask for a page at a time, and commands of other tasks go in between:
+
+```ts
+import { connect } from "redis";
+
+async function main() {
+  const redis = await connect("redis://127.0.0.1:6379");
+  for await (const key of redis.scan({ match: "session:*", count: 500 })) {
+    if (await redis.ttl(key) == -1) {
+      await redis.expire(key, 3600);
+    }
+  }
+  for await (const [field, value] of redis.hscan("user:1")) {
+    console.log(`${field}: ${value}`);
+  }
+  redis.close();
+}
+```
+
+`match` is a glob pattern, `count` about how many elements a page looks at (10 if left out), `type`
+(for `scan` only) the type of the keys. What is there from start to end comes at least once and may
+come twice; what is added or removed meanwhile may come or not. The next page is asked for once the
+one before is used up, and leaving the loop early leaves nothing behind. An error comes out of the
+loop, `"ECONNRESET"` too if the connection is lost while a page is on its way.
+
 ## A subscriber whose connection is lost
 
 It opens another with the same backoff and subscribes to every channel and pattern again. `next()`
@@ -167,15 +199,16 @@ throws `"ECONNRESET"` and changed nothing.
 
 - `src/lib.velt`: the API (re-exports); `src/client.velt`, `subscriber.velt`, `pipeline.velt`,
   `reply.velt`, `message.velt`, `errors.velt`, `redis_connect_options.velt`, `set_options.velt`,
-  `z_member.velt`: one type each (`src/types.velt` re-exports the last three).
+  `scan_options.velt`, `z_member.velt`: one type each (`src/types.velt` re-exports the last four).
 - `src/resp.velt` and `raw_reply.velt`: the wire protocol; `src/url.velt` and `endpoint.velt`:
   connection URLs; `src/encoder.velt`: commands with values, text or bytes, as a `src/payload.velt`;
   `src/args.velt`: `SET` and its options; `src/text.velt`: a string from the server, which may not
   be UTF-8; `src/connection.velt`: TCP or TLS, the handshake and reconnecting;
   `src/read_buffer.velt`: what has arrived; `src/multiplex.velt`, `line.velt`, `reader.velt`,
   `slot.velt`, `waiting.velt`, `outcome.velt`, `failure.velt`: one connection shared by every task;
-  `src/subscription.velt`: a subscriber's names and the changes to them; `src/inbox.velt`: its
-  messages; `src/backoff.velt`: the waits between attempts.
+  `src/run.velt`: one command; `src/scan.velt`: the scan loops; `src/subscription.velt`: a
+  subscriber's names and the changes to them; `src/inbox.velt`: its messages; `src/backoff.velt`:
+  the waits between attempts.
 - `tests/`: `velt test` in this directory. `bytes.test.velt` has the values that are bytes,
   `resubscribe.test.velt` lost subscribers. Most need a server: set `VELT_TEST_REDIS_URL`
   (`redis://host:6379`), and for TLS `VELT_TEST_REDISS_URL` and `VELT_TEST_REDISS_CA` (a PEM file);

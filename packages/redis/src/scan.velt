@@ -1,0 +1,144 @@
+// redis (internal): `scan`, `hscan`, `sscan` and `zscan` as async generators.
+//
+// Redis goes through a large collection a page at a time and keeps nothing in between: each reply
+// holds the cursor the next call sends, "0" once it has been everywhere. So a loop that is left early
+// has nothing to clean up, and the next page is asked for only once this one is used up.
+
+import { RedisError } from "./errors";
+import { Client } from "./line";
+import { RawReply } from "./raw_reply";
+import { nodeText, parseScore, unexpected } from "./reply";
+import { ARRAY } from "./resp";
+import { run } from "./run";
+import { asBytes, textAt } from "./text";
+import { ScanOptions, ZMember } from "./types";
+
+// Where a page's elements start: after the outer array, the cursor and the array around them.
+const FIRST: usize = 3;
+
+// The pages of one scan, from the command `head` (its name, and the key if it has one).
+class Pages {
+  private handle: Client;
+  private head: string[];
+  private opts: ScanOptions;
+  private cursor: string | null = "0";
+
+  constructor(handle: Client, head: string[], opts: ScanOptions) {
+    this.handle = handle;
+    this.head = head;
+    this.opts = opts;
+  }
+
+  // The next page, whose elements are its nodes from `FIRST` on (there may be none); null after the
+  // last.
+  async next(): Promise<RawReply | null> {
+    const cursor = this.cursor;
+    if (cursor == null) {
+      return null;
+    }
+    const args = [...this.head, cursor];
+    const { match, count, type } = this.opts;
+    if (match != null) {
+      args.push("MATCH");
+      args.push(match);
+    }
+    if (count != null) {
+      args.push("COUNT");
+      args.push(`${count}`);
+    }
+    if (type != null) {
+      args.push("TYPE");
+      args.push(type);
+    }
+    const r = await run(this.handle, args);
+    if (r.nodes.length < FIRST || r.nodes[0].tag != ARRAY || r.nodes[2].tag != ARRAY) {
+      throw unexpected(r);
+    }
+    const next = r.nodes[1].text;
+    this.cursor = next == "0" ? null : next;
+    return r;
+  }
+}
+
+/** The elements of a scan as text; `use` is what reads ones that are not. */
+export async function* scanTexts(
+  handle: Client,
+  head: string[],
+  opts: ScanOptions,
+  use: string,
+): AsyncGenerator<string, RedisError> {
+  const pages = new Pages(handle, head, opts);
+  let r = await pages.next();
+  while (r != null) {
+    for (let i = FIRST; i < r.nodes.length; i++) {
+      yield nodeText(r, i, use);
+    }
+    r = await pages.next();
+  }
+}
+
+/** The elements of a scan as the bytes that are stored. */
+export async function* scanBytes(
+  handle: Client,
+  head: string[],
+  opts: ScanOptions,
+): AsyncGenerator<u8[], RedisError> {
+  const pages = new Pages(handle, head, opts);
+  let r = await pages.next();
+  while (r != null) {
+    for (let i = FIRST; i < r.nodes.length; i++) {
+      yield asBytes(textAt(r, i));
+    }
+    r = await pages.next();
+  }
+}
+
+/** The fields and values of a hash. */
+export async function* scanPairs(
+  handle: Client,
+  key: string,
+  opts: ScanOptions,
+): AsyncGenerator<[string, string], RedisError> {
+  const pages = new Pages(handle, ["HSCAN", key], opts);
+  let r = await pages.next();
+  while (r != null) {
+    for (let i = FIRST; i + 1 < r.nodes.length; i += 2) {
+      yield [nodeText(r, i, "hscanBytes"), nodeText(r, i + 1, "hscanBytes")];
+    }
+    r = await pages.next();
+  }
+}
+
+/** `scanPairs` with the values as the bytes that are stored. */
+export async function* scanBytesPairs(
+  handle: Client,
+  key: string,
+  opts: ScanOptions,
+): AsyncGenerator<[string, u8[]], RedisError> {
+  const pages = new Pages(handle, ["HSCAN", key], opts);
+  let r = await pages.next();
+  while (r != null) {
+    for (let i = FIRST; i + 1 < r.nodes.length; i += 2) {
+      const field = nodeText(r, i, 'call(["HSCAN", …]) and asBytes()');
+      yield [field, asBytes(textAt(r, i + 1))];
+    }
+    r = await pages.next();
+  }
+}
+
+/** The members of a sorted set with their scores. */
+export async function* scanMembers(
+  handle: Client,
+  key: string,
+  opts: ScanOptions,
+): AsyncGenerator<ZMember, RedisError> {
+  const pages = new Pages(handle, ["ZSCAN", key], opts);
+  let r = await pages.next();
+  while (r != null) {
+    for (let i = FIRST; i + 1 < r.nodes.length; i += 2) {
+      const member = nodeText(r, i, 'call(["ZSCAN", …]) and asBytes()');
+      yield { member: member, score: parseScore(r.nodes[i + 1].text) };
+    }
+    r = await pages.next();
+  }
+}

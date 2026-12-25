@@ -107,8 +107,8 @@ export class RedisReply {
   }
 }
 
-// A reply that is not of the kind a command promises (a server bug or an unexpected module).
-function unexpected(r: RawReply): RedisError {
+/** A reply that is not of the kind a command promises (a server bug or an unexpected module). */
+export function unexpected(r: RawReply): RedisError {
   return new RedisError("EPROTO", `Unexpected Redis reply of kind ${r.nodes[0].tag}`);
 }
 
@@ -154,8 +154,8 @@ function expectArray(r: RawReply) {
   }
 }
 
-// The text of node `i`; `use` is what reads one that is not text.
-function nodeText(r: RawReply, i: usize, use: string): string {
+/** The text of node `i`; `use` is what reads one that is not text. */
+export function nodeText(r: RawReply, i: usize, use: string): string {
   const n = r.nodes[i];
   if (n.tag == BYTES) {
     throw notText(use);

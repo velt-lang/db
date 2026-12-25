@@ -1,0 +1,58 @@
+// redis (internal): running one command on a client's connection.
+
+import { Encoder } from "./encoder";
+import { closedHandle, RedisError } from "./errors";
+import { Client } from "./line";
+import { isClosed, send } from "./multiplex";
+import { textPayload } from "./payload";
+import { RawReply } from "./raw_reply";
+import { encodeCommand } from "./resp";
+import { ONE } from "./slot";
+
+/** Runs one command (`args[0]` is its name): its reply. */
+export async function run(handle: Client, args: string[]): Promise<RawReply> {
+  if (args.length == 0) {
+    if (isClosed(handle)) {
+      throw closedHandle();
+    }
+    throw new RedisError("EINVAL", "empty Redis command");
+  }
+  const out = new StringBuilder(64);
+  encodeCommand(out, args);
+  return await send(handle, textPayload(out.toString()), 1, ONE);
+}
+
+/** `run` for a command with values, which may be bytes: `head`, then `values`. */
+export async function runWith<V extends (string | u8[])>(
+  handle: Client,
+  head: string[],
+  values: readonly V[],
+): Promise<RawReply> {
+  const e = new Encoder();
+  e.command(head.length + values.length);
+  for (const a of head) {
+    e.arg(a);
+  }
+  for (const v of values) {
+    e.value(v);
+  }
+  return await send(handle, e.payload(), 1, ONE);
+}
+
+/** `head` followed by every key and value of `pairs`. */
+export async function runPairs<V extends (string | u8[])>(
+  handle: Client,
+  head: string[],
+  pairs: Map<string, V>,
+): Promise<RawReply> {
+  const e = new Encoder();
+  e.command(head.length + pairs.size * 2);
+  for (const a of head) {
+    e.arg(a);
+  }
+  for (const [k, v] of pairs) {
+    e.arg(k);
+    e.value(v);
+  }
+  return await send(handle, e.payload(), 1, ONE);
+}
