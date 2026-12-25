@@ -74,6 +74,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.names.outputs.tag }}
         run: scripts/release-check.sh "$TAG" "$GITHUB_SHA"
+      # CI tests a commit's changed packages, so a green commit may not have tested this one.
+      - name: the package's tests
+        run: scripts/check.sh --release sqlite
       - name: build the libraries
         working-directory: packages/sqlite
         run: '"$VELT" native build --archive dist'
