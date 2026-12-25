@@ -1,0 +1,485 @@
+// `listen`: notifications, changes of channels, lost connections and tasks that go away, against a
+// fake server; at the end against a real one (VELT_TEST_PG_URL, tests/support/pg.velt).
+import { connect, listen, Listener, PgError, PgNotification } from "../src/lib";
+import { parseConfig } from "../src/config";
+import { Mailbox } from "../src/mailbox";
+import { FAILED, Listening } from "../src/listening";
+import { plainStream } from "../src/transport";
+import { uuidv4 } from "velt/random/uuid";
+import { connect as dial, listen as listenOn, TcpListener, TcpStream } from "velt/net";
+import { be32, complete, cstr, fakeUrl, join, msg, ready, serverError } from "./support/fake";
+import { pgUrl } from "./support/pg";
+
+// What the fake server saw, and how it answers.
+class Seen {
+  // The queries of every connection, in order.
+  queries: string[] = [];
+  connections: i64 = 0;
+  // The connection that is open.
+  stream: TcpStream | null = null;
+  // Queries that hold this text fail.
+  refuses: string = "";
+  // Queries are read, and not answered.
+  silent: bool = false;
+  // New connections are told this, an SQLSTATE, and closed.
+  turnsAway: string = "";
+  turned: i64 = 0;
+}
+
+type State = shared<Mutex<Seen>>;
+
+struct Server {
+  listener: TcpListener;
+  state: State;
+  url: string;
+}
+
+async function session(s: TcpStream, state: State) {
+  try {
+    await s.read();
+    const away = state.with((x) => {
+      x.turned += x.turnsAway.length > 0 ? 1 : 0;
+      return x.turnsAway;
+    });
+    if (away.length > 0) {
+      await s.writeBytes(serverError(away, "turned away"));
+      s.close();
+      return;
+    }
+    await s.writeBytes(join([msg("R", be32(0)), ready()]));
+    const copy = s.clone();
+    state.with((x) => {
+      x.stream = copy;
+      x.connections++;
+    });
+    let held: u8[] = [];
+    while (true) {
+      const got = await s.read();
+      if (got.length == 0) {
+        break;
+      }
+      held = held.concat(got);
+      // Each message: its tag, its length, its text.
+      while (held.length >= 5) {
+        const size = ((held[3] as i64) << 8) + (held[4] as i64) + 1;
+        if ((held.length as i64) < size) {
+          break;
+        }
+        const tag = held[0];
+        const text = tag == 81 ? held.utf8Slice(5, size - 1) : "";
+        held = held.slice(size);
+        if (tag != 81) {
+          continue;
+        }
+        const how = state.with((x) => {
+          x.queries.push(text);
+          return { fails: x.refuses.length > 0 && text.includes(x.refuses), silent: x.silent };
+        });
+        if (!how.silent) {
+          await s.writeBytes(
+            how.fails
+              ? join([serverError("42000", "refused"), ready()])
+              : join([complete("LISTEN"), ready()]),
+          );
+        }
+      }
+    }
+  } catch (e) {
+    // The client left, or the test cut the connection.
+  }
+  s.close();
+}
+
+async function server(): Promise<Server> {
+  const l = await listenOn("127.0.0.1:0");
+  const state: State = shared(new Mutex<Seen>(new Seen()));
+  spawn(async () => {
+    try {
+      while (true) {
+        spawn(session(await l.accept(), state));
+      }
+    } catch (e) {
+      // Closed: the test is over.
+    }
+  });
+  return { listener: l, state: state, url: fakeUrl(l.port) };
+}
+
+function note(channel: string, payload: string): u8[] {
+  return msg("A", join([be32(77), cstr(channel), cstr(payload)]));
+}
+
+async function push(s: Server, bytes: u8[]) {
+  const stream = s.state.with((x) => x.stream?.clone() ?? null);
+  assert(stream != null, "connected");
+  await stream?.writeBytes(bytes);
+}
+
+function cut(s: Server) {
+  s.state.with((x) => {
+    x.stream?.abort();
+    x.stream = null;
+  });
+}
+
+function queries(s: Server): string {
+  return s.state.with((x) => x.queries).join(" | ");
+}
+
+async function until(what: string, holds: () => bool) {
+  for (let i = 0; i < 1000; i++) {
+    if (holds()) {
+      return;
+    }
+    await sleep(5); // timing: a bounded poll
+  }
+  assert(false, what);
+}
+
+async function payloadOf(l: Listener, ms: i64 | null = null): Promise<string> {
+  try {
+    const n = await l.next(ms);
+    return n == null ? "null" : `${n.payload}${n.afterGap ? " after a gap" : ""}`;
+  } catch (e) {
+    return e instanceof PgError ? e.code : "other";
+  }
+}
+
+export async function test_notifications_arrive_in_order() {
+  const s = await server();
+  const l = await listen(s.url, ["jobs", 'Odd "name"']);
+  assertEq(queries(s), 'LISTEN "jobs"; LISTEN "Odd ""name"""');
+  // Two at once, and one in pieces.
+  await push(s, join([note("jobs", "1"), note("jobs", "")]));
+  const n = await l.next();
+  assertEq(n, { channel: "jobs", payload: "1", pid: 77, afterGap: false });
+  assertEq((await l.next())?.payload, "");
+  const third = note('Odd "name"', "blåbær");
+  await push(s, third.slice(0, 9));
+  await sleep(10);
+  await push(s, third.slice(9));
+  assertEq(await l.next(), { channel: 'Odd "name"', payload: "blåbær", pid: 77, afterGap: false });
+  l.close();
+  l.close();
+  assertEq(await l.next(), null);
+  s.listener.close();
+}
+
+export async function test_a_loop_ends_with_close() {
+  const s = await server();
+  const l = await listen(s.url, ["a"]);
+  spawn(async () => {
+    await sleep(20);
+    await push(s, join([note("a", "x"), note("a", "stop")]));
+  });
+  let all = "";
+  for await (const n of l) {
+    all += n.payload;
+    if (n.payload == "stop") {
+      l.close();
+    }
+  }
+  assertEq(all, "xstop");
+  s.listener.close();
+}
+
+export async function test_channels_can_change() {
+  const s = await server();
+  const l = await listen(s.url, ["a"]);
+  await Promise.all([l.listen(["b", "c"]), l.unlisten(["a"])]);
+  await l.listen([]);
+  s.state.with((x) => {
+    x.refuses = "bad";
+  });
+  const refused = await outcome(l.listen(["bad", "d"]));
+  assertEq(refused, "42000 refused");
+  assertEq(
+    await outcome(l.listen(["x".repeat(64)])),
+    `EINVAL the channel name "${"x".repeat(64)}" is longer than 63 bytes`,
+  );
+  assertEq(await outcome(l.listen(["a\0b"])), "EINVAL a channel name can't have a NUL");
+  // It goes on, and what was refused isn't asked for again after a lost connection.
+  cut(s);
+  assert(await l.reconnected(), "it's back");
+  const all = queries(s);
+  assert(all.endsWith(' | LISTEN "b"; LISTEN "c"'), all);
+  l.close();
+  assertEq(await outcome(l.listen(["e"])), "ECLOSED the listener is closed");
+  assertEq(await outcome(l.listen([])), "ECLOSED the listener is closed");
+  assertEq(await l.reconnected(), false);
+  s.listener.close();
+}
+
+async function outcome(p: Promise<void, PgError>): Promise<string> {
+  try {
+    await p;
+    return "done";
+  } catch (e) {
+    return `${e.code} ${e.message}`;
+  }
+}
+
+export async function test_a_lost_connection_is_opened_again() {
+  const s = await server();
+  const l = await listen(s.url, ["a"]);
+  await push(s, note("a", "1"));
+  assertEq(await payloadOf(l), "1");
+  const waits = spawn(payloadOf(l));
+  cut(s);
+  assert(await l.reconnected(), "it's back");
+  await push(s, join([note("a", "2"), note("a", "3")]));
+  assertEq(await waits, "2 after a gap");
+  assertEq(await payloadOf(l), "3");
+  assertEq(queries(s), 'LISTEN "a" | LISTEN "a"');
+  l.close();
+  s.listener.close();
+}
+
+// A change on its way when the connection is lost fails; one asked for after that waits for the next.
+export async function test_changes_and_a_lost_connection() {
+  const s = await server();
+  const l = await listen(s.url, ["a"]);
+  s.state.with((x) => {
+    x.silent = true;
+  });
+  const onItsWay = spawn(outcome(l.listen(["b"])));
+  await until("the server has it", () => queries(s).endsWith('LISTEN "b"'));
+  s.state.with((x) => {
+    x.silent = false;
+  });
+  cut(s);
+  const why = await onItsWay;
+  assert(why.startsWith("ECONNRESET"), why);
+  assertEq(await outcome(l.listen(["c"])), "done");
+  const all = queries(s);
+  assert(all.endsWith('LISTEN "a" | LISTEN "c"'), all);
+  l.close();
+  s.listener.close();
+}
+
+// The server refuses the login on the way back: no more attempts. Every call that waits hears why, a
+// later one tries again.
+export async function test_giving_up_and_starting_over() {
+  const s = await server();
+  const l = await listen(s.url, ["a"]);
+  const waits = [spawn(payloadOf(l)), spawn(payloadOf(l))];
+  await sleep(20);
+  s.state.with((x) => {
+    x.turnsAway = "28P01";
+  });
+  cut(s);
+  for (const w of waits) {
+    assertEq(await w, "28P01");
+  }
+  s.state.with((x) => {
+    x.turnsAway = "";
+  });
+  const again = spawn(payloadOf(l));
+  assert(await l.reconnected(), "it's back");
+  await push(s, note("a", "1"));
+  assertEq(await again, "1 after a gap");
+  l.close();
+  s.listener.close();
+}
+
+// Without a call that waits, the next one hears it, once.
+export async function test_giving_up_unheard() {
+  const s = await server();
+  const l = await listen(s.url, ["a"]);
+  s.state.with((x) => {
+    x.turnsAway = "3D000";
+  });
+  cut(s);
+  await until("it was turned away", () => s.state.with((x) => x.turned) == 1);
+  assertEq(await payloadOf(l), "3D000");
+  // A change starts over too, and hears the same.
+  assertEq(await outcome(l.listen(["b"])), "3D000 turned away");
+  assertEq(s.state.with((x) => x.turned), 2);
+  l.close();
+  const m = await listenRefused(s.url);
+  assertEq(m, "3D000");
+  s.listener.close();
+}
+
+async function listenRefused(url: string): Promise<string> {
+  try {
+    (await listen(url, ["a"])).close();
+    return "none";
+  } catch (e) {
+    return e.code;
+  }
+}
+
+export async function test_channels_refused_from_the_start() {
+  const s = await server();
+  s.state.with((x) => {
+    x.refuses = "a";
+  });
+  assertEq(await listenRefused(s.url), "42000");
+  s.listener.close();
+}
+
+export async function test_next_waits_no_longer_than_asked() {
+  const s = await server();
+  const l = await listen(s.url, ["a"]);
+  assertEq(await payloadOf(l, 20), "ENOMSG");
+  // The one that gave up takes nothing.
+  await push(s, note("a", "1"));
+  assertEq(await payloadOf(l, 20000), "1");
+  const waits = spawn(payloadOf(l, 20000));
+  await sleep(10);
+  l.close();
+  assertEq(await waits, "null");
+  s.listener.close();
+}
+
+// Many tasks share a listener, with limits that run out as notifications come: each comes once.
+export async function test_each_notification_goes_to_one_task() {
+  const s = await server();
+  const l = await listen(s.url, ["a"]);
+  const total = 400;
+  const takers: Promise<i64>[] = [];
+  for (let t = 0; t < 8; t++) {
+    takers.push(spawn(take(l)));
+  }
+  for (let i = 1; i <= total; i++) {
+    await push(s, note("a", `${i}`));
+    if (i % 40 == 0) {
+      await sleep(2);
+    }
+  }
+  await push(s, note("a", "end"));
+  let sum: i64 = 0;
+  for (const n of await Promise.all(takers)) {
+    sum += n;
+  }
+  assertEq(sum, (total * (total + 1) / 2) as i64);
+  s.listener.close();
+}
+
+async function take(l: Listener): Promise<i64> {
+  let sum: i64 = 0;
+  while (true) {
+    const p = await payloadOf(l, 1);
+    if (p == "null") {
+      return sum;
+    }
+    if (p == "end") {
+      // Those before it were handed out; what others hold is counted before they see the close.
+      l.close();
+    } else if (p != "ENOMSG") {
+      sum += Number.parseInt(p) as i64;
+    }
+  }
+}
+
+function n(payload: string): PgNotification {
+  return { channel: "a", payload: payload, pid: 1, afterGap: false };
+}
+
+// A `next()` whose task goes away leaves the line, and what it was handed goes to another, before
+// those that came later. This is what `InLine`'s dispose does.
+export async function test_a_call_that_is_gone_takes_nothing() {
+  const l = await listenOn("127.0.0.1:0");
+  const s = await dial(`127.0.0.1:${l.port}`);
+  const state = new Listening(parseConfig(fakeUrl(l.port)), plainStream(s.clone()));
+  const first = state.next().place;
+  const second = state.next().place;
+  if (first == null || second == null) {
+    assert(false, "both wait");
+    return;
+  }
+  state.leave(first.id, first.hand);
+  state.deliver(n("1"));
+  state.deliver(n("2"));
+  assertEq(first.hand.tryReceive() == null, true);
+  // It was handed "1" and went away before it looked.
+  state.leave(second.id, second.hand);
+  assertEq(state.next().note?.payload, "1");
+  assertEq(state.next().note?.payload, "2");
+  // Handed over to one that waits already.
+  const third = state.next().place;
+  const fourth = state.next().place;
+  if (third == null || fourth == null) {
+    assert(false, "both wait");
+    return;
+  }
+  state.deliver(n("3"));
+  state.leave(third.id, third.hand);
+  assertEq(fourth.hand.tryReceive()?.note?.payload, "3");
+  // One told to give up, that is gone: the next call hears it.
+  const fifth = state.next().place;
+  state.gaveUp({ code: "X", message: "x", detail: null, constraint: null });
+  if (fifth != null) {
+    state.leave(fifth.id, fifth.hand);
+  }
+  assertEq(state.next().status, FAILED);
+  state.close();
+  s.close();
+  l.close();
+}
+
+export function test_kept_notifications_come_in_order() {
+  const m = new Mailbox();
+  let next = 0;
+  let taken = 0;
+  for (let round = 0; round < 200; round++) {
+    for (let i = 0; i < 3; i++) {
+      m.deliver(n(`${next++}`));
+    }
+    for (let i = 0; i < 2; i++) {
+      assertEq(m.take()?.payload, `${taken++}`);
+    }
+  }
+  m.deliverAgain(n("back"));
+  assertEq(m.take()?.payload, "back");
+  while (taken < next) {
+    assertEq(m.take()?.payload, `${taken++}`);
+  }
+  assertEq(m.take() == null, true);
+  m.deliverAgain(n("alone"));
+  assertEq(m.take()?.payload, "alone");
+}
+
+export async function test_a_real_server_notifies() {
+  const url = pgUrl();
+  if (url == null) {
+    return;
+  }
+  const own = `velt "${uuidv4()}"`;
+  const other = `velt_${uuidv4()}`;
+  const db = await connect(url);
+  const l = await listen(url, [own]);
+  await db.execute("SELECT pg_notify($1, $2)", [own, "hello"]);
+  const got = await l.next(20000);
+  assertEq(got?.channel, own);
+  assertEq(got?.payload, "hello");
+  const me: Pid | null = await db.selectOne("SELECT pg_backend_pid() AS pid");
+  assertEq(got?.pid, me?.pid);
+  // In a transaction they go out with the commit, all at once.
+  await l.listen([other]);
+  await db.transaction(async (tx) => {
+    await tx.execute("SELECT pg_notify($1, $2)", [own, "a"]);
+    await tx.execute("SELECT pg_notify($1, $2)", [other, "b"]);
+    assertEq(await payloadOf(l, 50), "ENOMSG");
+  });
+  assertEq(await payloadOf(l, 20000), "a");
+  assertEq(await payloadOf(l, 20000), "b");
+  await l.unlisten([own]);
+  await db.execute("SELECT pg_notify($1, $2)", [own, "unheard"]);
+  await db.execute("SELECT pg_notify($1, $2)", [other, "c"]);
+  assertEq(await payloadOf(l, 20000), "c");
+  // The server ends the session: the listener comes back.
+  await db.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE $1", [
+    `UNLISTEN "${own.replaceAll('"', '""')}"%`,
+  ]);
+  assert(await l.reconnected(), "it's back");
+  await db.execute("SELECT pg_notify($1, $2)", [other, "d"]);
+  assertEq(await payloadOf(l, 20000), "d after a gap");
+  l.close();
+  db.close();
+}
+
+struct Pid {
+  pid: i64;
+}

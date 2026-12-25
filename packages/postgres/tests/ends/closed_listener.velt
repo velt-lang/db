@@ -1,0 +1,17 @@
+// A program that closes its listener ends: a listener always has a read pending on its connection, and
+// a `next()` with a limit has a timer. Against a fake server, so no PostgreSQL is needed.
+import { listen } from "../../src/lib";
+import { be32, complete, cstr, fakeUrl, join, msg, ready, serve } from "../support/fake";
+
+async function main() {
+  const note = msg("A", join([be32(1), cstr("a"), cstr("hello")]));
+  const port = await serve([join([complete("LISTEN"), ready(), note])]);
+  const l = await listen(fakeUrl(port), ["a"]);
+  const hour: i64 = 3600000;
+  assertEq((await l.next(hour))?.payload, "hello");
+  const waits = spawn(l.next(hour));
+  await yieldNow();
+  l.close();
+  assertEq(await waits, null);
+  console.log("closed");
+}

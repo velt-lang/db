@@ -1,6 +1,6 @@
 # postgres
 
-`import { connect, createPool, Client, Pool, PgError } from "postgres"`. A PostgreSQL client
+`import { connect, createPool, listen, Client, Pool, PgError } from "postgres"`. A PostgreSQL client
 written in plain Velt on `velt/net`, with an API close to node-postgres. Every call that talks to
 the server is async.
 
@@ -104,12 +104,14 @@ The full guide: https://veltlang.com/docs/packages/postgres/.
   a free connection (waiting when all `max` are busy), plus `connect(): Client` (a dedicated
   connection; its `close()` returns it to the pool), `transaction(fn)` on a dedicated
   connection, `idleCount` and `end()`. Pools are safe to use from many spawned tasks.
+- `listen(url, channels): Promise<Listener>` listens to what `NOTIFY` sends, on a connection of its
+  own (below).
 - `PgError { code, message, detail, constraint }`: `code` is the server's SQLSTATE (for
   example `"23505"` unique violation, `"42P01"` undefined table, `"42601"` syntax error,
   `"25P02"` statement in an aborted transaction). Failures outside the server use names:
   `"ECONNREFUSED"` (and the other velt/io names), `"ECONNRESET"` (connection lost),
   `"ETIMEDOUT"` (also: no free connection within `waitTimeout`), `"ECLOSED"` (closed client or
-  ended pool), `"EINVAL"` (connection string or parameters),
+  ended pool), `"ENOMSG"` (no notification in time), `"EINVAL"` (connection string or parameters),
   `"ETLS"`, `"ENOTSUP"` (a column type that can't be decoded) and `"EMISMATCH"` (a row that
   doesn't fit `T`).
 - **TLS**, as libpq has it, through `velt/net`:
@@ -247,6 +249,44 @@ statement is never sent twice: a session that ends after that check, or a reply 
 server ran the statement, fails the call with `"57P01"`, `"ECONNRESET"` or the like, and the server
 may have run and committed it.
 
+## LISTEN and NOTIFY
+
+```ts
+import { connect, listen } from "postgres";
+
+async function main() {
+  const url = "postgres://postgres:velt@127.0.0.1:5432/app";
+  const jobs = await listen(url, ["jobs"]);
+  const db = await connect(url);
+  await db.execute("SELECT pg_notify($1, $2)", ["jobs", "42"]);
+  for await (const n of jobs) {
+    console.log(`${n.channel}: ${n.payload}`); // jobs: 42
+    jobs.close(); // ends the loop
+  }
+  db.close();
+}
+```
+
+A `Listener` has a connection of its own, outside any pool.
+
+- `next(ms?): Promise<PgNotification | null>` gives the next notification, null once `close()` was
+  called, and throws `"ENOMSG"` if none came within `ms`. `for await` does the same until `close()`;
+  leaving the loop early keeps listening. Tasks may share a listener: each notification goes to one
+  of them. To stop waiting use `next(ms)`: a `timeout(l.next(), ms)` goes on waiting unseen and takes
+  the next one with it. A call whose task is dropped, such as a request whose client left, takes none.
+- `listen(channels)` and `unlisten(channels)` change what it listens to: all channels of a call or,
+  if it throws, none.
+- `PgNotification { channel; payload; pid; afterGap }`. Notifications that nobody takes are kept in
+  memory, all of them.
+- A channel's name is taken as it is. `NOTIFY Orders` without quotes goes to `orders`.
+
+**When the connection is lost** it opens another, for up to 10 s with growing waits, and listens to
+every channel again. The server keeps nothing for a listener that is away, so notifications may be
+missing: `reconnected()` resolves to true each time it is back, which is the moment to look at the
+tables for work it was not told of, and the next notification has `afterGap` set. When it gives up,
+or the server refuses the user, the database or the channels, every `next()` that waits throws why;
+a later one tries again.
+
 ## How it works
 
 A request takes no hop through another task, and a connection has no task of its own. Under a short
@@ -271,12 +311,15 @@ reads its own reply.
 - `src/rows/`: rows read into types and parameters encoded from them, by code generated for each type at
   compile time (`src/rows/generate/`).
 - The pool: `pool_state.velt` (the state behind its lock), `grant.velt`, `taken.velt`,
-  `waiting_for_pool.velt`, `waiter_line.velt` and `waiter.velt` (the tasks in line), `opening.velt`, `lent.velt`, `pool_options.velt`.
+  `waiting_for_pool.velt`, `waiter_line.velt` and `waiter.velt` (the tasks in line), `opening.velt`, `lent.velt`, `pool_options.velt`,
+  `pool_limits.velt` and `reaper.velt` (the time limits).
+- A listener: `listener.velt`, `listening.velt` (the state behind its lock), `mailbox.velt`,
+  `notification.velt`, `backoff.velt`.
 - The protocol: `frontend.velt`, `backend.velt`, `scram.velt`, `md5.velt`, `placeholders.velt`,
   `pg_type.velt`, `values.velt`, `temporal.velt`, `network.velt`, `array_json.velt`, `json_params.velt`.
 - `tests/`: `velt test` in this directory. `values`, `auth`, `config`, `placeholders`,
   `fake_server`, `negotiation`, `abandon`, `line`, `wire`, `encoder`, `statement_cache` and
-  `waiter_line` need no server; the rest need one: set `VELT_TEST_PG_URL`
+  `waiter_line`, `pool_limits`, `cancel` and `listener` need no server for most of what they test; the rest need one: set `VELT_TEST_PG_URL`
   (`postgres://user:password@host/db`), without which they do nothing. `VELT_TEST_PG_MD5_URL`,
   `VELT_TEST_PG_SCRAM_URL`, `VELT_TEST_PG_PASSWORD_URL` (cleartext) and `VELT_TEST_PG_TLS_URL`
   add the password exchanges and TLS;
