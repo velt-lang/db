@@ -208,6 +208,11 @@ export function defineAggregate<S, P extends any[], R>(
   return define(s, name, arityOf<P>(), opts, shared(callback), true);
 }
 
+// `name` as SQLite tells names apart: the case of A to Z doesn't matter, that of other letters does.
+function folded(name: string): string {
+  return name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
 // Tells SQLite of a function, and keeps its callback.
 function define(
   s: shared<State>,
@@ -270,6 +275,6 @@ function defineInside(
         : s.failure();
     }
   }
-  s.keepFunction(`${name.toLowerCase()}/${arity}`, callback);
+  s.keepFunction(`${folded(name)}/${arity}`, callback);
   return null;
 }
