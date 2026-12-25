@@ -74,13 +74,15 @@ The full guide: https://veltlang.com/docs/packages/redis/.
 - `subscribe(target: string | RedisClient, channels, opts = {}): Promise<RedisSubscriber>` and
   `psubscribe(target, patterns, opts = {})` (glob patterns) open a dedicated connection (to the
   URL, or to the server and database a client uses) and resolve once the server confirmed.
-- `RedisSubscriber` (a handle): `next(): Promise<RedisMessage | null>` (null after
-  `close()`), `subscribe(channels)`, `unsubscribe(channels)`, `psubscribe(patterns)`,
-  `punsubscribe(patterns)`, `close()` (from any task; closing again does nothing). A
-  subscriber is an `AsyncIterable<RedisMessage, RedisError>`: `for await (const m of sub)`
-  receives messages until `close()`; leaving the loop early keeps the subscription.
-- `RedisMessage { channel; message; pattern: string | null }` with `messageBytes(): u8[]` and
-  `channelBytes(): u8[]`; `message` and `channel` throw "ENOTUTF8" when they are not UTF-8.
+- `RedisSubscriber` (a handle): `next(): Promise<RedisMessage | null>` (null after `close()`),
+  `subscribe(channels)`, `unsubscribe(channels)`, `psubscribe(patterns)`, `punsubscribe(patterns)`,
+  `resubscribed(): Promise<bool>`, `close()` (from any task; closing again does nothing). A
+  subscriber is an `AsyncIterable<RedisMessage, RedisError>`: `for await (const m of sub)` receives
+  messages until `close()`; leaving the loop early keeps the subscription. What it does about a lost
+  connection: below.
+- `RedisMessage { channel; message; pattern: string | null; afterGap: bool }` with `messageBytes():
+  u8[]` and `channelBytes(): u8[]`; `message` and `channel` throw "ENOTUTF8" when they are not
+  UTF-8.
 - `RedisError { code, message }`: `code` is the server's error code for error replies
   (`"WRONGTYPE"`, `"ERR"`, `"NOAUTH"`, `"WRONGPASS"`, `"EXECABORT"`, …), an I/O code
   (`"ECONNREFUSED"`, `"ECONNRESET"`, `"ETIMEDOUT"`, `"EINVAL"` for a bad URL or argument), or
@@ -118,9 +120,45 @@ Notes: the protocol is RESP2, written in Velt; sockets and TLS come from `velt/n
 connection is reopened automatically: commands already sent on it throw `RedisError` "ECONNRESET"
 (they may have run, so they are not resent); later commands wait while the client reconnects with
 exponential backoff (50 ms doubling to 2 s, for up to 10 s; then they throw the connect error and
-the next command tries again). Subscribers do not reconnect. Messages are pulled with `next()` or
+the next command tries again). Messages are pulled with `next()` or
 `for await`. The text of status and error replies is always a string (invalid bytes there read as
 U+FFFD). Not available on WebAssembly.
+
+## A subscriber whose connection is lost
+
+It opens another with the same backoff and subscribes to every channel and pattern again. `next()`
+and `for await` just keep waiting. Redis keeps nothing for a subscriber that is away, so messages
+published in between are missed, and the subscriber says so:
+
+- The first message after it has `afterGap` set.
+- `resubscribed()` resolves to `true` as soon as the subscriber is back, or at once if it came back
+  since the last call; to `false` after `close()`. It is for a program that can't wait for the next
+  message, such as one that must drop a cache.
+
+```ts
+import { RedisSubscriber, subscribe } from "redis";
+
+async function dropStale(sub: RedisSubscriber, cache: shared<Mutex<Map<string, string>>>) {
+  while (await sub.resubscribed()) {
+    cache.with((c) => c.clear()); // keys may have changed while nobody listened
+  }
+}
+
+async function main() {
+  const cache = shared(new Mutex(new Map<string, string>()));
+  const sub = await subscribe("redis://127.0.0.1:6379", ["changed"]);
+  spawn(dropStale(sub, cache));
+  for await (const m of sub) {
+    const key = m.message;
+    cache.with((c) => c.delete(key));
+  }
+}
+```
+
+After 10 s without a connection `next()` throws the connect error (`"ECONNREFUSED"`), and calling it
+again tries again. If the server refuses the password or the names (`"NOPERM"`), it throws that at
+once. `subscribe()`, `unsubscribe()` and the two for patterns wait while there is no connection; one
+the server had not confirmed when the connection was lost throws `"ECONNRESET"` and changed nothing.
 
 ## Layout and tests
 
@@ -132,12 +170,15 @@ U+FFFD). Not available on WebAssembly.
   `src/args.velt`: `SET` and its options; `src/text.velt`: a string from the server, which may not
   be UTF-8; `src/connection.velt`: TCP or TLS, the handshake and reconnecting;
   `src/read_buffer.velt`: what has arrived; `src/multiplex.velt`, `line.velt`, `reader.velt`,
-  `slot.velt`, `waiting.velt`, `outcome.velt`, `failure.velt`: one connection shared by every task.
-- `tests/`: `velt test` in this directory. `bytes.test.velt` has the values that are bytes. Most
-  need a server: set `VELT_TEST_REDIS_URL` (`redis://host:6379`), and for TLS `VELT_TEST_REDISS_URL`
-  and `VELT_TEST_REDISS_CA` (a PEM file); without them those tests do nothing. The repository's
-  `scripts/services.sh start` starts both servers. `reconnect.test.velt`, `client_edges.test.velt`,
-  `resp.test.velt` and `url.test.velt` need none. `tests/ends/closed_client.velt` is a program that
-  must end once it has closed its client; `scripts/check.sh` runs it.
+  `slot.velt`, `waiting.velt`, `outcome.velt`, `failure.velt`: one connection shared by every task;
+  `src/subscription.velt`: a subscriber's names and the changes to them; `src/backoff.velt`: the
+  waits between attempts.
+- `tests/`: `velt test` in this directory. `bytes.test.velt` has the values that are bytes,
+  `resubscribe.test.velt` lost subscribers. Most need a server: set `VELT_TEST_REDIS_URL`
+  (`redis://host:6379`), and for TLS `VELT_TEST_REDISS_URL` and `VELT_TEST_REDISS_CA` (a PEM file);
+  without them those tests do nothing. The repository's `scripts/services.sh start` starts both
+  servers. `reconnect.test.velt`, `client_edges.test.velt`, `resp.test.velt` and `url.test.velt`
+  need none. `tests/ends/` are programs that must end once they have closed their client or
+  subscribers; `scripts/check.sh` runs them.
 
 The package uses only public std APIs (velt/net, velt/sync, velt/encoding, velt/task, velt/io).

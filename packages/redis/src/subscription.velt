@@ -1,0 +1,224 @@
+// redis (internal): `Subscription`, the state behind a subscriber's lock (subscriber.velt): the open
+// connection, the names it listens to, and the changes to them that wait for the server's word.
+//
+// A change is written under the lock and takes its place in line, as a command does (line.velt): the
+// server confirms changes in the order they were sent, one push for each name. So tasks can change
+// names at once, and one that gives up waiting leaves the others in order.
+
+import { TcpStream } from "velt/net";
+import { Channel, channel } from "velt/sync";
+import { AbortController } from "velt/task";
+import { Endpoint } from "./endpoint";
+import { Failure } from "./failure";
+import { encodeCommand } from "./resp";
+
+/** What became of a change: `failure` is null once the server confirmed every name. */
+export struct Ack {
+  failure: Failure | null;
+}
+
+/** Names to listen to, or to stop listening to. */
+export struct Change {
+  subscribe: bool;
+  /** The names are glob patterns, not channels. */
+  patterns: bool;
+  names: string[];
+  /** Where the outcome goes; null for the names subscribed to again after a reconnect. */
+  done: Channel<Ack> | null;
+}
+
+/** What `Subscription.request` found. */
+export struct Requested {
+  closed: bool;
+  /** Nothing is reading or reconnecting: the caller starts it. */
+  starts: bool;
+}
+
+/** What a confirmation completed. */
+export struct Confirmed {
+  /** The change whose last name this was. */
+  change: Change | null;
+  /** Every name from before the reconnect is subscribed to again. */
+  restored: bool;
+}
+
+/** What a connection's end leaves to do. */
+export struct Dropped {
+  changes: Change[];
+  /** Messages may be missed from now on: there are names to listen to. */
+  gap: bool;
+}
+
+/** The state behind a subscriber's lock. */
+export class Subscription {
+  ep: Endpoint;
+  /** Holds a token once the subscriber is back after a lost connection; closed by `close()`. */
+  back: Channel<bool> = channel<bool>(1);
+  /** Aborted by `close()`: ends the wait between attempts. */
+  stop: AbortController = new AbortController();
+  // The open connection; null while there is none.
+  private stream: TcpStream | null;
+  private closed: bool = false;
+  // Whether a task reads the connection or opens the next one.
+  private running: bool = true;
+  // Whether `next()` threw why the last such task gave up.
+  private told: bool = false;
+  // What the server confirmed: subscribed to again after a reconnect.
+  private channels: Set<string> = new Set<string>();
+  private patterns: Set<string> = new Set<string>();
+  // Sent and not confirmed yet, in order, and how many names of the first one are.
+  private sent: Change[] = [];
+  private confirmedNames: usize = 0;
+  // Changes that found no connection.
+  private waiting: Change[] = [];
+  // How many of `sent` subscribe again after a reconnect.
+  private restoring: usize = 0;
+
+  constructor(ep: Endpoint, stream: TcpStream) {
+    this.ep = ep;
+    this.stream = stream;
+  }
+
+  /** Sends `c`, or keeps it for the next connection. */
+  request(c: Change): Requested {
+    if (this.closed) {
+      return { closed: true, starts: false };
+    }
+    const s = this.stream;
+    if (s != null && this.write(s, c)) {
+      return { closed: false, starts: false };
+    }
+    this.waiting.push(c);
+    return { closed: false, starts: this.start() };
+  }
+
+  // Queues `c` on the socket; false if that takes no more: it is aborted, so its reader ends, and
+  // the change goes to the next connection.
+  private write(s: TcpStream, c: Change): bool {
+    const verb = c.subscribe ? "SUBSCRIBE" : "UNSUBSCRIBE";
+    const out = new StringBuilder();
+    encodeCommand(out, [c.patterns ? `P${verb}` : verb, ...c.names]);
+    try {
+      s.writeLater(out.toString());
+    } catch (e) {
+      s.abort();
+      return false;
+    }
+    this.sent.push(c);
+    return true;
+  }
+
+  // Whether the caller has to start a task, since none is running.
+  private start(): bool {
+    const starts = !this.running;
+    this.running = true;
+    return starts;
+  }
+
+  /** The server confirmed `name`. */
+  confirmed(name: string): Confirmed {
+    if (this.sent.length == 0) {
+      return { change: null, restored: false };
+    }
+    const c = this.sent[0];
+    const names = c.patterns ? this.patterns : this.channels;
+    if (c.subscribe) {
+      names.add(name);
+    } else {
+      names.delete(name);
+    }
+    this.confirmedNames++;
+    if (this.confirmedNames < c.names.length) {
+      return { change: null, restored: false };
+    }
+    this.shift();
+    if (c.done != null) {
+      return { change: c, restored: false };
+    }
+    this.restoring--;
+    return { change: null, restored: this.restoring == 0 };
+  }
+
+  /** The server refused the first change in line, all of it. */
+  refused(): Change | null {
+    return this.sent.length == 0 ? null : this.shift();
+  }
+
+  private shift(): Change | null {
+    this.confirmedNames = 0;
+    return this.sent.shift() ?? null;
+  }
+
+  /** The connection ended: the changes it took with it. */
+  lost(): Dropped {
+    const changes = this.sent;
+    this.sent = [];
+    this.confirmedNames = 0;
+    this.restoring = 0;
+    this.stream = null;
+    return { changes: changes, gap: this.listens };
+  }
+
+  /** Whether there are names to listen to. */
+  get listens(): bool {
+    return this.channels.size + this.patterns.size > 0;
+  }
+
+  /**
+   * The next connection is open: subscribes to every name again, before the changes that waited.
+   * False if the subscriber was closed meanwhile.
+   */
+  install(s: TcpStream): bool {
+    if (this.closed) {
+      return false;
+    }
+    this.stream = s;
+    for (const patterns of [false, true]) {
+      const names = Array.from(patterns ? this.patterns : this.channels);
+      if (
+        names.length > 0 &&
+        this.write(s, { subscribe: true, patterns: patterns, names: names, done: null })
+      ) {
+        this.restoring++;
+      }
+    }
+    const waiting = this.waiting;
+    this.waiting = [];
+    for (const c of waiting) {
+      if (!this.write(s, c)) {
+        this.waiting.push(c);
+      }
+    }
+    return true;
+  }
+
+  /** No more attempts, until someone asks for one: the changes that waited. */
+  gaveUp(): Change[] {
+    this.running = false;
+    this.told = false;
+    const waiting = this.waiting;
+    this.waiting = [];
+    return waiting;
+  }
+
+  /** `next()` threw why no more messages come. */
+  tell() {
+    this.told = true;
+  }
+
+  /** `next()` wants messages: whether it has to start a task that reconnects. */
+  wants(): bool {
+    return !this.closed && this.told && this.start();
+  }
+
+  /** `close()`: the changes that will not be confirmed, and the socket to abort. */
+  close(): { changes: Change[]; stream: TcpStream | null } {
+    this.closed = true;
+    this.back.close();
+    this.stop.abort();
+    const changes = this.sent.concat(this.waiting);
+    this.sent = [];
+    this.waiting = [];
+    return { changes: changes, stream: this.stream };
+  }
+}
