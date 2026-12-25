@@ -10,7 +10,8 @@ import { Client } from "./line";
 import { closeClient, endpointOf, isClosed, openClient, send } from "./multiplex";
 import { ONE } from "./slot";
 import { encodeCommand } from "./resp";
-import { Encoder, Payload } from "./encoder";
+import { Encoder } from "./encoder";
+import { textPayload } from "./payload";
 import { RawReply } from "./raw_reply";
 import {
   parseScore,
@@ -41,16 +42,7 @@ async function run(handle: Client, args: string[]): Promise<RawReply> {
   }
   const out = new StringBuilder(64);
   encodeCommand(out, args);
-  return await send(handle, out.toString(), 1, ONE);
-}
-
-// One command, encoded. Text and bytes are sent apart: a payload that may be either costs more on
-// its way, and nearly all are text.
-async function sendOne(handle: Client, payload: Payload): Promise<RawReply> {
-  if (typeof payload === "string") {
-    return await send(handle, payload, 1, ONE);
-  }
-  return await send(handle, payload, 1, ONE);
+  return await send(handle, textPayload(out.toString()), 1, ONE);
 }
 
 // `run` for a command with values, which may be bytes: `head`, then `values`.
@@ -67,7 +59,7 @@ async function runWith<V extends (string | u8[])>(
   for (const v of values) {
     e.value(v);
   }
-  return await sendOne(handle, e.payload());
+  return await send(handle, e.payload(), 1, ONE);
 }
 
 // `head` followed by every key and value of `pairs`.
@@ -85,7 +77,7 @@ async function runPairs<V extends (string | u8[])>(
     e.arg(k);
     e.value(v);
   }
-  return await sendOne(handle, e.payload());
+  return await send(handle, e.payload(), 1, ONE);
 }
 
 /** A connection (a Copy handle; see the module header). */
@@ -135,7 +127,7 @@ export struct RedisClient {
     value: V,
     opts: SetOptions = {},
   ): Promise<bool> {
-    const reply = await sendOne(this.handle, setPayload(key, value, opts));
+    const reply = await send(this.handle, setPayload(key, value, opts), 1, ONE);
     return replyText(reply, "getBytes") != null;
   }
 

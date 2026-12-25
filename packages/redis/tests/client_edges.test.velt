@@ -4,8 +4,10 @@
 import { connect, psubscribe, RedisError, RedisReply, subscribe } from "../src/lib";
 import { transaction } from "../src/reader";
 import { Line, SENT, WAITS, WAITS_AND_RELEASES } from "../src/line";
+import { textPayload } from "../src/payload";
 import { ReadBuffer } from "../src/read_buffer";
-import { Parser } from "../src/resp";
+import { ReplyNode } from "../src/raw_reply";
+import { ARRAY, ERROR, INT, NIL, Parser } from "../src/resp";
 import { BATCH, ONE } from "../src/slot";
 import { parseUrl } from "../src/url";
 import { Channel, channel } from "velt/sync";
@@ -44,16 +46,20 @@ async function codeOf(p: Promise<string, RedisError>): Promise<string> {
   }
 }
 
+function node(tag: u8, num: i64, text: string): ReplyNode {
+  return { tag: tag, num: num, text: text, raw: null };
+}
+
 export function test_a_transaction_is_exec_s_array() {
-  const ok = transaction({ tags: [5, 3], nums: [1, 3], strs: ["", ""], raws: null }, null);
+  const ok = transaction({ nodes: [node(ARRAY, 1, ""), node(INT, 3, "")] }, null);
   assert(ok.failure == null, "it committed");
-  assertEq(ok.reply.nums[1], 3);
+  assertEq(ok.reply.nodes[1].num, 3);
 }
 
 export function test_an_aborted_transaction_names_the_rejected_command() {
   const f =
     transaction(
-      { tags: [2], nums: [0], strs: ["EXECABORT Transaction discarded"], raws: null },
+      { nodes: [node(ERROR, 0, "EXECABORT Transaction discarded")] },
       "ERR unknown command 'NOPE'",
     ).failure;
   if (f == null) {
@@ -61,7 +67,7 @@ export function test_an_aborted_transaction_names_the_rejected_command() {
   }
   assertEq(f.code, "EXECABORT");
   assert(f.message.includes("NOPE"), f.message);
-  const watched = transaction({ tags: [0], nums: [0], strs: [""], raws: null }, null).failure;
+  const watched = transaction({ nodes: [node(NIL, 0, "")] }, null).failure;
   if (watched == null) {
     panic("a watched key changed");
   }
@@ -251,9 +257,9 @@ export async function test_the_line_does_not_grow_while_it_never_empties() {
   const [a, b] = streamPair();
   const url = "redis://127.0.0.1";
   const line = new Line({ url: url, ca: "", target: parseUrl(url) }, a);
-  line.submit("x", 0, ONE);
+  line.submit(textPayload("x"), 0, ONE);
   for (let i: i64 = 0; i < 5000; i++) {
-    line.submit("x", i + 1, ONE);
+    line.submit(textPayload("x"), i + 1, ONE);
     // Each request comes out once and in order, also when the array is compacted.
     assertEq(line.pop().slot?.want, i);
     line.readerWaits();
@@ -269,8 +275,8 @@ export function test_a_batch_stays_in_line_until_it_is_finished() {
   const [a, b] = streamPair();
   const url = "redis://127.0.0.1";
   const line = new Line({ url: url, ca: "", target: parseUrl(url) }, a);
-  line.submit("x", 2, BATCH);
-  line.submit("y", 1, ONE);
+  line.submit(textPayload("x"), 2, BATCH);
+  line.submit(textPayload("y"), 1, ONE);
   assertEq(line.pop().slot?.want, 2);
   assertEq(line.pop().slot?.want, 2);
   assert(line.close() == null, "replies are still to come");
@@ -287,7 +293,7 @@ function gathering(s: TcpStream, n: i64): Line {
   const url = "redis://127.0.0.1";
   const line = new Line({ url: url, ca: "", target: parseUrl(url) }, s);
   for (let i: i64 = 0; i < n; i++) {
-    assertEq(line.submit("w", i, ONE).status, SENT);
+    assertEq(line.submit(textPayload("w"), i, ONE).status, SENT);
   }
   for (let i: i64 = 0; i < n; i++) {
     line.pop();
@@ -302,7 +308,7 @@ export async function test_requests_after_many_replies_go_out_together_and_in_or
   const [a, b] = streamPair();
   const line = gathering(a, 8);
   for (let i: i64 = 0; i < 8; i++) {
-    assertEq(line.submit(`${i}`, i, ONE).status, i == 0 ? WAITS_AND_RELEASES : WAITS);
+    assertEq(line.submit(textPayload(`${i}`), i, ONE).status, i == 0 ? WAITS_AND_RELEASES : WAITS);
   }
   assert(line.pop().slot == null, "none is written yet");
   line.release();
@@ -315,15 +321,44 @@ export async function test_requests_after_many_replies_go_out_together_and_in_or
   b.close();
 }
 
+// Gathered requests that hold bytes go out as they are, in line with the ones that are text, on this
+// connection or the next.
+export async function test_gathered_requests_may_hold_bytes() {
+  for (const lost of [false, true]) {
+    const [a, b] = streamPair();
+    const [c, d] = streamPair();
+    const line = gathering(a, 8);
+    line.submit(textPayload("x"), 1, ONE);
+    line.submit({ text: "", bytes: [255u8, 0u8] }, 2, ONE);
+    line.submit(textPayload("y"), 3, ONE);
+    if (lost) {
+      line.lost();
+      line.install(c);
+    } else {
+      line.release();
+    }
+    const sent: u8[] = lost ? [120, 255, 0, 121] : [...Buffer.from("wwwwwwww"), 120, 255, 0, 121];
+    const [to, from] = lost ? [c, d] : [a, b];
+    await to.drained();
+    assertEq(await from.read(), sent);
+    for (let want: i64 = 1; want <= 3; want++) {
+      assertEq(line.pop().slot?.want, want);
+    }
+    for (const s of [a, b, c, d]) {
+      s.close();
+    }
+  }
+}
+
 // A few requests at a time go out at once, each by its own task; after a small gathered write too.
 export function test_few_requests_are_not_gathered() {
   const [a, b] = streamPair();
   const few = gathering(a, 4);
-  assertEq(few.submit("x", 1, ONE).status, SENT);
+  assertEq(few.submit(textPayload("x"), 1, ONE).status, SENT);
   const line = gathering(a, 8);
-  assertEq(line.submit("x", 1, ONE).status, WAITS_AND_RELEASES);
+  assertEq(line.submit(textPayload("x"), 1, ONE).status, WAITS_AND_RELEASES);
   line.release();
-  assertEq(line.submit("y", 1, ONE).status, SENT);
+  assertEq(line.submit(textPayload("y"), 1, ONE).status, SENT);
   a.close();
   b.close();
 }
@@ -333,8 +368,8 @@ export function test_few_requests_are_not_gathered() {
 export function test_gathered_requests_outlive_the_connection() {
   const [a, b] = streamPair();
   const line = gathering(a, 8);
-  line.submit("x", 1, ONE);
-  line.submit("y", 2, ONE);
+  line.submit(textPayload("x"), 1, ONE);
+  line.submit(textPayload("y"), 2, ONE);
   const lost = line.lost();
   assertEq(lost.slots.length, 0);
   assert(lost.reconnects, "they need a connection");
@@ -352,7 +387,7 @@ export function test_gathered_requests_outlive_the_connection() {
 export function test_close_waits_for_gathered_requests() {
   const [a, b] = streamPair();
   const line = gathering(a, 8);
-  line.submit("x", 1, ONE);
+  line.submit(textPayload("x"), 1, ONE);
   assert(line.close() == null, "replies are still to come");
   line.release();
   assert(line.pop().last, "the closed client's last reply");
@@ -383,7 +418,7 @@ export async function test_a_large_reply_in_many_reads_moves_few_bytes() {
     input.pos += used;
     done = parser.complete;
   }
-  assertEq(parser.take().strs[0], payload);
+  assertEq(parser.take().nodes[0].text, payload);
   assert(input.moved <= size * 2, `moved ${input.moved} bytes for a reply of ${size}`);
   a.close();
   b.close();

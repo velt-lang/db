@@ -158,8 +158,8 @@ async function handshakeReplies(
       pos += used;
       if (parser.complete) {
         const r = parser.take();
-        if (r.tags[0] == ERROR && rejected == null) {
-          rejected = serverFailure(r.strs[0]);
+        if (r.nodes[0].tag == ERROR && rejected == null) {
+          rejected = serverFailure(r.nodes[0].text);
         }
         got++;
       }

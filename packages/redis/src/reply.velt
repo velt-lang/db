@@ -1,16 +1,14 @@
 // redis (internal): `RedisReply`, a reply decoded into a tree, and the decoding of parsed replies
 // for the typed commands.
 //
-// The parser (resp.velt) leaves a reply as parallel arrays in pre-order (a node, then its children):
-// `tags` (the kind), `nums` (an integer, or an array's length) and `strs` (text). A string that is
-// not UTF-8 is in `raws`, at the index its `nums` holds.
-// Typed commands read them directly (`get` looks at node 0, `lrange` at nodes 1..); `call()` and
-// pipelines rebuild the tree as `RedisReply` objects.
+// The parser (resp.velt) leaves a reply as one array of nodes in pre-order (a node, then its
+// children). Typed commands read them directly (`get` looks at node 0, `lrange` at nodes 1..);
+// `call()` and pipelines rebuild the tree as `RedisReply` objects.
 
 import { RawReply } from "./raw_reply";
 import { RedisError } from "./errors";
 import { ARRAY, BYTES, ERROR, INT, NIL, STATUS, STRING } from "./resp";
-import { asBytes, asText, notText, rawAt, Text, textAt } from "./text";
+import { asBytes, asText, notText, Text, textAt } from "./text";
 
 /** What a reply node is. */
 export type RedisReplyKind = "nil" | "status" | "error" | "int" | "string" | "array";
@@ -111,14 +109,14 @@ export class RedisReply {
 
 // A reply that is not of the kind a command promises (a server bug or an unexpected module).
 function unexpected(r: RawReply): RedisError {
-  return new RedisError("EPROTO", `Unexpected Redis reply of kind ${r.tags[0]}`);
+  return new RedisError("EPROTO", `Unexpected Redis reply of kind ${r.nodes[0].tag}`);
 }
 
 /** A string or status reply as text; null for nil. `use` is what reads one that is not text. */
 export function replyText(r: RawReply, use: string): string | null {
-  const t = r.tags[0];
+  const t = r.nodes[0].tag;
   if (t == STRING || t == STATUS) {
-    return r.strs[0];
+    return r.nodes[0].text;
   }
   if (t == BYTES) {
     throw notText(use);
@@ -131,7 +129,7 @@ export function replyText(r: RawReply, use: string): string | null {
 
 /** A string or status reply as the bytes that came; null for nil. */
 export function replyBytes(r: RawReply): u8[] | null {
-  const t = r.tags[0];
+  const t = r.nodes[0].tag;
   if (t == STRING || t == STATUS || t == BYTES) {
     return asBytes(textAt(r, 0));
   }
@@ -143,39 +141,45 @@ export function replyBytes(r: RawReply): u8[] | null {
 
 /** An integer reply. */
 export function replyInt(r: RawReply): i64 {
-  if (r.tags[0] != INT) {
+  if (r.nodes[0].tag != INT) {
     throw unexpected(r);
   }
-  return r.nums[0];
+  return r.nodes[0].num;
 }
 
 // That `r` is an array.
 function expectArray(r: RawReply) {
-  if (r.tags[0] != ARRAY) {
+  if (r.nodes[0].tag != ARRAY) {
     throw unexpected(r);
   }
 }
 
-// That `r` is an array whose strings are all text.
-function expectTexts(r: RawReply, use: string) {
-  expectArray(r);
-  if (r.raws != null) {
+// The text of node `i`; `use` is what reads one that is not text.
+function nodeText(r: RawReply, i: usize, use: string): string {
+  const n = r.nodes[i];
+  if (n.tag == BYTES) {
     throw notText(use);
   }
+  return n.text;
 }
 
-/** An array of strings (nil elements become ""). */
+/** An array of strings (nil elements become ""). `use` is what reads ones that are not text. */
 export function replyStrings(r: RawReply, use: string): string[] {
-  expectTexts(r, use);
-  return r.strs.slice(1);
+  expectArray(r);
+  const out: string[] = [];
+  out.reserve(r.nodes.length - 1);
+  for (let i: usize = 1; i < r.nodes.length; i++) {
+    out.push(nodeText(r, i, use));
+  }
+  return out;
 }
 
 /** An array of strings as the bytes that came (nil elements become empty). */
 export function replyBytesArray(r: RawReply): u8[][] {
   expectArray(r);
   const out: u8[][] = [];
-  out.reserve(r.tags.length - 1);
-  for (let i: usize = 1; i < r.tags.length; i++) {
+  out.reserve(r.nodes.length - 1);
+  for (let i: usize = 1; i < r.nodes.length; i++) {
     out.push(asBytes(textAt(r, i)));
   }
   return out;
@@ -183,11 +187,11 @@ export function replyBytesArray(r: RawReply): u8[][] {
 
 /** An array of strings that may be nil (`mget`). */
 export function replyNullableStrings(r: RawReply, use: string): (string | null)[] {
-  expectTexts(r, use);
+  expectArray(r);
   const out: (string | null)[] = [];
-  out.reserve(r.tags.length - 1);
-  for (let i: usize = 1; i < r.tags.length; i++) {
-    out.push(r.tags[i] == NIL ? null : r.strs[i]);
+  out.reserve(r.nodes.length - 1);
+  for (let i: usize = 1; i < r.nodes.length; i++) {
+    out.push(r.nodes[i].tag == NIL ? null : nodeText(r, i, use));
   }
   return out;
 }
@@ -196,9 +200,9 @@ export function replyNullableStrings(r: RawReply, use: string): (string | null)[
 export function replyNullableBytes(r: RawReply): (u8[] | null)[] {
   expectArray(r);
   const out: (u8[] | null)[] = [];
-  out.reserve(r.tags.length - 1);
-  for (let i: usize = 1; i < r.tags.length; i++) {
-    out.push(r.tags[i] == NIL ? null : asBytes(textAt(r, i)));
+  out.reserve(r.nodes.length - 1);
+  for (let i: usize = 1; i < r.nodes.length; i++) {
+    out.push(r.nodes[i].tag == NIL ? null : asBytes(textAt(r, i)));
   }
   return out;
 }
@@ -217,8 +221,8 @@ export function replyMap(r: RawReply, use: string): Map<string, string> {
 export function replyBytesMap(r: RawReply, use: string): Map<string, u8[]> {
   expectArray(r);
   const m = new Map<string, u8[]>();
-  for (let i: usize = 1; i + 1 < r.tags.length; i += 2) {
-    m.set(asText(textAt(r, i), use), asBytes(textAt(r, i + 1)));
+  for (let i: usize = 1; i + 1 < r.nodes.length; i += 2) {
+    m.set(nodeText(r, i, use), asBytes(textAt(r, i + 1)));
   }
   return m;
 }
@@ -253,9 +257,10 @@ class Cursor {
 function node(r: RawReply, c: Cursor): RedisReply {
   const i = c.pos;
   c.pos = i + 1;
-  const t = r.tags[i];
+  const v = r.nodes[i];
+  const t = v.tag;
   if (t == ARRAY) {
-    const n = r.nums[i] as usize;
+    const n = v.num as usize;
     const items: RedisReply[] = [];
     items.reserve(n);
     for (let k: usize = 0; k < n; k++) {
@@ -265,7 +270,7 @@ function node(r: RawReply, c: Cursor): RedisReply {
   }
   const kind: RedisReplyKind =
     t == NIL ? "nil" : t == STATUS ? "status" : t == ERROR ? "error" : t == INT ? "int" : "string";
-  return new RedisReply(kind, r.strs[i], t == INT ? r.nums[i] : 0, [], rawAt(r, i));
+  return new RedisReply(kind, v.text, v.num, [], v.raw);
 }
 
 /** The reply tree. */
@@ -278,7 +283,7 @@ export function replyItems(r: RawReply): RedisReply[] {
   expectArray(r);
   const c = new Cursor();
   c.pos = 1;
-  const n = r.nums[0] as usize;
+  const n = r.nodes[0].num as usize;
   const items: RedisReply[] = [];
   items.reserve(n);
   for (let k: usize = 0; k < n; k++) {

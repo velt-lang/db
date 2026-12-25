@@ -1,7 +1,8 @@
 // RESP2 on its own, no server: encoding, every reply type, replies split at every position, and
 // what isn't RESP. Ported from the Rust crate's unit tests, plus what its Velt form adds.
 import { utf8Decode, utf8Encode } from "velt/encoding";
-import { Encoder, Payload } from "../src/encoder";
+import { Encoder } from "../src/encoder";
+import { Payload } from "../src/payload";
 import { ARRAY, BYTES, encodeCommand, Parser, STRING } from "../src/resp";
 import { asBytes, textAt } from "../src/text";
 import { RawReply } from "../src/raw_reply";
@@ -39,8 +40,8 @@ function parseAll(chunks: string[]): string[] {
 
 function show(r: RawReply): string {
   const parts: string[] = [];
-  for (let i: usize = 0; i < r.tags.length; i++) {
-    parts.push(`${r.tags[i]}/${r.nums[i]}/${r.strs[i]}`);
+  for (let i: usize = 0; i < r.nodes.length; i++) {
+    parts.push(`${r.nodes[i].tag}/${r.nodes[i].num}/${r.nodes[i].text}`);
   }
   return parts.join(" ");
 }
@@ -90,7 +91,8 @@ export function test_encodes_text_and_bytes() {
 }
 
 function shown(p: Payload): string {
-  return typeof p === "string" ? `text ${p}` : `bytes ${utf8Decode(p)}`;
+  const bytes = p.bytes;
+  return bytes == null ? `text ${p.text}` : `bytes ${utf8Decode(bytes)}`;
 }
 
 // Bytes added a few at a time: the buffer grows, and nothing before is lost.
@@ -163,7 +165,7 @@ export function test_bytes_that_are_not_utf8_are_kept() {
       pos += used;
     }
     const r = parser.take();
-    assertEq(r.tags, [ARRAY, STRING, BYTES, STRING]);
+    assertEq(r.nodes.map((n) => n.tag), [ARRAY, STRING, BYTES, STRING]);
     assertEq(textAt(r, 1), { text: "é", raw: null });
     assertEq(asBytes(textAt(r, 2)), bytes);
     assertEq(textAt(r, 3), { text: "\u{fffd}", raw: null });

@@ -6,7 +6,8 @@ import { utf8Encode } from "velt/encoding";
 import { Client } from "./line";
 import { isClosed, send } from "./multiplex";
 import { BATCH, TRANSACTION } from "./slot";
-import { Encoder, Payload } from "./encoder";
+import { Encoder } from "./encoder";
+import { Payload, textPayload } from "./payload";
 import { RedisReply, replyItems, scoreArg } from "./reply";
 import { closedHandle, RedisError } from "./errors";
 
@@ -165,5 +166,8 @@ export class RedisPipeline {
 // sent again).
 function ended(queued: Payload): Payload {
   const exec = "*1\r\n$4\r\nEXEC\r\n";
-  return typeof queued === "string" ? queued + exec : queued.concat(utf8Encode(exec));
+  const bytes = queued.bytes;
+  return bytes == null
+    ? textPayload(queued.text + exec)
+    : { text: "", bytes: bytes.concat(utf8Encode(exec)) };
 }

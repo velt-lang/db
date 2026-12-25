@@ -1,10 +1,11 @@
 # redis
 
-`import { connect, subscribe, psubscribe, RedisClient, RedisError, ZMember } from "redis"`. A
-Redis client close to ioredis, written in Velt on `velt/net`, with no native code: strings with expiry, counters, hashes, lists, sets, sorted sets,
-pipelines, `MULTI`/`EXEC` transactions and pub/sub, over `redis://` or `rediss://` (TLS). One
-`RedisClient` is one multiplexed connection: commands from any number of tasks are pipelined on
-it in order, so it already works as a connection pool (there is no separate `createPool`).
+`import { connect, subscribe, psubscribe, RedisClient, RedisError, ZMember } from "redis"`. A Redis
+client close to ioredis, written in Velt on `velt/net`, with no native code: strings with expiry,
+counters, hashes, lists, sets, sorted sets, pipelines, `MULTI`/`EXEC` transactions and pub/sub, over
+`redis://` or `rediss://` (TLS). One `RedisClient` is one multiplexed connection: commands from any
+number of tasks are pipelined on it in order, so it already works as a connection pool (there is no
+separate `createPool`).
 
 ```ts ignore
 // package.velt
@@ -34,16 +35,17 @@ The full guide: https://veltlang.com/docs/packages/redis/.
     value that is not UTF-8, and names the one to use; the connection stays usable. (`lpop` and
     `rpop` have taken the element off the list by then.) Keys, hash fields, channels and the
     members of sorted sets are text; `call` takes bytes in any place.
-  - Keys and strings: `get(key): string | null`, `getBytes(key): u8[] | null`, `set(key, value, opts: SetOptions { ex?, px?, nx?,
-    xx? } = {}): bool` (false when `nx`/`xx` prevented it), `del(keys): i64`,
-    `exists(keys): i64`, `expire(key, seconds): bool`, `pexpire(key, ms): bool`, `ttl(key)`,
-    `pttl(key)` (-1 no expiry, -2 missing), `persist(key): bool`, `incr`, `incrBy(key, n)`,
-    `decr`, `decrBy` (`i64`), `mget(keys): (string | null)[]`, `mgetBytes(keys): (u8[] | null)[]`,
-    `mset(entries: Map<string, string>)` (or `Map<string, u8[]>`), `keys(pattern): string[]`, `ping(): string`.
-  - Hashes: `hget(key, field): string | null`, `hgetBytes(key, field): u8[] | null`, `hset(key, field, value): i64`,
-    `hmset(key, fields: Map<string, string>): i64`, `hgetall(key): Map<string, string>`,
-    `hgetallBytes(key): Map<string, u8[]>`,
-    `hdel(key, fields): i64`, `hincrBy(key, field, n): i64`, `hlen(key): i64`.
+  - Keys and strings: `get(key): string | null`, `getBytes(key): u8[] | null`, `set(key, value,
+    opts: SetOptions { ex?, px?, nx?, xx? } = {}): bool` (false when `nx`/`xx` prevented it),
+    `del(keys): i64`, `exists(keys): i64`, `expire(key, seconds): bool`, `pexpire(key, ms): bool`,
+    `ttl(key)`, `pttl(key)` (-1 no expiry, -2 missing), `persist(key): bool`, `incr`, `incrBy(key,
+    n)`, `decr`, `decrBy` (`i64`), `mget(keys): (string | null)[]`, `mgetBytes(keys): (u8[] |
+    null)[]`, `mset(entries: Map<string, string>)` (or `Map<string, u8[]>`), `keys(pattern):
+    string[]`, `ping(): string`.
+  - Hashes: `hget(key, field): string | null`, `hgetBytes(key, field): u8[] | null`, `hset(key,
+    field, value): i64`, `hmset(key, fields: Map<string, string>): i64`, `hgetall(key): Map<string,
+    string>`, `hgetallBytes(key): Map<string, u8[]>`, `hdel(key, fields): i64`, `hincrBy(key, field,
+    n): i64`, `hlen(key): i64`.
   - Lists: `lpush(key, values)`, `rpush(key, values)` (new length), `lpop(key)`, `rpop(key)`
     (`string | null`), `lpopBytes(key)`, `rpopBytes(key)` (`u8[] | null`),
     `lrange(key, start, stop): string[]` (negative indexes count from the end),
@@ -126,11 +128,11 @@ U+FFFD). Not available on WebAssembly.
   `reply.velt`, `message.velt`, `errors.velt`, `redis_connect_options.velt`, `set_options.velt`,
   `z_member.velt`: one type each (`src/types.velt` re-exports the last three).
 - `src/resp.velt` and `raw_reply.velt`: the wire protocol; `src/url.velt` and `endpoint.velt`:
-  connection URLs; `src/encoder.velt`: commands with values, text or bytes; `src/args.velt`: `SET`
-  and its options; `src/text.velt`: a string from the server, which may not be UTF-8;
-  `src/connection.velt`: TCP or TLS, the handshake and reconnecting; `src/read_buffer.velt`: what
-  has arrived; `src/multiplex.velt`, `line.velt`, `reader.velt`, `slot.velt`, `waiting.velt`,
-  `outcome.velt`, `failure.velt`: one connection shared by every task.
+  connection URLs; `src/encoder.velt`: commands with values, text or bytes, as a `src/payload.velt`;
+  `src/args.velt`: `SET` and its options; `src/text.velt`: a string from the server, which may not
+  be UTF-8; `src/connection.velt`: TCP or TLS, the handshake and reconnecting;
+  `src/read_buffer.velt`: what has arrived; `src/multiplex.velt`, `line.velt`, `reader.velt`,
+  `slot.velt`, `waiting.velt`, `outcome.velt`, `failure.velt`: one connection shared by every task.
 - `tests/`: `velt test` in this directory. `bytes.test.velt` has the values that are bytes. Most
   need a server: set `VELT_TEST_REDIS_URL` (`redis://host:6379`), and for TLS `VELT_TEST_REDISS_URL`
   and `VELT_TEST_REDISS_CA` (a PEM file); without them those tests do nothing. The repository's

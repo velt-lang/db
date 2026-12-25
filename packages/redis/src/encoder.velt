@@ -4,15 +4,8 @@
 // So an encoder builds a string, and changes to a `u8[]` only when a value that is bytes comes.
 
 import { utf8Encode } from "velt/encoding";
+import { Payload, textPayload } from "./payload";
 import { encodeArg } from "./resp";
-
-/** Encoded commands: text, or bytes once one of their values is. */
-export type Payload = string | u8[];
-
-/** `p` as one type. (Until a command has to wait, its payload keeps its own: a union costs more.) */
-export function payloadOf<P extends Payload>(p: P): Payload {
-  return typeof p === "string" ? p as string : p as u8[];
-}
 
 /** Encodes commands one after another: `command(n)`, then its `n` arguments. */
 export class Encoder {
@@ -68,10 +61,10 @@ export class Encoder {
       this.ended = true;
     }
     if (this.bytes == null) {
-      return this.text.toString();
+      return textPayload(this.text.toString());
     }
     this.moveText(0);
-    return (this.bytes ?? []).slice(0, this.used as i64);
+    return { text: "", bytes: (this.bytes ?? []).slice(0, this.used as i64) };
   }
 
   // Moves the text to the end of the bytes, and makes room for `more` after it. The buffer doubles,

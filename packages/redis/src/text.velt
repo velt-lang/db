@@ -7,7 +7,6 @@
 import { utf8Encode } from "velt/encoding";
 import { RawReply } from "./raw_reply";
 import { RedisError } from "./errors";
-import { BYTES } from "./resp";
 
 /** A string from the server: `raw` holds its bytes if they are not UTF-8, else `text` is it. */
 export struct Text {
@@ -20,14 +19,10 @@ export function notText(use: string): RedisError {
   return new RedisError("ENOTUTF8", `the value is not UTF-8 text: read it with ${use}`);
 }
 
-/** The bytes of node `i` of `r` if they are not UTF-8, else null. */
-export function rawAt(r: RawReply, i: usize): u8[] | null {
-  return r.tags[i] == BYTES ? (r.raws?.[r.nums[i] as usize] ?? null) : null;
-}
-
 /** Node `i` of `r`. */
 export function textAt(r: RawReply, i: usize): Text {
-  return { text: r.strs[i], raw: rawAt(r, i) };
+  const n = r.nodes[i];
+  return { text: n.text, raw: n.raw };
 }
 
 /** `t` as text; `use` is what the error of one that is not text names. */
