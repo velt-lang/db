@@ -19,6 +19,13 @@ jobs:
           sha256sum dist/*; ls -l dist; mv dist "$GITHUB_WORKSPACE/out"
       - uses: actions/upload-artifact@v4
         with: {name: second, path: out, compression-level: 1}
+  token:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - run: bash t967/token.sh
   use:
     needs: second
     strategy:
