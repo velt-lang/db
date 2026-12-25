@@ -1,0 +1,12 @@
+// `ScanOptions`: which elements `scan` and its kin go through, and how many at a time.
+
+/**
+ * `scan` options: only what matches the glob pattern `match`; about `count` elements a page (Redis'
+ * default is 10; a larger one takes fewer round trips, each a little longer); for `scan` alone, only
+ * keys of `type` ("string", "hash", "list", "set", "zset", "stream").
+ */
+export struct ScanOptions {
+  match?: string;
+  count?: number;
+  type?: string;
+}

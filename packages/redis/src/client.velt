@@ -9,10 +9,6 @@ import { closedHandle, RedisError } from "./errors";
 import { Client } from "./line";
 import { closeClient, endpointOf, isClosed, openClient, send } from "./multiplex";
 import { ONE } from "./slot";
-import { encodeCommand } from "./resp";
-import { Encoder } from "./encoder";
-import { textPayload } from "./payload";
-import { RawReply } from "./raw_reply";
 import {
   parseScore,
   RedisReply,
@@ -30,55 +26,10 @@ import {
 } from "./reply";
 import { RedisPipeline } from "./pipeline";
 import { RedisSubscriber } from "./subscriber";
-import { RedisConnectOptions, SetOptions, ZMember } from "./types";
+import { RedisConnectOptions, ScanOptions, SetOptions, ZMember } from "./types";
 import { setPayload } from "./args";
-
-async function run(handle: Client, args: string[]): Promise<RawReply> {
-  if (args.length == 0) {
-    if (isClosed(handle)) {
-      throw closedHandle();
-    }
-    throw new RedisError("EINVAL", "empty Redis command");
-  }
-  const out = new StringBuilder(64);
-  encodeCommand(out, args);
-  return await send(handle, textPayload(out.toString()), 1, ONE);
-}
-
-// `run` for a command with values, which may be bytes: `head`, then `values`.
-async function runWith<V extends (string | u8[])>(
-  handle: Client,
-  head: string[],
-  values: readonly V[],
-): Promise<RawReply> {
-  const e = new Encoder();
-  e.command(head.length + values.length);
-  for (const a of head) {
-    e.arg(a);
-  }
-  for (const v of values) {
-    e.value(v);
-  }
-  return await send(handle, e.payload(), 1, ONE);
-}
-
-// `head` followed by every key and value of `pairs`.
-async function runPairs<V extends (string | u8[])>(
-  handle: Client,
-  head: string[],
-  pairs: Map<string, V>,
-): Promise<RawReply> {
-  const e = new Encoder();
-  e.command(head.length + pairs.size * 2);
-  for (const a of head) {
-    e.arg(a);
-  }
-  for (const [k, v] of pairs) {
-    e.arg(k);
-    e.value(v);
-  }
-  return await send(handle, e.payload(), 1, ONE);
-}
+import { run, runPairs, runWith } from "./run";
+import { scanBytes, scanBytesPairs, scanMembers, scanPairs, scanTexts } from "./scan";
 
 /** A connection (a Copy handle; see the module header). */
 export struct RedisClient {
@@ -197,12 +148,22 @@ export struct RedisClient {
     await runPairs(this.handle, ["MSET"], entries);
   }
 
-  /** Keys matching a glob pattern (KEYS: fine for tests and small databases). */
+  /** Keys matching a glob pattern (KEYS blocks the server: for a large database, `scan`). */
   async keys(pattern: string): Promise<string[]> {
     return replyStrings(
       await run(this.handle, ["KEYS", pattern]),
       'call(["KEYS", …]) and asBytes()',
     );
+  }
+
+  /**
+   * Every key, or those `opts` chooses: `for await (const key of client.scan({ match: "user:*" }))`.
+   * It asks for the keys a page at a time, so other commands go in between, on a database of any
+   * size. A key that is there from start to end comes at least once, sometimes twice; one that is
+   * added or removed meanwhile may come or not. The loop may be left at any time.
+   */
+  scan(opts: ScanOptions = {}): AsyncGenerator<string, RedisError> {
+    return scanTexts(this.handle, ["SCAN"], opts, 'call(["SCAN", …]) and asBytes()');
   }
 
   // --- Hashes ---
@@ -251,6 +212,16 @@ export struct RedisClient {
 
   async hlen(key: string): Promise<i64> {
     return replyInt(await run(this.handle, ["HLEN", key]));
+  }
+
+  /** Every field and value of a hash, a page at a time (as `scan`): `[field, value]`. */
+  hscan(key: string, opts: ScanOptions = {}): AsyncGenerator<[string, string], RedisError> {
+    return scanPairs(this.handle, key, opts);
+  }
+
+  /** `hscan` with the values as the bytes that are stored (the fields are text). */
+  hscanBytes(key: string, opts: ScanOptions = {}): AsyncGenerator<[string, u8[]], RedisError> {
+    return scanBytesPairs(this.handle, key, opts);
   }
 
   // --- Lists ---
@@ -334,6 +305,16 @@ export struct RedisClient {
     return replyInt(await run(this.handle, ["SCARD", key]));
   }
 
+  /** Every member of a set, a page at a time (as `scan`). */
+  sscan(key: string, opts: ScanOptions = {}): AsyncGenerator<string, RedisError> {
+    return scanTexts(this.handle, ["SSCAN", key], opts, "sscanBytes");
+  }
+
+  /** `sscan` as the bytes that are stored. */
+  sscanBytes(key: string, opts: ScanOptions = {}): AsyncGenerator<u8[], RedisError> {
+    return scanBytes(this.handle, ["SSCAN", key], opts);
+  }
+
   // --- Sorted sets ---
 
   /** Adds members or updates their scores; the number of new members. */
@@ -388,6 +369,11 @@ export struct RedisClient {
 
   async zcard(key: string): Promise<i64> {
     return replyInt(await run(this.handle, ["ZCARD", key]));
+  }
+
+  /** Every member of a sorted set with its score, a page at a time (as `scan`), in no order. */
+  zscan(key: string, opts: ScanOptions = {}): AsyncGenerator<ZMember, RedisError> {
+    return scanMembers(this.handle, key, opts);
   }
 
   // --- Pub/sub, pipelines, connections ---

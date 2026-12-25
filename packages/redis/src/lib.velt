@@ -22,4 +22,4 @@ export { RedisMessage } from "./message";
 export { RedisPipeline } from "./pipeline";
 export { RedisReply, RedisReplyKind } from "./reply";
 export { psubscribe, RedisSubscriber, subscribe } from "./subscriber";
-export { RedisConnectOptions, SetOptions, ZMember } from "./types";
+export { RedisConnectOptions, ScanOptions, SetOptions, ZMember } from "./types";
