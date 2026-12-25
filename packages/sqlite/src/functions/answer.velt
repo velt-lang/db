@@ -1,0 +1,102 @@
+// sqlite (internal): `Answer`, where a call of an SQL function puts what it returns, for the
+// generated code (functions/generated.velt) to hand it over by its type.
+
+import { byteLength, Ptr } from "velt/ffi";
+import { SqliteError } from "../errors";
+import {
+  SQLITE_TRANSIENT,
+  sqlite3_context,
+  sqlite3_result_blob64,
+  sqlite3_result_double,
+  sqlite3_result_error,
+  sqlite3_result_error_code,
+  sqlite3_result_int64,
+  sqlite3_result_null,
+  sqlite3_result_text,
+} from "../sqlite3";
+
+/** The result of one call; only good until it returns. */
+export class Answer {
+  call: Ptr<sqlite3_context>;
+
+  constructor(call: Ptr<sqlite3_context>) {
+    this.call = call;
+  }
+
+  int(v: i64): void {
+    // SAFETY: the call is running.
+    unsafe {
+      sqlite3_result_int64(this.call, v);
+    }
+  }
+
+  uint(v: u64): void {
+    if (v <= 9223372036854775807u64) {
+      this.int(v as i64);
+    } else {
+      this.float(v as f64);
+    }
+  }
+
+  float(v: f64): void {
+    // SAFETY: the call is running.
+    unsafe {
+      sqlite3_result_double(this.call, v);
+    }
+  }
+
+  /**
+   * A number of either kind: a whole one is an INTEGER, as when it is bound to a parameter. Which kind
+   * it is only its text says: `as` ends the program when it is the other.
+   */
+  number(v: i64 | f64): void {
+    const text = `${v}`;
+    try {
+      this.int(JSON.parse<i64>(text));
+    } catch {
+      this.float(parseFloat(text));
+    }
+  }
+
+  bool(v: bool): void {
+    this.int(v ? 1 : 0);
+  }
+
+  null(): void {
+    // SAFETY: the call is running.
+    unsafe {
+      sqlite3_result_null(this.call);
+    }
+  }
+
+  text(v: string): void {
+    // SAFETY: the call is running, and SQLITE_TRANSIENT makes SQLite copy the text at once.
+    unsafe {
+      sqlite3_result_text(this.call, v, byteLength(v) as i32, SQLITE_TRANSIENT);
+    }
+  }
+
+  blob(v: u8[]): void {
+    // SAFETY: the call is running, and SQLITE_TRANSIENT makes SQLite copy the bytes at once.
+    unsafe {
+      sqlite3_result_blob64(this.call, v, v.length as u64, SQLITE_TRANSIENT);
+    }
+  }
+
+  /** The call failed. */
+  error(e: SqliteError): void {
+    const message = e.message;
+    // SAFETY: the call is running, and SQLite copies the text.
+    unsafe {
+      sqlite3_result_error(this.call, message, byteLength(message) as i32);
+    }
+  }
+
+  /** The call failed with one of SQLite's own codes. */
+  code(rc: i32): void {
+    // SAFETY: the call is running.
+    unsafe {
+      sqlite3_result_error_code(this.call, rc);
+    }
+  }
+}

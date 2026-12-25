@@ -1,0 +1,263 @@
+// `Database.backup`: what the copy holds, what other tasks may do meanwhile, and what a backup that
+// fails leaves behind.
+import { BackupOptions, Database, open, SqliteError } from "../src/lib";
+import { existsSync, mkdirSync, readFileSync, removeSync, writeFileSync } from "velt/fs";
+import { tmpdir } from "velt/os";
+import { uuidv4 } from "velt/random/uuid";
+
+struct Count {
+  n: i64;
+  total: i64;
+}
+
+// A folder of its own for each test, removed at its end.
+function folder(): string {
+  const path = `${tmpdir()}/velt-sqlite-backup-${uuidv4()}`;
+  mkdirSync(path);
+  return path;
+}
+
+// 2,000 rows of about 500 bytes: some 270 pages.
+function fill(db: Database) {
+  db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, pad TEXT NOT NULL)");
+  db.exec(`WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < 2000)
+    INSERT INTO t SELECT i, 1, printf('%0500d', i) FROM i`);
+}
+
+function counted(db: Database): Count {
+  const c: Count | null = db.prepare("SELECT count(*) AS n, sum(n) AS total FROM t").get();
+  return c ?? { n: 0, total: 0 };
+}
+
+// What the copy at `path` holds, which must be a sound database.
+function stored(path: string): Count {
+  const db = open(path, { readonly: true });
+  assertEq(db.pragma("integrity_check"), "ok");
+  const c = counted(db);
+  db.close();
+  return c;
+}
+
+function codeOf(db: Database, path: string, opts: BackupOptions = {}): string {
+  try {
+    db.backup(path, opts);
+  } catch (e) {
+    return e.code;
+  }
+  return "no error";
+}
+
+export function test_a_file_a_memory_database_and_all_at_once() {
+  const dir = folder();
+  const memory = open(":memory:");
+  fill(memory);
+  memory.backup(`${dir}/memory.db`);
+  assertEq(stored(`${dir}/memory.db`), { n: 2000, total: 2000 });
+
+  const file = open(`${dir}/file.db`, { wal: true });
+  fill(file);
+  file.backup(`${dir}/copy.db`, { pages: 0 });
+  assertEq(stored(`${dir}/copy.db`), { n: 2000, total: 2000 });
+
+  // The same file again: what was in it is replaced.
+  file.exec("DELETE FROM t WHERE id > 10");
+  file.backup(`${dir}/copy.db`);
+  assertEq(stored(`${dir}/copy.db`), { n: 10, total: 10 });
+
+  const empty = open(":memory:");
+  empty.backup(`${dir}/empty.db`);
+  const copy = open(`${dir}/empty.db`);
+  assertEq(copy.pragma("integrity_check"), "ok");
+  for (const db of [memory, file, empty, copy]) {
+    db.close();
+  }
+  removeSync(dir, { recursive: true });
+}
+
+export function test_progress_and_writes_in_the_middle() {
+  const dir = folder();
+  const db = open(":memory:");
+  fill(db);
+  const seen: i64[] = [];
+  const totals: i64[] = [];
+  db.backup(`${dir}/copy.db`, {
+    pages: 50,
+    progress: (copied, total) => {
+      seen.push(copied);
+      totals.push(total);
+      if (seen.length == 3) {
+        // Pages copied already, and ones still to come.
+        db.exec("UPDATE t SET n = 2");
+      }
+    },
+  });
+  assertEq(seen.slice(0, 3), [50, 100, 150]);
+  assert(seen.length > 4, "a call for each step");
+  assertEq(seen[seen.length - 1], totals[totals.length - 1]);
+  // The new values take more room, so there are more pages than at the start.
+  assertEq(`${totals[totals.length - 1]}`, db.pragma("page_count"));
+  assertEq(stored(`${dir}/copy.db`), { n: 2000, total: 4000 });
+  db.close();
+  removeSync(dir, { recursive: true });
+}
+
+export function test_a_write_of_another_connection() {
+  const dir = folder();
+  const db = open(`${dir}/file.db`, { wal: true });
+  fill(db);
+  const other = open(`${dir}/file.db`);
+  let steps = 0;
+  let again = false;
+  let before: i64 = 0;
+  db.backup(`${dir}/copy.db`, {
+    pages: 50,
+    progress: (copied, total) => {
+      steps++;
+      again = again || copied < before;
+      before = copied;
+      if (steps == 3) {
+        other.exec("UPDATE t SET n = 3");
+      }
+    },
+  });
+  assert(again, "it starts over");
+  assertEq(stored(`${dir}/copy.db`), { n: 2000, total: 6000 });
+  other.close();
+  db.close();
+  removeSync(dir, { recursive: true });
+}
+
+export function test_a_lock_is_waited_for_and_then_an_error() {
+  const dir = folder();
+  const db = open(":memory:", { timeout: 50 });
+  fill(db);
+  // The connection's own transaction, once it has written; one that only read is no hindrance.
+  db.exec("BEGIN");
+  assertEq(counted(db).n, 2000);
+  assertEq(codeOf(db, `${dir}/copy.db`), "no error");
+  db.exec("UPDATE t SET n = 5 WHERE id = 1");
+  const start = performance.now();
+  assertEq(codeOf(db, `${dir}/copy.db`), "SQLITE_BUSY");
+  assert(performance.now() - start >= 50, "it waited");
+  assertEq(codeOf(db, `${dir}/new.db`), "SQLITE_BUSY");
+  assert(!existsSync(`${dir}/new.db`), "nothing is left of a new file");
+  db.exec("ROLLBACK");
+  // Someone uses the file.
+  const user = open(`${dir}/copy.db`);
+  user.exec("BEGIN IMMEDIATE");
+  assertEq(codeOf(db, `${dir}/copy.db`), "SQLITE_BUSY");
+  user.exec("ROLLBACK");
+  assertEq(counted(user), { n: 2000, total: 2000 });
+  user.close();
+  assertEq(codeOf(db, `${dir}/copy.db`), "no error");
+  db.close();
+  removeSync(dir, { recursive: true });
+}
+
+export function test_places_that_are_no_database() {
+  const dir = folder();
+  const db = open(":memory:");
+  fill(db);
+  const text = "Not a database, and long enough that nobody could take it for an empty one. ".repeat(
+    20,
+  );
+  writeFileSync(`${dir}/notes.txt`, text);
+  assertEq(codeOf(db, `${dir}/notes.txt`), "SQLITE_NOTADB");
+  assertEq(readFileSync(`${dir}/notes.txt`), text);
+  assert(codeOf(db, dir).startsWith("SQLITE_CANTOPEN"), "a folder");
+  assertEq(codeOf(db, `${dir}/none/copy.db`), "SQLITE_CANTOPEN");
+  assertEq(codeOf(db, "a\0b"), "SQLITE_MISMATCH");
+  db.close();
+  removeSync(dir, { recursive: true });
+}
+
+// Pointless, but the data survives it: either the file is locked, or it gets its own pages again.
+export function test_the_database_s_own_file() {
+  const dir = folder();
+  for (const wal of [false, true]) {
+    const path = `${dir}/${wal}.db`;
+    const db = open(path, { wal: wal, timeout: 50 });
+    fill(db);
+    assertEq(codeOf(db, path), wal ? "no error" : "SQLITE_BUSY");
+    assertEq(counted(db), { n: 2000, total: 2000 });
+    db.close();
+    assertEq(stored(path), { n: 2000, total: 2000 });
+  }
+  removeSync(dir, { recursive: true });
+}
+
+export function test_a_database_that_is_closed() {
+  const dir = folder();
+  const db = open(":memory:");
+  fill(db);
+  // In the middle, as another task may.
+  const closing: BackupOptions = {
+    pages: 50,
+    progress: (copied, total) => {
+      db.close();
+    },
+  };
+  assertEq(codeOf(db, `${dir}/copy.db`, closing), "SQLITE_MISUSE");
+  assert(!existsSync(`${dir}/copy.db`), "nothing is left of the file");
+  assertEq(codeOf(db, `${dir}/copy.db`), "SQLITE_MISUSE");
+  removeSync(dir, { recursive: true });
+}
+
+export function test_a_failure_rolls_the_transaction_back() {
+  const db = open(":memory:");
+  fill(db);
+  let code = "";
+  try {
+    db.transaction(() => {
+      const added = db.prepare("INSERT INTO t (n, pad) VALUES (1, '')").run();
+      codeOf(db, "a\0b");
+      return added.changes;
+    });
+  } catch (e) {
+    code = e.code;
+  }
+  assertEq(code, "SQLITE_MISMATCH");
+  assertEq(counted(db).n, 2000);
+  db.close();
+}
+
+export async function test_other_tasks_go_on_meanwhile() {
+  const dir = folder();
+  const db = open(`${dir}/file.db`, { wal: true });
+  fill(db);
+  const writers: Promise<i64, SqliteError>[] = [];
+  for (let w = 0; w < 4; w++) {
+    writers.push(
+      spawn(async () => {
+        const add = db.prepare("UPDATE t SET n = n + 1 WHERE id = ?");
+        let done: i64 = 0;
+        for (let i: i64 = 1; i <= 500; i++) {
+          done += add.runWith([i]).changes;
+        }
+        return done;
+      }),
+    );
+  }
+  const copies: Promise<string, SqliteError>[] = [];
+  for (let c = 0; c < 3; c++) {
+    const path = `${dir}/copy${c}.db`;
+    copies.push(
+      spawn(async () => {
+        db.backup(path, { pages: 20 });
+        return path;
+      }),
+    );
+  }
+  let written: i64 = 0;
+  for (const w of writers) {
+    written += await w;
+  }
+  assertEq(written, 2000);
+  for (const c of copies) {
+    const found = stored(await c);
+    assertEq(found.n, 2000);
+    assert(found.total >= 2000 && found.total <= 4000, `${found.total}`);
+  }
+  db.close();
+  removeSync(dir, { recursive: true });
+}

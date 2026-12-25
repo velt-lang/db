@@ -1,0 +1,25 @@
+// postgres (internal): `Backoff`, how long a listener waits between attempts to reach a server that
+// is gone.
+
+// How long the attempts go on.
+const WINDOW_MS: f64 = 10000;
+
+// The first wait, doubled each time up to `MAX_WAIT_MS`.
+const FIRST_WAIT_MS: i64 = 50;
+const MAX_WAIT_MS: i64 = 2000;
+
+/** The waits between attempts to connect again, starting now. */
+export class Backoff {
+  private start: f64 = performance.now();
+  private wait: i64 = FIRST_WAIT_MS;
+
+  /** How long to wait before the next attempt, in milliseconds; null when it is time to give up. */
+  next(): i64 | null {
+    const ms = this.wait;
+    if (performance.now() - this.start + (ms as f64) >= WINDOW_MS) {
+      return null;
+    }
+    this.wait = ms * 2 > MAX_WAIT_MS ? MAX_WAIT_MS : ms * 2;
+    return ms;
+  }
+}

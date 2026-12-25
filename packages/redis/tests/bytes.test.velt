@@ -1,0 +1,427 @@
+// Values that are bytes, against a real server ($VELT_TEST_REDIS_URL; every test that needs it
+// returns at once without it): each command that takes or returns them, and what reading bytes as
+// text does.
+import { connect, psubscribe, RedisClient, RedisError, RedisMessage, subscribe } from "../src/lib";
+import { redisUrl, freshPrefix, cleanup } from "./support/redis";
+import { utf8Encode } from "velt/encoding";
+import { listen } from "velt/net";
+import { channel } from "velt/sync";
+import { timeout, TimeoutError } from "velt/task";
+
+// Every byte there is: no part of it survives a trip through text.
+function allBytes(): u8[] {
+  const out: u8[] = [];
+  for (let i: i64 = 0; i < 256; i++) {
+    out.push(i as u8);
+  }
+  return out;
+}
+
+// What reading as text failed with, or what it read.
+async function outcome(p: Promise<string | null, RedisError>): Promise<string> {
+  try {
+    return (await p) ?? "null";
+  } catch (e) {
+    return `${e.code}: ${e.message}`;
+  }
+}
+
+async function counted(p: Promise<string[], RedisError>): Promise<string | null> {
+  return `${(await p).length}`;
+}
+
+async function sized(p: Promise<Map<string, string>, RedisError>): Promise<string | null> {
+  return `${(await p).size}`;
+}
+
+function notText(use: string): string {
+  return `ENOTUTF8: the value is not UTF-8 text: read it with ${use}`;
+}
+
+export async function test_strings() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const all = allBytes();
+  assertEq(await c.set(`${p}a`, all), true);
+  assertEq(await c.getBytes(`${p}a`), all);
+  assertEq((await c.call(["STRLEN", `${p}a`])).int, 256);
+  assertEq(await c.set(`${p}a`, [1u8], { nx: true }), false);
+  assertEq(await c.set(`${p}short`, [255u8], { ex: 100 }), true);
+  assert(await c.ttl(`${p}short`) > 0, "the options come after the bytes");
+  assertEq(await c.getBytes(`${p}missing`), null);
+  const empty: u8[] = [];
+  await c.set(`${p}empty`, empty);
+  assertEq(await c.getBytes(`${p}empty`), empty);
+  assertEq(await c.get(`${p}empty`), "");
+
+  // Text is stored as its UTF-8, whichever way it is read or written.
+  await c.set(`${p}text`, "é");
+  assertEq(await c.getBytes(`${p}text`), [0xc3, 0xa9]);
+  await c.set(`${p}text`, [0xc3u8, 0xa9u8]);
+  assertEq(await c.get(`${p}text`), "é");
+
+  const entries = new Map<string, u8[]>();
+  entries.set(`${p}m1`, all);
+  entries.set(`${p}m2`, [0u8]);
+  await c.mset(entries);
+  assertEq(await c.mgetBytes([`${p}m1`, `${p}missing`, `${p}m2`]), [all, null, [0]]);
+
+  assertEq(await cleanup(c, p), 6);
+  c.close();
+}
+
+export async function test_structures() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const all = allBytes();
+  assertEq(await c.hset(`${p}h`, "f", all), 1);
+  const fields = new Map<string, u8[]>();
+  fields.set("g", [254u8]);
+  assertEq(await c.hmset(`${p}h`, fields), 1);
+  assertEq(await c.hgetBytes(`${p}h`, "f"), all);
+  assertEq(await c.hgetBytes(`${p}h`, "none"), null);
+  const h = await c.hgetallBytes(`${p}h`);
+  assertEq(h.size, 2);
+  assertEq(h.get("f"), all);
+  assertEq(h.get("g"), [254]);
+
+  assertEq(await c.rpush(`${p}l`, [all, [200u8]]), 2);
+  assertEq(await c.lpush(`${p}l`, [[201u8]]), 3);
+  assertEq(await c.lrangeBytes(`${p}l`, 0, -1), [[201], all, [200]]);
+  assertEq(await c.lpopBytes(`${p}l`), [201]);
+  assertEq(await c.rpopBytes(`${p}l`), [200]);
+  assertEq(await c.rpopBytes(`${p}none`), null);
+
+  assertEq(await c.sadd(`${p}s`, [all, all]), 1);
+  assertEq(await c.sismember(`${p}s`, all), true);
+  assertEq(await c.sismember(`${p}s`, [1u8]), false);
+  assertEq(await c.smembersBytes(`${p}s`), [all]);
+  assertEq(await c.srem(`${p}s`, [all]), 1);
+
+  assertEq(await cleanup(c, p), 2);
+  c.close();
+}
+
+export async function test_call_and_pipelines() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const all = allBytes();
+  // Bytes anywhere among the arguments, also in a key.
+  const key: u8[] = [255, 0, 1];
+  const set: (string | u8[])[] = ["SET", key, all];
+  assertEq((await c.call(set)).asString(), "OK");
+  const get: (string | u8[])[] = ["GETDEL", key];
+  const got = await c.call(get);
+  assertEq(got.kind, "string");
+  assertEq(got.asBytes(), all);
+  assertEq(got.asInt(), null);
+  assertEq((await c.call(["ECHO", "hé"])).asBytes(), [104, 0xc3, 0xa9]);
+  assertEq((await c.call(["PING"])).asBytes(), [80, 79, 78, 71]);
+  assertEq((await c.call(["EXISTS", `${p}none`])).asBytes(), null);
+
+  const pl = c.pipeline();
+  pl.set(`${p}a`, all);
+  pl.get(`${p}a`);
+  pl.set(`${p}b`, "text");
+  pl.hset(`${p}h`, "f", [255u8]);
+  pl.rpush(`${p}l`, [[1u8], [255u8]]);
+  pl.lpush(`${p}l`, [[254u8]]);
+  pl.sadd(`${p}s`, [[253u8]]);
+  pl.publish(`${p}nobody-listens`, all);
+  pl.call(["LRANGE", `${p}l`, "0", "-1"]);
+  pl.get(`${p}b`);
+  for (let run = 0; run < 2; run++) {
+    const r = await pl.exec();
+    assertEq(r.length, 10);
+    assertEq(r[1].asBytes(), all);
+    assertEq(r[8].items[0].asBytes(), [254]);
+    assertEq(r[8].items[r[8].items.length - 1].asBytes(), [255]);
+    assertEq(r[9].asString(), "text");
+  }
+
+  // A transaction, twice: its `EXEC` is not among the queued commands.
+  const tx = c.multi();
+  tx.set(`${p}a`, [128u8]);
+  tx.get(`${p}a`);
+  assertEq((await tx.exec())[1].asBytes(), [128]);
+  tx.incr(`${p}n`);
+  assertEq((await tx.exec())[2].int, 1);
+
+  assertEq(await cleanup(c, p), 6);
+  c.close();
+}
+
+// Text calls refuse what is not text and name the call that reads it; the connection stays usable.
+export async function test_bytes_read_as_text_fail() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const bad: u8[] = [104, 105, 255];
+  await c.set(`${p}a`, bad);
+  await c.set(`${p}b`, "fine");
+  await c.hset(`${p}h`, "f", bad);
+  await c.rpush(`${p}l`, [bad, bad, bad]);
+  await c.sadd(`${p}s`, [bad]);
+  assertEq(await outcome(c.get(`${p}a`)), notText("getBytes"));
+  assertEq(await outcome(counted(c.lrange(`${p}l`, 0, -1))), notText("lrangeBytes"));
+  assertEq(await outcome(c.hget(`${p}h`, "f")), notText("hgetBytes"));
+  assertEq(await outcome(sized(c.hgetall(`${p}h`))), notText("hgetallBytes"));
+  assertEq(await outcome(counted(c.smembers(`${p}s`))), notText("smembersBytes"));
+  const off = " (this one is off the list now)";
+  assertEq(await outcome(c.lpop(`${p}l`)), notText(`lpopBytes${off}`));
+  assertEq(await outcome(c.rpop(`${p}l`)), notText(`rpopBytes${off}`));
+  let mget = "no error";
+  try {
+    await c.mget([`${p}b`, `${p}a`]);
+  } catch (e) {
+    mget = `${e.code}: ${e.message}`;
+  }
+  assertEq(mget, notText("mgetBytes"));
+
+  // A hash field and a key that are not text.
+  const field: (string | u8[])[] = ["HSET", `${p}h2`, bad, "v"];
+  await c.call(field);
+  let fields = "no error";
+  try {
+    await c.hgetallBytes(`${p}h2`);
+  } catch (e) {
+    fields = `${e.code}: ${e.message}`;
+  }
+  assertEq(fields, notText('call(["HGETALL", …]) and asBytes()'));
+  const key: u8[] = Buffer.from(`${p}k`).concat([255u8]);
+  await c.set(`${p}k`, "v");
+  const rename: (string | u8[])[] = ["RENAME", `${p}k`, key];
+  await c.call(rename);
+  assertEq(await outcome(counted(c.keys(`${p}k*`))), notText('call(["KEYS", …]) and asBytes()'));
+  const del: (string | u8[])[] = ["DEL", key];
+  assertEq((await c.call(del)).int, 1);
+
+  // A reply that holds them: only reading the value as text fails.
+  const reply = await c.call(["MGET", `${p}b`, `${p}a`]);
+  assertEq(reply.items[0].asString(), "fine");
+  assertEq(reply.items[1].asBytes(), bad);
+  let failed = 0;
+  try {
+    reply.items[1].asString();
+  } catch (e) {
+    assertEq(`${e.code}: ${e.message}`, notText("asBytes()"));
+    failed++;
+  }
+  try {
+    reply.asStrings();
+  } catch (e) {
+    assertEq(e.code, "ENOTUTF8");
+    failed++;
+  }
+  assertEq(failed, 2);
+
+  assertEq(await c.ping(), "PONG");
+  assertEq(await cleanup(c, p), 6);
+  c.close();
+}
+
+function received(m: RedisMessage | null): RedisMessage {
+  return m ?? panic("a message");
+}
+
+export async function test_messages() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const all = allBytes();
+  const sub = await subscribe(c, [`${p}a`]);
+  assertEq(await c.publish(`${p}a`, all), 1);
+  await c.publish(`${p}a`, "text");
+  const first = received(await sub.next());
+  assertEq(first.messageBytes(), all);
+  assertEq(first.channel, `${p}a`);
+  let code = "no error";
+  try {
+    first.message;
+  } catch (e) {
+    code = `${e.code}: ${e.message}`;
+  }
+  assertEq(code, notText("messageBytes()"));
+  // The subscriber goes on.
+  const second = received(await sub.next());
+  assertEq(second.message, "text");
+  assertEq(second.messageBytes(), [116, 101, 120, 116]);
+  assertEq(
+    JSON.stringify(second),
+    `{"channel":"${p}a","message":"text","pattern":null,"afterGap":false}`,
+  );
+  sub.close();
+
+  // A channel whose name is not text, which a pattern matches.
+  const patterns = await psubscribe(c, [`${p}b*`]);
+  const channel = Buffer.from(`${p}b`).concat([255u8]);
+  const publish: (string | u8[])[] = ["PUBLISH", channel, "hi"];
+  assertEq((await c.call(publish)).int, 1);
+  const m = received(await patterns.next());
+  assertEq(m.channelBytes(), channel);
+  assertEq(m.pattern, `${p}b*`);
+  let name = "no error";
+  try {
+    name = m.channel;
+  } catch (e) {
+    name = e.code.clone();
+  }
+  assertEq(name, "ENOTUTF8");
+  patterns.close();
+  c.close();
+}
+
+// Values larger than the buffers, both ways, in one command among others.
+export async function test_a_large_value() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const big: u8[] = Buffer.alloc(1500000);
+  for (let i: usize = 0; i < big.length; i++) {
+    big[i] = ((i * 31) % 251) as u8;
+  }
+  big[700000] = 255;
+  const [, before, after] = await Promise.all([
+    settled(c.set(`${p}big`, big)),
+    settled(c.set(`${p}x`, "1")),
+    settled(c.set(`${p}y`, [200u8])),
+  ]);
+  assert(before && after, "set");
+  const back = await c.getBytes(`${p}big`) ?? [];
+  // Not `assertEq`, which would print all of it.
+  assert(same(back, big), "came back as it went");
+  assertEq(await c.getBytes(`${p}y`), [200]);
+  assertEq(await cleanup(c, p), 3);
+  c.close();
+}
+
+function same(a: u8[], b: u8[]): bool {
+  if (a.length != b.length) {
+    return false;
+  }
+  for (let i: usize = 0; i < a.length; i++) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function settled(p: Promise<bool, RedisError>): Promise<bool> {
+  return await p;
+}
+
+// Tasks that use text and bytes on one connection each get their own replies.
+async function ownValues(c: RedisClient, prefix: string, task: i64): Promise<i64> {
+  let right: i64 = 0;
+  const key = `${prefix}${task}`;
+  for (let i: i64 = 0; i < 40; i++) {
+    const bytes: u8[] = [255, task as u8, i as u8];
+    if (task % 2 == 0) {
+      await c.set(key, bytes);
+      right += same(await c.getBytes(key) ?? [], bytes) ? 1 : 0;
+    } else {
+      await c.set(key, `${task}-${i}`);
+      right += (await c.get(key)) == `${task}-${i}` ? 1 : 0;
+    }
+  }
+  return right;
+}
+
+export async function test_many_tasks_with_text_and_bytes() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const c = await connect(url);
+  const prefix = freshPrefix();
+  const tasks: Promise<i64, RedisError>[] = [];
+  for (let t: i64 = 0; t < 100; t++) {
+    tasks.push(spawn(ownValues(c, prefix, t)));
+  }
+  for (const right of await Promise.all(tasks)) {
+    assertEq(right, 40);
+  }
+  await cleanup(c, prefix);
+  c.close();
+}
+
+// A command with bytes that finds the connection lost goes out unchanged on the next one. Needs no
+// Redis.
+export async function test_bytes_wait_for_the_next_connection() {
+  const l = await listen("127.0.0.1:0");
+  const heard = channel<u8[]>(1);
+  spawn(async () => {
+    const first = await l.accept();
+    await first.readString();
+    first.close();
+    const second = await l.accept();
+    l.close();
+    heard.trySend(await second.read());
+    await second.write("+OK\r\n");
+    while ((await second.read()).length > 0) {}
+    second.close();
+  });
+  const c = await connect(`redis://127.0.0.1:${l.port}`);
+  let lost = "no error";
+  try {
+    await c.set("a", [255u8]);
+  } catch (e) {
+    lost = e.code.clone();
+  }
+  assertEq(lost, "ECONNRESET");
+  assertEq(await c.set("b", [254u8, 0u8]), true);
+  const want = utf8Encode("*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$2\r\n").concat([254, 0, 13, 10]);
+  assertEq(await heard.receive(), want);
+  c.close();
+}
+
+// A task that gives up leaves its reply to nobody: the next command still gets its own. Needs no
+// Redis.
+export async function test_giving_up_on_bytes_keeps_the_replies_in_order() {
+  const l = await listen("127.0.0.1:0");
+  const release = channel<bool>(1);
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    await s.read();
+    await release.receive();
+    await s.writeBytes(utf8Encode("$1\r\n").concat([255, 13, 10]));
+    await s.writeBytes(utf8Encode("$1\r\n").concat([254, 13, 10]));
+    while ((await s.read()).length > 0) {}
+    s.close();
+  });
+  const c = await connect(`redis://127.0.0.1:${l.port}`);
+  let gaveUp = false;
+  try {
+    await timeout(c.getBytes("a"), 20);
+  } catch (e) {
+    gaveUp = e instanceof TimeoutError;
+  }
+  assert(gaveUp, "it gave up");
+  const next = c.getBytes("b");
+  release.trySend(true);
+  assertEq(await next, [254]);
+  c.close();
+}

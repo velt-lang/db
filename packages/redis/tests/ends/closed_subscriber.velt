@@ -1,0 +1,43 @@
+// A program that closes its subscribers ends: one that reads its connection, and one that lost it
+// and is about to open another. Against a fake server of its own, which stops listening after the
+// second connection and is done when its peers leave.
+import { subscribe } from "../../src/lib";
+import { listen, TcpListener, TcpStream } from "velt/net";
+
+const CONFIRMED: string = "*3\r\n$9\r\nsubscribe\r\n$1\r\na\r\n:1\r\n";
+
+async function serve(l: TcpListener) {
+  const dropped = await l.accept();
+  await dropped.read();
+  await dropped.write(CONFIRMED);
+  const kept = await l.accept();
+  l.close();
+  await kept.read();
+  await kept.write(CONFIRMED);
+  dropped.close();
+  await drain(kept);
+}
+
+async function drain(s: TcpStream) {
+  try {
+    while ((await s.read()).length > 0) {}
+  } catch (e) {
+    // `close()` may reset the connection: the subscriber left all the same.
+  }
+  s.close();
+}
+
+async function main() {
+  const l = await listen("127.0.0.1:0");
+  const url = `redis://127.0.0.1:${l.port}`;
+  spawn(serve(l));
+  const lost = await subscribe(url, ["a"]);
+  const kept = await subscribe(url, ["a"]);
+  try {
+    // Fails once the connection is gone, if it went out before that; else it waits.
+    await Promise.race([lost.subscribe(["b"]), sleep(500)]);
+  } catch (e) {}
+  lost.close();
+  kept.close();
+  console.log("closed");
+}

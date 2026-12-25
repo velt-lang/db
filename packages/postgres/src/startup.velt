@@ -7,6 +7,7 @@ import { PgStream } from "./transport";
 import { channel } from "velt/sync";
 import {
   AUTHENTICATION,
+  BACKEND_KEY_DATA,
   ERROR_RESPONSE,
   errorFields,
   frameSize,
@@ -16,7 +17,15 @@ import {
 } from "./backend";
 import { PgConfig } from "./config";
 import { errorOf, PgError } from "./errors";
-import { authentication, connectionClosed, Failure, failure, invalid, protocol } from "./failure";
+import {
+  authentication,
+  connectionClosed,
+  Failure,
+  failure,
+  invalid,
+  protocol,
+  tooLarge,
+} from "./failure";
 import { Out, passwordMessage, saslInitial, saslResponse, startup } from "./frontend";
 import { Input } from "./input";
 import { Conn, Line } from "./line";
@@ -53,6 +62,11 @@ function startupPairs(c: PgConfig): string[] {
     pairs.push("application_name");
     pairs.push(app);
   }
+  const limit = c.statementTimeoutMs;
+  if (limit != null) {
+    pairs.push("statement_timeout");
+    pairs.push(`${limit}`);
+  }
   const options = c.options;
   if (options != null) {
     pairs.push("options");
@@ -73,6 +87,9 @@ async function nextMessage(input: Input, deadline: f64): Promise<i64> throws PgE
       const at = buf.pos;
       buf.pos = at + size;
       return at;
+    }
+    if (buf.end - buf.pos > buf.cap) {
+      throw errorOf(tooLarge(buf.cap));
     }
     buf.makeRoom();
     const s = input.stream;
@@ -132,7 +149,7 @@ async function scram(c: PgConfig, input: Input, at: i64, deadline: f64) {
   await send(input.stream, o);
 
   const challenge = await saslStep(input, deadline, AUTH_SASL_CONTINUE);
-  const reply = s.final(challenge);
+  const reply = await s.final(challenge, deadline);
   if (s.problem.length > 0) {
     throw errorOf(authentication(s.problem));
   }
@@ -165,8 +182,10 @@ async function saslStep(input: Input, deadline: f64, want: i64): Promise<string>
   }
 }
 
-// Answers what the server asks, until `ReadyForQuery`.
-async function authenticate(c: PgConfig, input: Input, deadline: f64) {
+// Answers what the server asks, until `ReadyForQuery`; the body of `BackendKeyData`, null if the server
+// (or a proxy before it) sent none.
+async function authenticate(c: PgConfig, input: Input, deadline: f64): Promise<u8[] | null> {
+  let key: u8[] | null = null;
   while (true) {
     const at = await nextMessage(input, deadline);
     const b = input.buffer.bytes;
@@ -176,13 +195,17 @@ async function authenticate(c: PgConfig, input: Input, deadline: f64) {
       if (size == 6) {
         input.status = b[at + 5];
       }
-      return;
+      return key;
     }
     if (tag == ERROR_RESPONSE) {
       throw errorOf(errorFields(b, at + 5, at + size));
     }
+    if (tag == BACKEND_KEY_DATA) {
+      key = b.slice(at + 5, at + size);
+      continue;
+    }
     if (tag != AUTHENTICATION) {
-      // Parameters, the key for cancelling, notices.
+      // Parameters, notices.
       continue;
     }
     if (size < 9) {
@@ -228,12 +251,13 @@ async function attempt(
 ): Promise<Conn> throws PgError {
   const deadline = performance.now() + (c.startupTimeoutMs as f64);
   const stream = await socket(c, address, host, deadline);
-  const input = new Input(stream, none);
+  const input = new Input(stream, none, c.maxReplySize);
+  let key: u8[] | null = null;
   try {
     const o = new Out(256);
     startup(o, startupPairs(c));
     await send(stream, o);
-    await authenticate(c, input, deadline);
+    key = await authenticate(c, input, deadline);
   } catch (e) {
     stream.abort();
     stream.close();
@@ -242,6 +266,9 @@ async function attempt(
   const home = channel<Input>(1);
   const line = new Line(stream, home, none);
   line.status = input.status;
+  if (key != null) {
+    line.cancelKey = { config: c, address: address, host: host, bytes: key };
+  }
   const conn: Conn = shared(new Mutex<Line>(line));
   input.conn = conn;
   input.parked = true;

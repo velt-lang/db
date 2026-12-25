@@ -1,0 +1,202 @@
+// Typed commands beyond the first ones, against a real server ($VELT_TEST_REDIS_URL; every test
+// returns at once without it).
+import { connect, RedisError, RedisReply, ZMember } from "../src/lib";
+import { redisUrl, freshPrefix, cleanup } from "./support/redis";
+
+async function codeOf(p: Promise<void, RedisError>): Promise<string> {
+  try {
+    await p;
+    return "ok";
+  } catch (e) {
+    return e.code;
+  }
+}
+
+export async function test_getdel_getex_and_the_options_of_set() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const k = `${p}k`;
+  await c.set(k, "v");
+  assertEq(await c.getex(k), "v");
+  assertEq(await c.ttl(k), -1);
+  assertEq(await c.getex(k, { ex: 100 }), "v");
+  assert(await c.ttl(k) > 90, "a new expiry in seconds");
+  assertEq(await c.getexBytes(k, { px: 500000 }), [118]);
+  assert(await c.pttl(k) > 400000, "a new expiry in milliseconds");
+  assertEq(await c.getex(k, { persist: true }), "v");
+  assertEq(await c.ttl(k), -1);
+  assertEq(await c.getex(`${p}none`, { ex: 1 }), null);
+
+  assertEq(await c.getdel(k), "v");
+  assertEq(await c.getdel(k), null);
+  await c.set(k, [255u8]);
+  assertEq(await c.getdelBytes(k), [255]);
+
+  const now = Date.now();
+  await c.set(k, "v", { exat: Math.floor(now / 1000) + 100 });
+  const ttl = await c.ttl(k);
+  assert(ttl > 80 && ttl <= 100, `exat: ${ttl}`);
+  await c.set(k, "w", { keepttl: true });
+  assert(await c.ttl(k) > 80, "keepttl");
+  await c.set(k, "x", { pxat: now + 500000, xx: true });
+  assert(await c.pttl(k) > 400000, "pxat");
+  await c.set(k, "y");
+  assertEq(await c.ttl(k), -1);
+  assertEq(await cleanup(c, p), 1);
+  c.close();
+}
+
+export async function test_keys_types_and_names() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  await c.set(`${p}a`, "1");
+  await c.rpush(`${p}l`, ["x"]);
+  assertEq(await c.type(`${p}a`), "string");
+  assertEq(await c.type(`${p}l`), "list");
+  assertEq(await c.type(`${p}none`), "none");
+
+  const now = Date.now() as i64;
+  assertEq(await c.expireat(`${p}a`, now / 1000 + 100), true);
+  assert(await c.ttl(`${p}a`) > 80, "expireat");
+  assertEq(await c.pexpireat(`${p}a`, now + 500000), true);
+  assert(await c.pttl(`${p}a`) > 400000, "pexpireat");
+  assertEq(await c.expireat(`${p}none`, now), false);
+  assertEq(await c.pexpireat(`${p}none`, now), false);
+
+  await c.rename(`${p}a`, `${p}b`);
+  assertEq(await c.get(`${p}b`), "1");
+  assertEq(await c.exists([`${p}a`]), 0);
+  assertEq(await codeOf(c.rename(`${p}a`, `${p}c`)), "ERR");
+  assertEq(await c.renamenx(`${p}b`, `${p}l`), false);
+  assertEq(await c.renamenx(`${p}b`, `${p}c`), true);
+  assertEq(await c.get(`${p}c`), "1");
+  assertEq(await cleanup(c, p), 2);
+  c.close();
+}
+
+export async function test_hashes_and_lists() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  await c.hset(`${p}h`, "a", "1");
+  await c.hset(`${p}h`, "b", [255u8]);
+  assertEq(await c.hmget(`${p}h`, ["a", "none"]), ["1", null]);
+  assertEq(await c.hmgetBytes(`${p}h`, ["a", "none", "b"]), [[49], null, [255]]);
+  assertEq(await c.hmget(`${p}none`, ["a"]), [null]);
+  assertEq(await c.hexists(`${p}h`, "a"), true);
+  assertEq(await c.hexists(`${p}h`, "none"), false);
+
+  await c.rpush(`${p}l`, ["1", "2", "3", "4"]);
+  await c.ltrim(`${p}l`, 1, -2);
+  assertEq(await c.lrange(`${p}l`, 0, -1), ["2", "3"]);
+  assertEq(await cleanup(c, p), 2);
+  c.close();
+}
+
+function shown(ms: ZMember[]): string {
+  return ms.map((m) => `${m.member}=${m.score}`).join(" ");
+}
+
+export async function test_sorted_sets_by_score_and_rank() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const z = `${p}z`;
+  await c.zadd(z, [
+    { member: "a", score: 1 },
+    { member: "b", score: 2.5 },
+    { member: "c", score: 5 },
+    { member: "d", score: 1.0 / 0.0 },
+  ]);
+  assertEq(await c.zrangebyscore(z, 1, 5), ["a", "b", "c"]);
+  assertEq(await c.zrangebyscore(z, "(1", "(5"), ["b"]);
+  assertEq(await c.zrangebyscore(z, "-inf", 1.0 / 0.0), ["a", "b", "c", "d"]);
+  assertEq(await c.zrangebyscore(z, -1.0 / 0.0, "+inf", { offset: 1, count: 2 }), ["b", "c"]);
+  assertEq(await c.zrangebyscore(z, 0, "+inf", { count: 1 }), ["a"]);
+  assertEq(await c.zrangebyscore(z, 0, "+inf", { offset: 2 }), ["c", "d"]);
+  assertEq(shown(await c.zrangebyscoreWithScores(z, 2, "+inf")), "b=2.5 c=5 d=Infinity");
+  assertEq(shown(await c.zrangebyscoreWithScores(z, 2, "+inf", { count: 1 })), "b=2.5");
+  assertEq(await c.zrank(z, "a"), 0);
+  assertEq(await c.zrank(z, "c"), 2);
+  assertEq(await c.zrank(z, "none"), null);
+  assertEq(await c.zrevrank(z, "d"), 0);
+  assertEq(await c.zrevrank(z, "none"), null);
+  assertEq(await cleanup(c, p), 1);
+  c.close();
+}
+
+function brief(r: RedisReply): string {
+  return r.kind == "array"
+    ? `[${r.items.map((x) => brief(x)).join(" ")}]`
+    : r.kind == "int" ? `${r.int}` : r.asString() ?? r.kind;
+}
+
+export async function test_the_same_in_a_pipeline() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const pl = c.pipeline();
+  pl.set(`${p}a`, "1");
+  pl.exists([`${p}a`, `${p}none`]);
+  pl.pexpire(`${p}a`, 100000);
+  pl.mget([`${p}a`, `${p}none`]);
+  pl.getdel(`${p}a`);
+  pl.hset(`${p}h`, "f", "v");
+  pl.hmget(`${p}h`, ["f", "none"]);
+  pl.hgetall(`${p}h`);
+  pl.hdel(`${p}h`, ["f"]);
+  pl.rpush(`${p}l`, ["1", "2", "3", "4", "5"]);
+  pl.ltrim(`${p}l`, 1, 3);
+  pl.lpop(`${p}l`);
+  pl.rpop(`${p}l`);
+  pl.lrange(`${p}l`, 0, -1);
+  pl.sadd(`${p}s`, ["m", "n"]);
+  pl.srem(`${p}s`, ["n"]);
+  pl.smembers(`${p}s`);
+  pl.zadd(`${p}z`, 1.5, "m");
+  pl.zrange(`${p}z`, 0, -1);
+  pl.zscore(`${p}z`, "m");
+  pl.zrem(`${p}z`, ["m"]);
+  assertEq((await pl.exec()).map((r) => brief(r)), [
+    "OK",
+    "1",
+    "1",
+    "[1 nil]",
+    "1",
+    "1",
+    "[v nil]",
+    "[f v]",
+    "1",
+    "5",
+    "OK",
+    "2",
+    "4",
+    "[3]",
+    "2",
+    "1",
+    "[m]",
+    "1",
+    "[m]",
+    "1.5",
+    "1",
+  ]);
+  assertEq(await cleanup(c, p), 2);
+  c.close();
+}

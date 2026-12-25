@@ -1,12 +1,15 @@
 // RESP2 on its own, no server: encoding, every reply type, replies split at every position, and
 // what isn't RESP. Ported from the Rust crate's unit tests, plus what its Velt form adds.
-import { utf8Encode } from "velt/encoding";
-import { encodeCommand, Parser } from "../src/resp";
+import { utf8Decode, utf8Encode } from "velt/encoding";
+import { Encoder } from "../src/encoder";
+import { Payload } from "../src/payload";
+import { ARRAY, BYTES, encodeCommand, Parser, STRING } from "../src/resp";
+import { asBytes, textAt } from "../src/text";
 import { RawReply } from "../src/raw_reply";
 
 function encoded(args: string[]): string {
   const out = new StringBuilder();
-  encodeCommand(out, args, 0, args.length);
+  encodeCommand(out, args);
   return out.toString();
 }
 
@@ -37,8 +40,8 @@ function parseAll(chunks: string[]): string[] {
 
 function show(r: RawReply): string {
   const parts: string[] = [];
-  for (let i: usize = 0; i < r.tags.length; i++) {
-    parts.push(`${r.tags[i]}/${r.nums[i]}/${r.strs[i]}`);
+  for (let i: usize = 0; i < r.nodes.length; i++) {
+    parts.push(`${r.nodes[i].tag}/${r.nodes[i].num}/${r.nodes[i].text}`);
   }
   return parts.join(" ");
 }
@@ -67,11 +70,41 @@ export function test_encodes_commands() {
   assertEq(encoded(["A", ""]), "*2\r\n$1\r\nA\r\n$0\r\n\r\n");
 }
 
-export function test_encodes_part_of_a_batch() {
-  const out = new StringBuilder();
-  encodeCommand(out, ["GET", "a", "PING"], 0, 2);
-  encodeCommand(out, ["GET", "a", "PING"], 2, 3);
-  assertEq(out.toString(), "*2\r\n$3\r\nGET\r\n$1\r\na\r\n*1\r\n$4\r\nPING\r\n");
+// Text stays one string; with bytes among the values, the whole is bytes, in the order it was given.
+export function test_encodes_text_and_bytes() {
+  const text = new Encoder();
+  text.all(["GET", "a"]);
+  text.all(["PING"]);
+  assertEq(shown(text.payload()), "text *2\r\n$3\r\nGET\r\n$1\r\na\r\n*1\r\n$4\r\nPING\r\n");
+
+  const mixed = new Encoder();
+  const values: (string | u8[])[] = ["SET", "é", [0, 65, 13, 10], [], "end"];
+  mixed.all(values);
+  mixed.all(["PING"]);
+  const want =
+    "bytes *5\r\n$3\r\nSET\r\n$2\r\né\r\n$4\r\n\0A\r\n\r\n$0\r\n\r\n$3\r\nend\r\n*1\r\n$4\r\nPING\r\n";
+  assertEq(shown(mixed.payload()), want);
+  // Asking again gives the same, and more can follow.
+  assertEq(shown(mixed.payload()), want);
+  mixed.all(["PING"]);
+  assertEq(shown(mixed.payload()), `${want}*1\r\n$4\r\nPING\r\n`);
+}
+
+function shown(p: Payload): string {
+  const bytes = p.bytes;
+  return bytes == null ? `text ${p.text}` : `bytes ${utf8Decode(bytes)}`;
+}
+
+// Bytes added a few at a time: the buffer grows, and nothing before is lost.
+export function test_encodes_many_values_of_bytes() {
+  const e = new Encoder();
+  e.command(2000);
+  let want = "*2000\r\n";
+  for (let i: i64 = 0; i < 2000; i++) {
+    e.value(utf8Encode(`v${i}`));
+    want += `$${`v${i}`.length}\r\nv${i}\r\n`;
+  }
+  assertEq(shown(e.payload()), `bytes ${want}`);
 }
 
 export function test_parses_every_type() {
@@ -108,12 +141,35 @@ export function test_a_bulk_string_holds_line_ends() {
   assertEq(parseAll(["$4\r\na\r\nb\r\n"]), ["4/0/a\r\nb"]);
 }
 
-// Invalid UTF-8 becomes U+FFFD, and the parser carries on.
-export function test_invalid_utf8_is_replaced() {
-  const parser = new Parser();
-  const b: u8[] = [36, 50, 13, 10, 255, 120, 13, 10];
-  assertEq(parser.step(b, 0, b.length as i64), b.length as i64);
-  assertEq(parser.take().strs[0], "\u{fffd}x");
+// Bytes that are not UTF-8 are kept as they came, whatever their neighbours are; text is text.
+export function test_bytes_that_are_not_utf8_are_kept() {
+  const bad: u8[][] = [
+    [255, 120],
+    [0xc3],
+    [65, 0xe2, 0x82],
+    // As long as the U+FFFD it reads as.
+    [0xf0, 0x9f, 0x98],
+    // A surrogate, and an overlong "/".
+    [0xed, 0xa0, 0x80],
+    [0xc0, 0xaf],
+  ];
+  for (const bytes of bad) {
+    const wire = utf8Encode(`*3\r\n$2\r\né\r\n$${bytes.length}\r\n`)
+      .concat(bytes)
+      .concat(utf8Encode("\r\n$3\r\n\u{fffd}\r\n"));
+    const parser = new Parser();
+    let pos: i64 = 0;
+    while (!parser.complete) {
+      const used = parser.step(wire, pos, wire.length as i64);
+      assert(used > 0, parser.error);
+      pos += used;
+    }
+    const r = parser.take();
+    assertEq(r.nodes.map((n) => n.tag), [ARRAY, STRING, BYTES, STRING]);
+    assertEq(textAt(r, 1), { text: "é", raw: null });
+    assertEq(asBytes(textAt(r, 2)), bytes);
+    assertEq(textAt(r, 3), { text: "\u{fffd}", raw: null });
+  }
 }
 
 // Decoding a reply recurses, so a server can't be allowed to nest arrays without limit.

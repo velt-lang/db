@@ -4,7 +4,7 @@
 
 import { Encoder } from "./encoder";
 import { Failure, failure, invalid } from "./failure";
-import { closeStatement, execute, Out, sync } from "./frontend";
+import { closeStatement, execute, executePortal, Out, sync } from "./frontend";
 import { JsonParams } from "./json_params";
 import { Prepared } from "./prepared";
 import { bindValues } from "./rows/generated";
@@ -19,6 +19,9 @@ export const FAILED: u8 = 1;
 export const NOT_PREPARED: u8 = 2;
 /** The values can't go one by one, so their JSON text must be made. */
 export const NEEDS_JSON: u8 = 3;
+
+// Where a `Bind` of the unnamed portal goes on after its tag, its length and the empty name.
+const BIND_REST: i64 = 6;
 
 /** A request's bytes (see the module header). */
 export class Builder {
@@ -84,6 +87,33 @@ export class Builder {
     const c = this.checked(rows);
     if (c == SENT) {
       execute(this.out);
+    }
+    return c;
+  }
+
+  /** `one` for the first `count` rows, whose portal `name` stays for the next (`executePortal`). */
+  portal<P>(sql: string, params: P, text: string | null, name: string, count: i64): u8 {
+    const e = this.encoder;
+    e.start(sql);
+    const r = this.values<P>(params, text);
+    if (r != SENT) {
+      this.out.len = 0;
+      return r;
+    }
+    if (!e.endSet()) {
+      return this.notBound();
+    }
+    const c = this.checked(true);
+    if (c == SENT) {
+      // `Encoder` binds the unnamed portal: the same message with the name in it.
+      const o = this.out;
+      const rest = o.bytes.slice(BIND_REST, o.len);
+      o.len = 0;
+      const at = o.begin(66);
+      o.cstr(name);
+      o.raw(rest);
+      o.end(at);
+      executePortal(o, name, count);
     }
     return c;
   }

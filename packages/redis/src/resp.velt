@@ -5,16 +5,18 @@
 // still wait for, so a large reply arriving in many reads is parsed once, in linear time: an
 // incomplete frame's bytes stay in the caller's buffer until more arrive.
 
-import { utf8Length } from "velt/encoding";
+import { isAscii, utf8Length } from "velt/encoding";
 import { RawReply } from "./raw_reply";
 
-// Node kinds (`RawReply.tags`, reply.velt).
+// Node kinds (`ReplyNode.tag`).
 export const NIL: u8 = 0;
 export const STATUS: u8 = 1;
 export const ERROR: u8 = 2;
 export const INT: u8 = 3;
 export const STRING: u8 = 4;
 export const ARRAY: u8 = 5;
+/** A bulk string that is not UTF-8: its bytes are the node's `raw`. */
+export const BYTES: u8 = 6;
 
 // Bulk strings and arrays larger than Redis' own 512 MiB limit are protocol errors.
 const MAX_LEN: i64 = 512 * 1024 * 1024;
@@ -26,24 +28,27 @@ const MAX_DEPTH: usize = 1024;
 const CR: u8 = 13;
 const LF: u8 = 10;
 
-/** Appends the RESP encoding of the command `args[from..to]` (its name first) to `out`. */
-export function encodeCommand(out: StringBuilder, args: string[], from: usize, to: usize) {
+/** Appends the RESP encoding of the command `args` (its name first) to `out`. */
+export function encodeCommand(out: StringBuilder, args: string[]) {
   out.append("*");
-  out.appendInt((to - from) as i64);
-  out.append("\r\n");
-  for (let i = from; i < to; i++) {
-    const arg = args[i];
-    out.append("$");
-    out.appendInt(utf8Length(arg) as i64);
-    out.append("\r\n");
-    out.append(arg);
-    out.append("\r\n");
+  out.appendInt(args.length as i64);
+  for (const arg of args) {
+    encodeArg(out, arg);
   }
+  out.append("\r\n");
+}
+
+/** Appends one argument, after the line end that what came before still lacks: one append less. */
+export function encodeArg(out: StringBuilder, arg: string) {
+  out.append("\r\n$");
+  out.appendInt(utf8Length(arg) as i64);
+  out.append("\r\n");
+  out.append(arg);
 }
 
 /** An empty reply. */
 export function emptyReply(): RawReply {
-  return { tags: [], nums: [], strs: [] };
+  return { nodes: [] };
 }
 
 /** Incremental reply parser (see the module header). */
@@ -112,7 +117,7 @@ export class Parser {
     if (this.open.length >= MAX_DEPTH) {
       return this.fail(`reply nested deeper than ${MAX_DEPTH} arrays`);
     }
-    this.push(ARRAY, n, "");
+    this.push(ARRAY, n, "", null);
     this.open.push(n);
     return after - pos;
   }
@@ -139,8 +144,24 @@ export class Parser {
     if (buf[stop] != CR || buf[stop + 1] != LF) {
       return this.fail("bulk string not terminated by CRLF");
     }
-    this.scalar(STRING, 0, buf.utf8Slice(start, stop));
+    const text = buf.utf8Slice(start, stop);
+    if (isAscii(text)) {
+      this.scalar(STRING, 0, text);
+    } else {
+      this.notAscii(buf, start, stop, text);
+    }
     return stop + 2 - pos;
+  }
+
+  // The bulk string `buf[start..stop]`, which `utf8Slice` reads as `text`: that puts U+FFFD where the
+  // bytes are not UTF-8, so then they are kept instead.
+  private notAscii(buf: u8[], start: i64, stop: i64, text: string) {
+    if (buf.utf8Equals(text, start, stop)) {
+      this.scalar(STRING, 0, text);
+      return;
+    }
+    this.push(BYTES, 0, "", buf.slice(start, stop));
+    this.fills();
   }
 
   // The digits in `buf[from..to]`, as Rust's `i64::from_str` reads them.
@@ -174,16 +195,18 @@ export class Parser {
     return -1;
   }
 
-  private push(tag: u8, num: i64, text: string) {
-    this.reply.tags.push(tag);
-    this.reply.nums.push(num);
-    this.reply.strs.push(text);
+  private push(tag: u8, num: i64, text: string, raw: u8[] | null) {
+    this.reply.nodes.push({ tag: tag, num: num, text: text, raw: raw });
   }
 
-  // A finished value: it fills a place in the array around it, which may finish that array in
-  // turn; with no array left, the reply is complete.
   private scalar(tag: u8, num: i64, text: string) {
-    this.push(tag, num, text);
+    this.push(tag, num, text, null);
+    this.fills();
+  }
+
+  // The value just pushed is finished: it fills a place in the array around it, which may finish that
+  // array in turn; with no array left, the reply is complete.
+  private fills() {
     while (this.open.length > 0) {
       const last = this.open.length - 1;
       this.open[last] -= 1;

@@ -1,0 +1,97 @@
+// redis (internal): commands that wait on the server (`blpop`, `xread` with `block`), on connections of their own.
+//
+// Redis answers one connection's commands in order, so one that waits holds up all that come after
+// it. Each such call therefore gets a connection to itself. The client keeps a few for later calls
+// (`Line.lend`) and ends them with itself. One that was lost is kept too: like the client's own it is
+// opened again by the next command.
+
+import { waitOf } from "./endpoint";
+import { closedHandle } from "./errors";
+import { Client } from "./line";
+import { abortClient, endpointOf, isClosed, openClient } from "./multiplex";
+import { RawReply } from "./raw_reply";
+import { run } from "./run";
+
+/**
+ * A connection in use by one command that waits. If its task goes away meanwhile (its values are
+ * dropped, and neither `catch` nor `finally` runs), the command still waits on the server: the
+ * connection is closed, so that the server ends the wait and gives no element to a call that is gone.
+ */
+export class Borrowed {
+  private owner: Client;
+  private id: i64;
+  client: Client;
+  released: bool = false;
+
+  constructor(owner: Client, id: i64, client: Client) {
+    this.owner = owner;
+    this.id = id;
+    this.client = client;
+  }
+
+  /** The command is over: the connection is kept for a later one, or closed if it is one too many. */
+  giveBack() {
+    this.released = true;
+    const id = this.id;
+    const surplus = this.owner.with((l) => l.takeBack(id));
+    if (surplus != null) {
+      abortClient(surplus);
+    }
+  }
+
+  [Symbol.dispose]() {
+    if (this.released) {
+      return;
+    }
+    const id = this.id;
+    this.owner.with((l) => l.forget(id));
+    abortClient(this.client);
+  }
+}
+
+/**
+ * Runs `args`, which may wait on the server for `ms` milliseconds (0: for ever), on a connection no
+ * other command uses meanwhile. The client's `commandTimeout` comes on top of that time.
+ */
+export async function runBlocking(client: Client, args: string[], ms: f64): Promise<RawReply> {
+  const limit = endpointOf(client).commandTimeout;
+  const within = limit == 0 || ms == 0 ? 0 : limit + waitOf(ms);
+  const borrowed = await borrow(client);
+  try {
+    const r = await run(borrowed.client, args, within);
+    borrowed.giveBack();
+    return r;
+  } catch (e) {
+    // After a time limit the command may still wait there: the connection is not given back, so it
+    // is closed as `borrowed` goes.
+    if (e.code != "ETIMEDOUT") {
+      borrowed.giveBack();
+    }
+    // `close()` ended it.
+    throw isClosed(client) ? closedHandle() : e;
+  }
+}
+
+/** `runBlocking` if the command has a time to wait (`block`), else on the client's own connection. */
+export async function runMaybeBlocking(
+  client: Client,
+  args: string[],
+  block: i64 | null,
+): Promise<RawReply> {
+  return block == null ? await run(client, args) : await runBlocking(client, args, block as f64);
+}
+
+/** An idle connection of `client` for commands that wait, or a new one. */
+export async function borrow(client: Client): Promise<Borrowed> {
+  const idle = client.with((l) => l.lend());
+  if (idle != null) {
+    return new Borrowed(client, idle.id, idle.client);
+  }
+  const c = await openClient(endpointOf(client));
+  const lent = client.with((l) => l.adopt(c));
+  if (lent == null) {
+    abortClient(c);
+    throw closedHandle();
+  }
+  return new Borrowed(client, lent.id, c);
+}

@@ -1,0 +1,411 @@
+// postgres (internal): `Listener`, a connection that listens to channels (`LISTEN`), and `listen`,
+// which opens one.
+//
+// It has a connection of its own, since notifications come at any time and a connection that serves
+// queries is only read while one runs. One task (`Arrivals.run`) reads it: a notification goes to the
+// `next()` that waits longest, or is kept for a later one or for `for await` (nothing stores
+// callbacks); a `ReadyForQuery` completes the oldest call of `listen()` or `unlisten()`.
+//
+// When the connection ends, the same task opens another as `Backoff` says and listens to every
+// channel again. The server keeps nothing for a listener that is away, so the next notification says
+// that some may be missing (`afterGap`). When it gives up, `next()` throws why, and the one after that
+// starts over.
+
+import { IoError } from "velt/io";
+import { channel } from "velt/sync";
+import { AbortController, AbortSignal } from "velt/task";
+import {
+  cstrEnd,
+  ERROR_RESPONSE,
+  errorFields,
+  frameSize,
+  i32At,
+  NOTIFICATION_RESPONSE,
+  READY_FOR_QUERY,
+} from "./backend";
+import { Backoff } from "./backoff";
+import { parseConfig, PgConfig } from "./config";
+import { errorOf, PgError } from "./errors";
+import {
+  closed,
+  connectionClosed,
+  Failure,
+  invalid,
+  ioFailure,
+  protocol,
+  tooLarge,
+} from "./failure";
+import { Input } from "./input";
+import { Change, CLOSED, FAILED, Listening, Outcome, READY, STARTS } from "./listening";
+import { GAVE_UP, Taker, TIME_UP } from "./mailbox";
+import { PgNotification } from "./notification";
+import { sleepUnless } from "./reaper";
+import { openConnection } from "./startup";
+
+// Copies of a listener share its state.
+type Handle = shared<Mutex<Listening>>;
+
+// The longest name the server doesn't cut off, in bytes.
+const MAX_NAME: i64 = 63;
+
+// A connection to listen on: only its `Input` is used, which holds the stream.
+async function opened(c: PgConfig): Promise<Input> throws PgError {
+  const conn = await openConnection(c);
+  const input = conn.with((l) => l.homeChannel).tryReceive();
+  if (input == null) {
+    throw errorOf(connectionClosed());
+  }
+  return input;
+}
+
+// Another attempt would fail the same way: the server refused the user or the database.
+function isFinal(code: string): bool {
+  return code.startsWith("28") || code.startsWith("3D");
+}
+
+// Reads a listener's connections, one after another.
+class Arrivals {
+  private h: Handle;
+  private backoff: Backoff | null = null;
+  // Notifications may be missing before the next one.
+  private gap: bool = false;
+  // What the server said in the reply that is coming.
+  private error: Failure | null = null;
+  // Aborted by `close()`.
+  private stop: AbortSignal;
+
+  constructor(h: Handle) {
+    this.h = h;
+    this.stop = h.with((l) => l.stop.signal);
+  }
+
+  // Reads `first`, and every connection after it, until the listener is closed or no other can be
+  // opened. Without `first`, it starts with opening one.
+  async run(first: Input | null) {
+    const h = this.h;
+    if (first == null) {
+      // An earlier task lost the connection and gave up.
+      this.gap = h.with((l) => l.listens);
+    }
+    let input = first;
+    let why = connectionClosed();
+    while (true) {
+      if (input != null) {
+        this.error = null;
+        const current = input;
+        const over = current.stream.clone();
+        input = null;
+        const refused = await this.read(current);
+        why = refused ?? this.error ?? why;
+        const reason = why;
+        this.gap = h.with((l) => l.lost(reason)) || this.gap;
+        over.abort();
+        over.close();
+        if (refused != null) {
+          break;
+        }
+      }
+      const backoff = this.backoff ?? new Backoff();
+      this.backoff = backoff;
+      const ms = backoff.next();
+      if (ms == null) {
+        break;
+      }
+      await sleepUnless(ms, this.stop);
+      if (h.with((l) => l.isClosed)) {
+        return;
+      }
+      try {
+        input = await opened(h.with((l) => l.config));
+      } catch (e) {
+        why = { code: e.code, message: e.message, detail: e.detail, constraint: e.constraint };
+        if (isFinal(e.code)) {
+          break;
+        }
+      }
+      if (input == null) {
+        continue;
+      }
+      const s = input.stream;
+      const installed = h.with((l) => l.install(s));
+      if (installed == CLOSED) {
+        s.abort();
+        s.close();
+        return;
+      }
+      if (installed == READY) {
+        this.backoff = null;
+      }
+    }
+    const reason = why;
+    h.with((l) => l.gaveUp(reason));
+  }
+
+  // Reads until the connection ends, and leaves why in `error`. Not null when the server refused to
+  // listen to the channels of before: another connection would not help.
+  private async read(input: Input): Promise<Failure | null> {
+    const buf = input.buffer;
+    try {
+      while (true) {
+        const size = frameSize(buf.bytes, buf.pos, buf.end);
+        if (size < 0) {
+          this.error = protocol("a bad message length");
+          return null;
+        }
+        if (size == 0) {
+          if (buf.end - buf.pos > buf.cap) {
+            this.error = tooLarge(buf.cap);
+            return null;
+          }
+          buf.makeRoom();
+          if (!(await input.fill())) {
+            this.error = this.error ?? connectionClosed();
+            return null;
+          }
+          continue;
+        }
+        const refused = this.message(buf.bytes, buf.pos, buf.pos + size);
+        buf.pos += size;
+        if (refused != null) {
+          return refused;
+        }
+      }
+    } catch (e) {
+      const why = e instanceof IoError ? ioFailure(e.code, e.message) : connectionClosed();
+      // A session the server ends says why first.
+      this.error = this.error ?? why;
+    }
+    return null;
+  }
+
+  // Takes the message at `b[at..to]`; anything not looked for is skipped. What it returns is `read`'s.
+  private message(b: u8[], at: i64, to: i64): Failure | null {
+    const tag = b[at];
+    if (tag == NOTIFICATION_RESPONSE) {
+      const name = at + 9;
+      const nameEnd = cstrEnd(b, name, to);
+      const payloadEnd = nameEnd < 0 ? -1 : cstrEnd(b, nameEnd + 1, to);
+      if (payloadEnd < 0) {
+        return null;
+      }
+      const n: PgNotification = {
+        channel: b.utf8Slice(name, nameEnd),
+        payload: b.utf8Slice(nameEnd + 1, payloadEnd),
+        pid: i32At(b, at + 5),
+        afterGap: this.gap,
+      };
+      this.gap = false;
+      this.h.with((l) => l.deliver(n));
+    } else if (tag == ERROR_RESPONSE) {
+      this.error = errorFields(b, at + 5, to);
+    } else if (tag == READY_FOR_QUERY) {
+      const why = this.error;
+      this.error = null;
+      if (this.h.with((l) => l.settled(why))) {
+        this.backoff = null;
+        return why;
+      }
+    }
+    return null;
+  }
+}
+
+// A `next()` that waits; if its task goes away, what it was handed goes to another.
+class InLine {
+  private h: Handle;
+  private place: Taker;
+  released: bool = false;
+  /** Ends the task that keeps the time limit; null without one. */
+  timer: AbortController | null = null;
+
+  constructor(h: Handle, place: Taker) {
+    this.h = h;
+    this.place = place;
+  }
+
+  [Symbol.dispose]() {
+    this.timer?.abort();
+    if (!this.released) {
+      const { id, hand } = this.place;
+      this.h.with((l) => l.leave(id, hand));
+    }
+  }
+}
+
+// A listener whose channels are not confirmed yet: nobody else can close it.
+class Beginning {
+  private h: Handle;
+  released: bool = false;
+
+  constructor(h: Handle) {
+    this.h = h;
+  }
+
+  [Symbol.dispose]() {
+    if (!this.released) {
+      this.h.with((l) => l.close());
+    }
+  }
+}
+
+// Ends the wait of the `next()` numbered `id` after `ms`, unless `answered` is aborted before.
+async function expire(h: Handle, id: i64, ms: i64, answered: AbortSignal) {
+  await sleepUnless(ms, answered);
+  h.with((l) => l.expire(id));
+}
+
+function checkNames(names: string[]) {
+  for (const n of names) {
+    if ((Buffer.byteLength(n) as i64) > MAX_NAME) {
+      throw errorOf(invalid(`the channel name "${n}" is longer than ${MAX_NAME} bytes`));
+    }
+    if (n.includes("\0")) {
+      throw errorOf(invalid("a channel name can't have a NUL"));
+    }
+  }
+}
+
+// Sends one change and waits until the server made it.
+async function change(h: Handle, names: string[], listen: bool): Promise<void> throws PgError {
+  checkNames(names);
+  if (names.length == 0) {
+    if (h.with((l) => l.isClosed)) {
+      throw errorOf(closed("listener"));
+    }
+    return;
+  }
+  const done = channel<Outcome>(1);
+  const c: Change = { listen: listen, names: names, done: done };
+  const requested = h.with((l) => l.request(c));
+  if (requested.closed) {
+    throw errorOf(closed("listener"));
+  }
+  if (requested.starts) {
+    spawn(new Arrivals(h).run(null));
+  }
+  const failed = (await done.receive())?.failure;
+  if (failed != null) {
+    throw errorOf(failed);
+  }
+}
+
+/** A connection that listens to channels (a Copy handle like `Client`; release it with `close()`). */
+export struct Listener implements AsyncIterable<PgNotification, PgError> {
+  private handle: Handle;
+
+  /** What `listen(url, channels)` does. */
+  static async open(url: string, channels: string[]): Promise<Listener> {
+    checkNames(channels);
+    const config = parseConfig(url);
+    const input = await opened(config);
+    const h: Handle = shared(new Mutex<Listening>(new Listening(config, input.stream.clone())));
+    const beginning = new Beginning(h);
+    spawn(new Arrivals(h).run(input));
+    await change(h, channels, true);
+    beginning.released = true;
+    return { handle: h };
+  }
+
+  /**
+   * The next notification; null once `close()` was called. After a lost connection it waits while the
+   * listener connects and listens again; the first notification since then has `afterGap` set. Throws
+   * `PgError` when that failed for 10 s ("ECONNREFUSED"), or when the server refuses the user or the
+   * channels: every call that waits throws it, and one after that tries again. Tasks may share a
+   * listener: each notification goes to one of them.
+   *
+   * With `ms`, it throws "ENOMSG" if none came in that many milliseconds. Use this rather than
+   * `timeout(listener.next(), ms)`: a call that is given up from outside goes on waiting, and takes
+   * the next notification with it.
+   */
+  async next(ms: i64 | null = null): Promise<PgNotification | null> {
+    const h = this.handle;
+    const found = h.with((l) => l.next());
+    if (found.note != null) {
+      return found.note;
+    }
+    const place = found.place;
+    if (place == null) {
+      if (found.status == FAILED) {
+        throw errorOf(h.with((l) => l.why));
+      }
+      return null;
+    }
+    const waiting = new InLine(h, place);
+    if (found.status == STARTS) {
+      spawn(new Arrivals(h).run(null));
+    }
+    if (ms != null) {
+      const timer = new AbortController();
+      waiting.timer = timer;
+      spawn(expire(h, place.id, ms, timer.signal));
+    }
+    const got = await place.hand.receive();
+    waiting.released = true;
+    if (got == null) {
+      return null;
+    }
+    if (got.mark == GAVE_UP) {
+      throw errorOf(h.with((l) => l.why));
+    }
+    if (got.mark == TIME_UP) {
+      throw new PgError("ENOMSG", `no notification came in ${ms} ms`);
+    }
+    return got.note;
+  }
+
+  /**
+   * `for await (const n of listener)`: the notifications until `close()` is called. Leaving the loop
+   * early keeps the connection (call `close()` to end it).
+   */
+  async *[Symbol.asyncIterator](): AsyncIterator<PgNotification, PgError> {
+    while (true) {
+      const n = await this.next();
+      if (n == null) {
+        return;
+      }
+      yield n;
+    }
+  }
+
+  /**
+   * Resolves to true once the listener is back after a lost connection, or was since the last call:
+   * notifications sent in between are missing, so look for the work they would have told of. False
+   * once `close()` was called.
+   */
+  async reconnected(): Promise<bool> {
+    const h = this.handle;
+    const back = await h.with((l) => l.back).receive();
+    return back != null && !h.with((l) => l.isClosed);
+  }
+
+  /**
+   * Also listens to `channels`, to all or, if it throws, to none; resolves once the server does. While
+   * the connection is lost it waits for the next one. Throws "ECONNRESET" if the connection was lost
+   * before the server answered.
+   */
+  async listen(channels: string[]): Promise<void> {
+    await change(this.handle, channels, true);
+  }
+
+  /** Stops listening to `channels` (an empty list does nothing; use `close()` to stop entirely). */
+  async unlisten(channels: string[]): Promise<void> {
+    await change(this.handle, channels, false);
+  }
+
+  /**
+   * Closes the connection: `next()` returns null from now on, and what wasn't taken is gone. Closing
+   * again does nothing.
+   */
+  close() {
+    this.handle.with((l) => l.close());
+  }
+}
+
+/**
+ * Listens to `channels` on a new connection to the server at `url`; resolves once the server does, so
+ * a notification sent afterwards arrives. A name is taken as it is: `NOTIFY Orders`, without quotes,
+ * goes to the channel "orders".
+ */
+export async function listen(url: string, channels: string[]): Promise<Listener> {
+  return await Listener.open(url, channels);
+}

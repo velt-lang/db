@@ -1,0 +1,59 @@
+// redis (internal): `WaitingNext`, a call of a subscriber's `next()` that waits for a message.
+
+import { AbortController } from "velt/task";
+import { Handed, Taker } from "./inbox";
+import { Subscription } from "./subscription";
+
+type State = shared<Mutex<Subscription>>;
+
+/**
+ * A `next()` in line. If its task goes away while it waits (its values are dropped, and neither
+ * `catch` nor `finally` runs), it leaves the line, and what it was handed goes to another call.
+ */
+export class WaitingNext {
+  private state: State;
+  private place: Taker;
+  /** Ends the timer of a call with a limit. */
+  timer: AbortController | null = null;
+  released: bool = false;
+
+  constructor(state: State, place: Taker) {
+    this.state = state;
+    this.place = place;
+  }
+
+  [Symbol.dispose]() {
+    if (this.released) {
+      return;
+    }
+    this.timer?.abort();
+    const id = this.place.id;
+    if (this.state.with((l) => l.withdraw(id))) {
+      return;
+    }
+    // Out of line already: something was sent to it, or is about to be.
+    const got = this.place.hand.tryReceive();
+    if (got == null) {
+      spawn(passOnNext(this.state, this.place));
+    } else {
+      passOn(this.state, got);
+    }
+  }
+}
+
+async function passOnNext(state: State, place: Taker) {
+  const got = await place.hand.receive();
+  if (got != null) {
+    passOn(state, got);
+  }
+}
+
+// What a call that is gone was handed goes to the next one.
+function passOn(state: State, got: Handed) {
+  const m = got.message;
+  if (m != null) {
+    state.with((l) => l.putBack(m));
+  } else {
+    state.with((l) => l.nobodyTold());
+  }
+}

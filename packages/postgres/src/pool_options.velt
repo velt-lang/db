@@ -6,4 +6,16 @@ export struct PoolOptions {
   url: string;
   /** Most connections open at once (default 10); further operations wait for a free one. */
   max?: i64;
+  /**
+   * Milliseconds an operation waits for a connection while all `max` are busy, before it throws
+   * "ETIMEDOUT" (default: as long as it takes).
+   */
+  waitTimeout?: i64;
+  /** Milliseconds after which a connection nobody used is closed (default: never). */
+  idleTimeout?: i64;
+  /**
+   * Milliseconds after which a connection is replaced, when it comes back or while it is idle
+   * (default: never): for a server behind a proxy or a balancer that moves.
+   */
+  maxLifetime?: i64;
 }

@@ -1,0 +1,15 @@
+// redis (internal): `Payload`, encoded commands on their way to the socket.
+
+/**
+ * Encoded commands: `text`, or `bytes` if one of their values is. (Not a union of the two: that would
+ * allocate for each command, and nearly all are text.)
+ */
+export struct Payload {
+  text: string;
+  bytes: u8[] | null;
+}
+
+/** Commands that are text. */
+export function textPayload(text: string): Payload {
+  return { text: text, bytes: null };
+}

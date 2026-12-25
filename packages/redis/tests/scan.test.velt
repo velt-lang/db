@@ -1,0 +1,312 @@
+// The scan loops, against a real server ($VELT_TEST_REDIS_URL; the tests that need it return at once
+// without it) and, for what happens between two pages, fake ones.
+import { connect, RedisClient, RedisError } from "../src/lib";
+import { redisUrl, freshPrefix, cleanup } from "./support/redis";
+import { listen } from "velt/net";
+import { channel } from "velt/sync";
+import { timeout, TimeoutError } from "velt/task";
+
+// The different ones of `xs`, sorted: a scan may give an element twice.
+function distinct(xs: string[]): string[] {
+  const out = Array.from(new Set<string>(xs));
+  out.sort();
+  return out;
+}
+
+function numbered(prefix: string, n: i64): string[] {
+  const out: string[] = [];
+  for (let i: i64 = 0; i < n; i++) {
+    out.push(`${prefix}${i}`);
+  }
+  return out;
+}
+
+export async function test_scan_gives_every_key_that_matches() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const pl = c.pipeline();
+  for (const k of numbered(`${p}s:`, 300)) {
+    pl.set(k, "v");
+  }
+  pl.rpush(`${p}list`, ["x"]);
+  await pl.exec();
+  const seen: string[] = [];
+  for await (const key of c.scan({ match: `${p}s:*`, count: 50 })) {
+    seen.push(key);
+  }
+  const want = numbered(`${p}s:`, 300);
+  want.sort();
+  assertEq(distinct(seen), want);
+
+  const lists: string[] = [];
+  for await (const key of c.scan({ match: `${p}*`, count: 1000, type: "list" })) {
+    lists.push(key);
+  }
+  assertEq(distinct(lists), [`${p}list`]);
+  for await (const key of c.scan({ match: `${p}none*` })) {
+    panic(`no key matches: ${key}`);
+  }
+  assertEq(await cleanup(c, p), 301);
+  c.close();
+}
+
+export async function test_scans_of_a_hash_a_set_and_a_sorted_set() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  // Large enough for Redis to keep them as tables, which it gives in pages.
+  const names = numbered("n", 1000);
+  const pl = c.pipeline();
+  for (const n of names) {
+    pl.hset(`${p}h`, n, `value of ${n}`);
+    pl.zadd(`${p}z`, n.length as f64 + 0.5, n);
+  }
+  pl.sadd(`${p}s`, names);
+  await pl.exec();
+  names.sort();
+
+  const fields: string[] = [];
+  for await (const [field, value] of c.hscan(`${p}h`, { count: 100 })) {
+    assertEq(value, `value of ${field}`);
+    fields.push(field);
+  }
+  assertEq(distinct(fields), names);
+
+  const members: string[] = [];
+  for await (const m of c.sscan(`${p}s`)) {
+    members.push(m);
+  }
+  assertEq(distinct(members), names);
+  const some: string[] = [];
+  for await (const m of c.sscan(`${p}s`, { match: "n99?", count: 100 })) {
+    some.push(m);
+  }
+  assertEq(distinct(some), numbered("n99", 10));
+
+  const scored: string[] = [];
+  for await (const m of c.zscan(`${p}z`, { count: 100 })) {
+    assertEq(m.score, m.member.length as f64 + 0.5);
+    scored.push(m.member);
+  }
+  assertEq(distinct(scored), names);
+  await c.zadd(`${p}inf`, [{ member: "m", score: -1.0 / 0.0 }]);
+  for await (const m of c.zscan(`${p}inf`)) {
+    assertEq(m.score, -1.0 / 0.0);
+  }
+
+  for await (const m of c.sscan(`${p}none`)) {
+    panic(`there is no such set: ${m}`);
+  }
+  assertEq(await cleanup(c, p), 4);
+  c.close();
+}
+
+export async function test_scans_with_bytes() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  await c.sadd(`${p}s`, [[255u8, 1u8]]);
+  await c.hset(`${p}h`, "f", [254u8]);
+  for await (const m of c.sscanBytes(`${p}s`)) {
+    assertEq(m, [255, 1]);
+  }
+  for await (const [field, value] of c.hscanBytes(`${p}h`)) {
+    assertEq(field, "f");
+    assertEq(value, [254]);
+  }
+  const errors: string[] = [];
+  try {
+    for await (const m of c.sscan(`${p}s`)) {
+      errors.push(m);
+    }
+  } catch (e) {
+    errors.push(`${e.code}: ${e.message}`);
+  }
+  try {
+    for await (const [field] of c.hscan(`${p}h`)) {
+      errors.push(field);
+    }
+  } catch (e) {
+    errors.push(`${e.code}: ${e.message}`);
+  }
+  assertEq(errors, [
+    "ENOTUTF8: the value is not UTF-8 text: read it with sscanBytes",
+    "ENOTUTF8: the value is not UTF-8 text: read it with hscanBytes",
+  ]);
+  assertEq(await c.ping(), "PONG");
+  assertEq(await cleanup(c, p), 2);
+  c.close();
+}
+
+// How a scan ends: how many elements it gave, and the error's code if one ended it.
+async function ending(c: RedisClient, key: string): Promise<string> {
+  let n = 0;
+  try {
+    for await (const m of c.sscan(key)) {
+      n++;
+    }
+  } catch (e) {
+    return `${n} ${e.code}`;
+  }
+  return `${n}`;
+}
+
+export async function test_errors_come_out_of_the_loop() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  await c.set(`${p}text`, "v");
+  assertEq(await ending(c, `${p}text`), "0 WRONGTYPE");
+  assertEq(await cleanup(c, p), 1);
+  c.close();
+  assertEq(await ending(c, `${p}text`), "0 EBADF");
+}
+
+function page(cursor: string, members: string[]): string {
+  const items = members.map((m) => `$${m.length}\r\n${m}\r\n`).join("");
+  return `*2\r\n$${cursor.length}\r\n${cursor}\r\n*${members.length}\r\n${items}`;
+}
+
+// The cursor goes back as it came, a page may be empty, and a page is asked for only once the one
+// before is used up; leaving the loop asks for no more.
+export async function test_pages_are_asked_for_one_at_a_time() {
+  const l = await listen("127.0.0.1:0");
+  const heard = channel<string>(8);
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    for (const reply of [
+      page("18446744073709551615", ["a", "b"]),
+      page("7", []),
+      page("9", ["c", "d"]),
+    ]) {
+      const wire = await s.readString();
+      heard.trySend(
+        wire
+          .split("\r\n")
+          .filter((_, i) => i > 0 && i % 2 == 0)
+          .join(" "),
+      );
+      await s.write(reply);
+    }
+    heard.trySend((await s.readString()).length == 0 ? "left" : "more");
+    s.close();
+  });
+  const c = await connect(`redis://127.0.0.1:${l.port}`);
+  const seen: string[] = [];
+  for await (const m of c.sscan("k", { count: 2 })) {
+    seen.push(m);
+    if (m == "a") {
+      assertEq(heard.length, 1);
+    }
+    if (m == "c") {
+      break;
+    }
+  }
+  assertEq(seen, ["a", "b", "c"]);
+  c.close();
+  const all: (string | null)[] = [];
+  for (let i = 0; i < 4; i++) {
+    all.push(await heard.receive());
+  }
+  assertEq(all, [
+    "SSCAN k 0 COUNT 2",
+    "SSCAN k 18446744073709551615 COUNT 2",
+    "SSCAN k 7 COUNT 2",
+    "left",
+  ]);
+}
+
+// A connection lost while a page is on its way ends the loop; one that was lost before does not:
+// the next page is asked for on the new connection.
+export async function test_a_connection_lost_during_a_scan() {
+  const l = await listen("127.0.0.1:0");
+  spawn(async () => {
+    const first = await l.accept();
+    await first.readString();
+    await first.write(page("5", ["a"]));
+    await first.readString();
+    first.close();
+    const second = await l.accept();
+    l.close();
+    await second.readString();
+    await second.write(page("0", ["z"]));
+    while ((await second.readString()).length > 0) {}
+    second.close();
+  });
+  const c = await connect(`redis://127.0.0.1:${l.port}`);
+  assertEq(await ending(c, "k"), "1 ECONNRESET");
+  assertEq(await ending(c, "k"), "1");
+  c.close();
+}
+
+// A task that gives up in the middle of a scan leaves the client in order.
+export async function test_giving_up_on_a_scan() {
+  const l = await listen("127.0.0.1:0");
+  const release = channel<bool>(1);
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    await s.readString();
+    await release.receive();
+    await s.write(page("0", ["late"]) + "+PONG\r\n");
+    while ((await s.readString()).length > 0) {}
+    s.close();
+  });
+  const c = await connect(`redis://127.0.0.1:${l.port}`);
+  let gaveUp = false;
+  try {
+    await timeout(ending(c, "k"), 20);
+  } catch (e) {
+    gaveUp = e instanceof TimeoutError;
+  }
+  assert(gaveUp, "it gave up");
+  const pong = c.ping();
+  release.trySend(true);
+  assertEq(await pong, "PONG");
+  c.close();
+}
+
+async function scanned(c: RedisClient, prefix: string, task: i64): Promise<i64> {
+  const key = `${prefix}${task}`;
+  const names = numbered(`${task}:`, 200);
+  await c.sadd(key, names);
+  const seen: string[] = [];
+  for await (const m of c.sscan(key)) {
+    seen.push(m);
+  }
+  names.sort();
+  assert(distinct(seen).join() == names.join(), `the members of task ${task}`);
+  return seen.length as i64;
+}
+
+export async function test_many_scans_at_once() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const tasks: Promise<i64, RedisError | AssertionError>[] = [];
+  for (let t: i64 = 0; t < 40; t++) {
+    tasks.push(spawn(scanned(c, p, t)));
+  }
+  for (const n of await Promise.all(tasks)) {
+    assert(n >= 200, `${n} members`);
+  }
+  assertEq(await cleanup(c, p), 40);
+  c.close();
+}

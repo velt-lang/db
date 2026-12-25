@@ -34,5 +34,7 @@ export { Client, connect } from "./client";
 export { CopyReader } from "./copy_reader";
 export { CopyWriter } from "./copy_writer";
 export { PgError } from "./errors";
+export { listen, Listener } from "./listener";
+export { PgNotification } from "./notification";
 export { createPool, Pool, PoolOptions } from "./pool";
 export { Transaction } from "./transaction";

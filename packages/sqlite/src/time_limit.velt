@@ -1,0 +1,73 @@
+// sqlite (internal): `TimeLimit`, how long a call on a connection may take.
+//
+// SQLite calls back every so many instructions of its bytecode, on the thread that runs the
+// statement, and stops when it is told to. The callback is only set for a call that has a limit, so
+// the others cost nothing.
+//
+// The deadline is in memory of C's: the callback is a plain C function, which gets a pointer to it.
+// (A closure, `NativeCallback`, would bring the scheduler's thread into programs that have none.)
+
+import { Ptr } from "velt/ffi";
+import { codeName, SQLITE_MISUSE, SqliteError } from "./errors";
+import { sqlite3_malloc64 } from "./sqlite3";
+
+/** How many bytecode instructions pass between two looks at the clock: some microseconds. */
+export const INSTRUCTIONS: i32 = 1000;
+
+// The longest limit, about 30 years: a deadline can be worked out from it.
+const LONGEST: f64 = 1000000000000;
+
+// What the memory holds, as f64s: when the call has to end, and 1 once it was stopped for that.
+const UNTIL: usize = 0;
+const STOPPED: usize = 1;
+const BYTES: u64 = 16;
+
+/** Memory for a connection's deadline; null if there is none left. */
+export function newDeadline(): Ptr<void> | null {
+  // SAFETY: SQLite's allocator may be called at any time once a connection is open.
+  return unsafe { sqlite3_malloc64(BYTES) };
+}
+
+/** A call begins that may take `ms` milliseconds. */
+export function startDeadline(deadline: Ptr<void>, ms: f64) {
+  // SAFETY: memory of `newDeadline`, not freed yet; only the thread inside the gate uses it.
+  unsafe {
+    const d = Ptr.cast<f64>(deadline);
+    Ptr.write(d, UNTIL, performance.now() + ms);
+    Ptr.write(d, STOPPED, 0);
+  }
+}
+
+/** Whether the last call was stopped at its deadline. */
+export function wasStopped(deadline: Ptr<void>): bool {
+  // SAFETY: as in `startDeadline`.
+  return unsafe { Ptr.read(Ptr.cast<f64>(deadline), STOPPED) } != 0;
+}
+
+/** What SQLite calls with the deadline of the call that runs: not 0 to stop it. */
+export function progress(deadline: Ptr<void>): i32 {
+  // SAFETY: SQLite passes the pointer it was given, on the thread that is inside the gate.
+  unsafe {
+    const d = Ptr.cast<f64>(deadline);
+    if (performance.now() < Ptr.read(d, UNTIL)) {
+      return 0;
+    }
+    Ptr.write(d, STOPPED, 1);
+  }
+  return 1;
+}
+
+/** The option `statementTimeout` as milliseconds, 0 for none; a bad one throws. */
+export function limitOf(ms: number | null | undefined): f64 {
+  if (ms == null || ms == Infinity) {
+    return 0;
+  }
+  // Written so that NaN is refused too.
+  if (!(ms >= 1)) {
+    throw new SqliteError(
+      codeName(SQLITE_MISUSE),
+      "statementTimeout must be at least 1 millisecond",
+    );
+  }
+  return ms > LONGEST ? LONGEST : ms;
+}

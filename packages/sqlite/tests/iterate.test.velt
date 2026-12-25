@@ -1,0 +1,289 @@
+// Rows one at a time: `iterate` and `iterateWith`, what ends a run, and what may happen on the
+// connection meanwhile.
+import { open, Database, RowIterator, SqliteError } from "../src/lib";
+import { existsSync, removeSync } from "velt/fs";
+import { tmpdir } from "velt/os";
+import { uuidv4 } from "velt/random/uuid";
+
+struct Item {
+  id: i64;
+  name: string;
+}
+
+function setup(rows: i64 = 5): Database {
+  const db = open(":memory:");
+  fill(db, rows);
+  return db;
+}
+
+function fill(db: Database, rows: i64) {
+  db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+  db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < :rows)
+     INSERT INTO items SELECT i, 'item ' || i FROM n`).runWith({ rows: rows });
+}
+
+export function test_every_row_in_order() {
+  const db = setup();
+  const seen: string[] = [];
+  for (const item of db.prepare("SELECT * FROM items ORDER BY id").iterate<Item>()) {
+    seen.push(`${item.id}=${item.name}`);
+  }
+  assertEq(seen, ["1=item 1", "2=item 2", "3=item 3", "4=item 4", "5=item 5"]);
+  db.close();
+}
+
+export function test_no_rows_and_next_after_the_end() {
+  const db = setup();
+  const rows = db.prepare("SELECT * FROM items WHERE id > 99").iterate<Item>();
+  assert(rows.next().done, "no row");
+  assert(rows.next().done, "still none");
+  db.close();
+}
+
+export function test_parameters() {
+  const db = setup();
+  const seen: i64[] = [];
+  const s = db.prepare("SELECT * FROM items WHERE id >= :from AND name <> :not ORDER BY id");
+  const rows: RowIterator<Item> = s.iterateWith({ from: 3, not: "item 4" });
+  for (const item of rows) {
+    seen.push(item.id);
+  }
+  assertEq(seen, [3, 5]);
+  db.close();
+}
+
+export function test_the_same_sql_runs_in_the_middle() {
+  const db = setup(3);
+  const s = db.prepare("SELECT * FROM items ORDER BY id");
+  const seen: string[] = [];
+  for (const a of s.iterate<Item>()) {
+    assertEq(s.all<Item>().length, 3);
+    for (const b of s.iterate<Item>()) {
+      seen.push(`${a.id}${b.id}`);
+    }
+  }
+  assertEq(seen, ["11", "12", "13", "21", "22", "23", "31", "32", "33"]);
+  db.close();
+}
+
+export function test_writes_in_the_middle() {
+  const db = setup(4);
+  const update = db.prepare("UPDATE items SET name = 'seen' WHERE id = ?");
+  for (const item of db.prepare("SELECT * FROM items ORDER BY id").iterate<Item>()) {
+    assertEq(item.name, `item ${item.id}`);
+    update.runWith([item.id]);
+  }
+  assertEq(db.prepare("SELECT * FROM items WHERE name = 'seen'").all<Item>().length, 4);
+  db.close();
+}
+
+// A run that is still open keeps the table locked against DROP TABLE.
+function locked(db: Database): bool {
+  try {
+    db.exec("DROP TABLE items");
+    return false;
+  } catch (e) {
+    assertEq(e.code, "SQLITE_LOCKED");
+    return true;
+  }
+}
+
+export function test_an_open_run_holds_the_table_and_break_lets_go() {
+  const db = setup();
+  for (const item of db.prepare("SELECT * FROM items").iterate<Item>()) {
+    assertEq(item.id, 1);
+    assert(locked(db), "locked inside the loop");
+    break;
+  }
+  assert(!locked(db), "free after break");
+  db.close();
+}
+
+// The iterator outlives the loop here, so nothing but leaving the loop can have ended the run.
+export function test_break_ends_a_run_that_is_still_held() {
+  const db = setup();
+  const rows = db.prepare("SELECT * FROM items").iterate<Item>();
+  for (const item of rows) {
+    assertEq(item.id, 1);
+    break;
+  }
+  assert(!locked(db), "free after break");
+  assert(rows.next().done, "done after break");
+  db.close();
+}
+
+export function test_close_and_drop_let_go() {
+  const db = setup();
+  const rows = db.prepare("SELECT * FROM items").iterate<Item>();
+  assert(!rows.next().done, "a row");
+  assert(locked(db), "locked by the open run");
+  rows.close();
+  rows.close();
+  assert(rows.next().done, "done once closed");
+  assert(!locked(db), "free after close");
+  fill(db, 3);
+  first(db);
+  assert(!locked(db), "free after the iterator was dropped");
+  db.close();
+}
+
+function first(db: Database) {
+  const rows = db.prepare("SELECT * FROM items").iterate<Item>();
+  assert(!rows.next().done, "a row");
+}
+
+export function test_an_error_in_the_loop_lets_go() {
+  const db = setup();
+  try {
+    for (const item of db.prepare("SELECT * FROM items").iterate<Item>()) {
+      throw new Error(`stopped at ${item.id}`);
+    }
+  } catch (e) {
+    assertEq(e.message, "stopped at 1");
+  }
+  assert(!locked(db), "free after the error");
+  db.close();
+}
+
+function codeOf(rows: RowIterator<Item>): string {
+  try {
+    while (!rows.next().done) {}
+  } catch (e) {
+    return e.code;
+  }
+  return "none";
+}
+
+export function test_failures_while_stepping_and_reading() {
+  const db = setup();
+  const step =
+    "SELECT id, CASE id WHEN 3 THEN abs(-9223372036854775807 - 1) ELSE name END AS name FROM items";
+  const failing = db.prepare(step).iterate<Item>();
+  assert(!failing.next().done && !failing.next().done, "two rows before it");
+  assertEq(codeOf(failing), "SQLITE_ERROR");
+  assert(failing.next().done, "done after the failure");
+  const odd = db.prepare("SELECT id, CASE id WHEN 2 THEN NULL ELSE name END AS name FROM items");
+  const mismatch = odd.iterate<Item>();
+  assert(!mismatch.next().done, "the first fits");
+  assertEq(codeOf(mismatch), "SQLITE_MISMATCH");
+  assert(!locked(db), "both have let go");
+  db.close();
+}
+
+function thrown(run: () => void throws SqliteError): string {
+  try {
+    run();
+  } catch (e) {
+    return e.code;
+  }
+  return "none";
+}
+
+export function test_parameters_that_are_wrong() {
+  const db = setup();
+  const s = db.prepare("SELECT * FROM items WHERE id = :id");
+  assertEq(
+    thrown(() => {
+      s.iterate<Item>();
+    }),
+    "SQLITE_RANGE",
+  );
+  assertEq(
+    thrown(() => {
+      const rows: RowIterator<Item> = s.iterateWith({ other: 1 });
+    }),
+    "SQLITE_RANGE",
+  );
+  const found: Item | null = s.getWith({ id: 2 });
+  assertEq(found?.name, "item 2");
+  db.close();
+}
+
+export function test_closed_statement_and_closed_database() {
+  const db = setup();
+  const s = db.prepare("SELECT * FROM items ORDER BY id");
+  const rows = s.iterate<Item>();
+  assert(!rows.next().done, "a row");
+  s.close();
+  assert(!rows.next().done, "the run goes on without its statement");
+  assertEq(
+    thrown(() => {
+      s.iterate<Item>();
+    }),
+    "SQLITE_MISUSE",
+  );
+  db.close();
+  assertEq(codeOf(rows), "SQLITE_MISUSE");
+  assert(rows.next().done, "done after that");
+}
+
+export function test_a_failure_rolls_the_transaction_back() {
+  const db = setup(2);
+  const bad = db.prepare("SELECT id, NULL AS name FROM items");
+  const code = thrown(() => {
+    db.transaction(() => {
+      db.exec("DELETE FROM items");
+      db.exec("INSERT INTO items VALUES (9, 'nine')");
+      codeOf(bad.iterate<Item>());
+      return 0;
+    });
+  });
+  assertEq(code, "SQLITE_MISMATCH");
+  assertEq(db.prepare("SELECT * FROM items").all<Item>().length, 2);
+  db.close();
+}
+
+export function test_a_changed_schema() {
+  const db = setup(1);
+  const s = db.prepare("SELECT * FROM items");
+  s.all<Item>();
+  db.exec("ALTER TABLE items RENAME COLUMN name TO label");
+  db.exec("ALTER TABLE items ADD COLUMN name TEXT NOT NULL DEFAULT 'new'");
+  for (const item of s.iterate<Item>()) {
+    assertEq(item.name, "new");
+  }
+  db.close();
+}
+
+export function test_a_writer_on_another_connection() {
+  const path = `${tmpdir()}/velt-sqlite-${uuidv4()}.db`;
+  const db = open(path, { wal: true });
+  fill(db, 3);
+  const other = open(path);
+  const rows = db.prepare("SELECT * FROM items ORDER BY id").iterate<Item>();
+  assert(!rows.next().done, "a row");
+  other.exec("INSERT INTO items VALUES (4, 'item 4')");
+  let left = 0;
+  while (!rows.next().done) {
+    left++;
+  }
+  assertEq(left, 2); // what the run saw when it began
+  assertEq(db.prepare("SELECT * FROM items").all<Item>().length, 4);
+  other.close();
+  db.close();
+  for (const end of ["", "-wal", "-shm"]) {
+    if (existsSync(path + end)) {
+      removeSync(path + end);
+    }
+  }
+}
+
+export async function test_many_tasks() {
+  const db = setup(200);
+  const tasks: Promise<i64>[] = [];
+  for (let t = 0; t < 8; t++) {
+    tasks.push(spawn(sum(db)));
+  }
+  for (const total of await Promise.all(tasks)) {
+    assertEq(total, 20100);
+  }
+  db.close();
+}
+
+async function sum(db: Database): Promise<i64> {
+  let total: i64 = 0;
+  for (const item of db.prepare("SELECT * FROM items").iterate<Item>()) {
+    total += item.id;
+  }
+  return total;
+}

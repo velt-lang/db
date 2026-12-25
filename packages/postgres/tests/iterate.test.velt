@@ -1,0 +1,375 @@
+// `iterate`: rows a page at a time. Against a fake server, and a real one (VELT_TEST_PG_URL,
+// tests/support/pg.velt).
+import { Client, connect, createPool, PgError, Pool } from "../src/lib";
+import {
+  be32,
+  complete,
+  fakeUrl,
+  join,
+  msg,
+  paramTypes,
+  prepared,
+  ready,
+  row,
+  rowTypes,
+  serve,
+  serverError,
+} from "./support/fake";
+import { pgUrl } from "./support/pg";
+import { parseConfig } from "../src/config";
+import { Reading } from "../src/iterate";
+import { Conn } from "../src/line";
+import { borrow } from "../src/pool";
+import { PoolLimits } from "../src/pool_limits";
+import { PoolHandle, PoolState, release } from "../src/pool_state";
+import { listen, TcpListener, TcpStream } from "velt/net";
+
+class N {
+  n: i64;
+
+  constructor(n: i64) {
+    this.n = n;
+  }
+}
+
+const OPEN: u8[] = [84];
+
+// The reply to a page: rows `from` to `to`, and whether there may be more.
+function page(from: i64, to: i64, more: bool): u8[] {
+  let rows: u8[] = [];
+  for (let i = from; i <= to; i++) {
+    rows = rows.concat(row([be32(i)]));
+  }
+  return join([rows, more ? msg("s") : complete("SELECT 1"), msg("Z", OPEN)]);
+}
+
+const SQL = "SELECT n FROM t";
+
+function described(): u8[] {
+  return prepared([], ["n"], [23]);
+}
+
+function tag(t: string, open: bool): u8[] {
+  return join([complete(t), open ? msg("Z", OPEN) : ready()]);
+}
+
+async function sum(c: Client, size: i64): Promise<string> {
+  let all = "";
+  try {
+    for await (const x of c.iterate<N, i64[]>(SQL, [], size)) {
+      all += `${x.n} `;
+    }
+    return `${all}end`;
+  } catch (e) {
+    return `${all}${e instanceof PgError ? e.code : "other"}`;
+  }
+}
+
+export async function test_pages_follow_each_other() {
+  const script = [
+    tag("BEGIN", true),
+    described(),
+    join([msg("2"), page(1, 2, true)]),
+    page(3, 4, true),
+    // The last page may be empty: the server can't know at a full one.
+    page(1, 0, false),
+    // The portal is closed, and the transaction ends.
+    join([msg("3"), msg("Z", OPEN), tag("COMMIT", false)]),
+  ];
+  const c = await connect(fakeUrl(await serve(script)));
+  assertEq(await c.transaction(async (tx) => await sum(tx, 2)), "1 2 3 4 end");
+  c.close();
+}
+
+export async function test_what_iterate_refuses() {
+  const c = await connect(fakeUrl(await serve([])));
+  assertEq(await sum(c, 2), "EINVAL");
+  assertEq(await sum(c, 0), "EINVAL");
+  c.close();
+  assertEq(await sum(c, 2), "ECLOSED");
+}
+
+export async function test_an_error_comes_out_of_the_loop() {
+  const script = [
+    tag("BEGIN", true),
+    described(),
+    join([msg("2"), page(1, 2, true)]),
+    join([serverError("22012", "division by zero"), msg("Z", [69])]),
+    tag("ROLLBACK", false),
+  ];
+  const c = await connect(fakeUrl(await serve(script)));
+  let seen = "";
+  try {
+    seen = await c.transaction(async (tx) => await sum(tx, 2));
+  } catch (e) {
+    seen = e instanceof PgError ? `thrown ${e.code}` : "other";
+  }
+  // `sum` caught it, and the transaction is rolled back all the same.
+  assertEq(seen, "thrown 22012");
+  c.close();
+}
+
+// What a server got, one word per message, and how many connections it had.
+class Heard {
+  words: string = "";
+  connections: i64 = 0;
+}
+
+type Log = shared<Mutex<Heard>>;
+
+// Answers message by message: each `Execute` gives two rows and says there are more, until `total`
+// rows have gone.
+async function rows(s: TcpStream, log: Log, total: i64) {
+  let held: u8[] = [];
+  let status: u8 = 73;
+  let next: i64 = 1;
+  try {
+    await s.read();
+    await s.writeBytes(join([msg("R", be32(0)), ready()]));
+    while (true) {
+      const got = await s.read();
+      if (got.length == 0) {
+        break;
+      }
+      held = held.concat(got);
+      let out: u8[] = [];
+      while (held.length >= 5) {
+        const size = ((held[3] as i64) << 8) + (held[4] as i64) + 1;
+        if ((held.length as i64) < size) {
+          break;
+        }
+        const tag = held.utf8Slice(0, 1);
+        // A portal without a name would end with the next statement that is prepared.
+        const unnamed = (tag == "B" || tag == "E") && held[5] == 0;
+        const text = tag == "Q" ? held.utf8Slice(5, size - 1) : unnamed ? `${tag}(no name)` : tag;
+        held = held.slice(size);
+        log.with((l) => {
+          l.words += `${text} `;
+        });
+        if (tag == "P") {
+          out = out.concat(msg("1"));
+        } else if (tag == "D") {
+          out = out.concat(join([paramTypes([]), rowTypes(["n"], [23])]));
+        } else if (tag == "B") {
+          out = out.concat(msg("2"));
+        } else if (tag == "E") {
+          const end = next + 1 < total ? msg("s") : complete("SELECT 2");
+          out = out.concat(join([row([be32(next)]), row([be32(next + 1)]), end]));
+          next += 2;
+        } else if (tag == "C") {
+          out = out.concat(msg("3"));
+        } else if (tag == "Q") {
+          status = text == "BEGIN" ? 84 : text == "COMMIT" || text == "ROLLBACK" ? 73 : status;
+          out = out.concat(complete(text));
+        }
+        if (tag == "S" || tag == "Q") {
+          out = out.concat(msg("Z", [status]));
+        }
+      }
+      await s.writeBytes(out);
+    }
+  } catch (e) {
+    // The client left.
+  }
+  s.close();
+}
+
+struct RowServer {
+  listener: TcpListener;
+  log: Log;
+  url: string;
+}
+
+async function rowServer(total: i64 = 1000000): Promise<RowServer> {
+  const l = await listen("127.0.0.1:0");
+  const log: Log = shared(new Mutex<Heard>(new Heard()));
+  spawn(async () => {
+    try {
+      while (true) {
+        const s = await l.accept();
+        log.with((h) => {
+          h.connections++;
+        });
+        spawn(rows(s, log, total));
+      }
+    } catch (e) {
+      // Closed: the test is over.
+    }
+  });
+  return { listener: l, log: log, url: fakeUrl(l.port) };
+}
+
+// A loop that is left closes its portal before the client's next statement.
+export async function test_a_loop_left_early_on_a_client() {
+  const s = await rowServer();
+  const c = await connect(s.url);
+  await c.transaction(async (tx) => {
+    let total: i64 = 0;
+    for await (const x of tx.iterate<N, i64[]>(SQL, [], 2)) {
+      total += x.n;
+      if (x.n == 3) {
+        break;
+      }
+    }
+    assertEq(total, 6);
+    await tx.batch("next");
+  });
+  assertEq(s.log.with((l) => l.words), "BEGIN P D S B E S E S C S next COMMIT ");
+  c.close();
+  s.listener.close();
+}
+
+// A loop that came to its end does too: the server keeps a portal after its last row.
+export async function test_a_loop_that_ends() {
+  const s = await rowServer(4);
+  const c = await connect(s.url);
+  await c.transaction(async (tx) => {
+    assertEq(await sum(tx, 2), "1 2 3 4 end");
+    await tx.batch("next");
+  });
+  assertEq(s.log.with((l) => l.words), "BEGIN P D S B E S E S C S next COMMIT ");
+  c.close();
+  s.listener.close();
+  // A pool has no need to: its transaction ends.
+  const p = await rowServer(4);
+  const db = createPool({ url: p.url, max: 1 });
+  let total: i64 = 0;
+  for await (const x of db.iterate<N, i64[]>(SQL, [], 2)) {
+    total += x.n;
+  }
+  assertEq(total, 10);
+  assertEq(p.log.with((l) => l.words), "BEGIN P D S B E S E S COMMIT ");
+  db.end();
+  p.listener.close();
+}
+
+// A pool rolls back, and has its connection for the next one.
+export async function test_a_loop_left_early_on_a_pool() {
+  const s = await rowServer();
+  const db = createPool({ url: s.url, max: 1, waitTimeout: 20000 });
+  for (let i = 0; i < 3; i++) {
+    for await (const x of db.iterate<N, i64[]>(SQL, [], 2)) {
+      break;
+    }
+  }
+  await db.batch("next");
+  const heard = s.log.with((l) => l.words);
+  assertEq(heard.split("ROLLBACK").length, 4);
+  assert(heard.endsWith("ROLLBACK next "), heard);
+  // An error in the loop's body does the same.
+  let seen = "";
+  try {
+    for await (const x of db.iterate<N, i64[]>(SQL, [], 2)) {
+      throw new Error("mine");
+    }
+  } catch (e) {
+    seen = e.message;
+  }
+  assertEq(seen, "mine");
+  await db.batch("next");
+  assertEq(s.log.with((l) => l.connections), 1);
+  assertEq(db.idleCount, 1);
+  db.end();
+  s.listener.close();
+}
+
+function goAway(pool: PoolHandle, conn: Conn) {
+  const reading = new Reading(pool, conn, conn.with((l) => l.lease()));
+  assert(!reading.released, "a request is on its way");
+}
+
+// A task that goes away while a page is on its way: the connection is closed, not returned, and there
+// is room for another.
+export async function test_a_task_that_goes_away_while_it_reads() {
+  const s = await rowServer();
+  const limits: PoolLimits = { wait: 20000, idle: 0, life: 0 };
+  const pool: PoolHandle = shared(
+    new Mutex<PoolState>(new PoolState(parseConfig(s.url), 1, limits)),
+  );
+  const conn = await borrow(pool);
+  goAway(pool, conn);
+  assert(conn.with((l) => l.isLost), "closed");
+  assertEq(pool.with((p) => p.idleCount), 0);
+  release(pool, await borrow(pool));
+  assertEq(s.log.with((l) => l.connections), 2);
+  pool.with((p) => p.end());
+  s.listener.close();
+}
+
+async function each(db: Pool, sql: string, stop: i64): Promise<i64> {
+  let total: i64 = 0;
+  for await (const x of db.iterate<N, i64[]>(sql, [10], 3)) {
+    if (x.n == stop) {
+      break;
+    }
+    total += x.n;
+  }
+  return total;
+}
+
+const SERIES = "SELECT i::int8 AS n FROM generate_series(1, $1::int4) AS i";
+
+export async function test_a_pool_gives_rows_and_takes_its_connection_back() {
+  const url = pgUrl();
+  if (url == null) {
+    return;
+  }
+  const db = createPool({ url: url, max: 1, waitTimeout: 20000 });
+  const me: N | null = await db.selectOne("SELECT pg_backend_pid()::int8 AS n");
+  assertEq(await each(db, SERIES, 0), 55);
+  // Left early: rolled back, and the same connection is there for the next.
+  assertEq(await each(db, SERIES, 5), 10);
+  assertEq((await db.selectOne<N>("SELECT pg_backend_pid()::int8 AS n"))?.n, me?.n);
+  await db.batch("CREATE TEMP TABLE iterated (n int8)");
+  const insert = `INSERT INTO iterated ${SERIES} RETURNING n`;
+  assertEq(await each(db, insert, 5), 10);
+  assertEq((await db.selectOne<N>("SELECT count(*) AS n FROM iterated"))?.n, 0);
+  assertEq(await each(db, insert, 0), 55);
+  assertEq((await db.selectOne<N>("SELECT count(*) AS n FROM iterated"))?.n, 10);
+  // An error in the middle.
+  let code = "";
+  try {
+    await each(db, "SELECT 1 / (5 - i) + 0::int8 AS n FROM generate_series(1, $1::int4) AS i", 99);
+  } catch (e) {
+    code = e instanceof PgError ? e.code : "other";
+  }
+  assertEq(code, "22012");
+  assertEq(await each(db, SERIES, 0), 55);
+  assertEq(db.idleCount, 1);
+  db.end();
+}
+
+export async function test_other_statements_go_in_between() {
+  const url = pgUrl();
+  if (url == null) {
+    return;
+  }
+  const c = await connect(url);
+  const portals = "SELECT count(*) AS n FROM pg_cursors WHERE name LIKE 'velt_p%'";
+  await c.transaction(async (tx) => {
+    let total: i64 = 0;
+    for await (const x of tx.iterate<N, i64[]>(SERIES, [7], 2)) {
+      // Two loops inside each other, and a query in both.
+      for await (const y of tx.iterate<N, i64[]>(SERIES, [3], 1)) {
+        const twice: N | null = await tx.queryOne("SELECT $1::int8 * 2 AS n", [x.n * y.n]);
+        total += twice?.n ?? 0;
+      }
+    }
+    assertEq(total, 28 * 6 * 2);
+    // One that is left is closed on the server, before the next statement.
+    for await (const x of tx.iterate<N, i64[]>(SERIES, [7], 2)) {
+      assertEq((await tx.selectOne<N>(portals))?.n, 1);
+      break;
+    }
+    assertEq((await tx.selectOne<N>(portals))?.n, 0);
+  });
+  // Many rows, in pages of the usual size.
+  await c.transaction(async (tx) => {
+    let total: i64 = 0;
+    for await (const x of tx.iterate<N, i64[]>(SERIES, [20000])) {
+      total += x.n;
+    }
+    assertEq(total, 200010000);
+  });
+  c.close();
+}

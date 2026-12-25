@@ -1,10 +1,14 @@
 // sqlite (internal): the functions of SQLite's C API the driver calls, and the constants it needs.
 // Every other file of the driver is plain Velt.
 
-import { CString, Out, Ptr, StrBytes } from "velt/ffi";
+import { CFunction, CString, Out, Ptr, StrBytes } from "velt/ffi";
 
 export declare c type sqlite3;
 export declare c type sqlite3_stmt;
+export declare c type sqlite3_backup;
+export declare c type sqlite3_mutex;
+export declare c type sqlite3_context;
+export declare c type sqlite3_value;
 
 export declare c("sqlite3") function sqlite3_open_v2(
   name: CString,
@@ -27,6 +31,16 @@ export declare c("sqlite3") function sqlite3_exec(
   arg: null,
   error: null,
 ): i32;
+
+export declare c("sqlite3") function sqlite3_malloc64(bytes: u64): Ptr<void> | null;
+export declare c("sqlite3") function sqlite3_free(p: Ptr<void> | null): void;
+export declare c("sqlite3") function sqlite3_interrupt(db: Ptr<sqlite3>): void;
+export declare c("sqlite3") function sqlite3_progress_handler(
+  db: Ptr<sqlite3>,
+  instructions: i32,
+  progress: CFunction<(arg: Ptr<void>) => i32> | null,
+  arg: Ptr<void> | null,
+): void;
 
 export declare c("sqlite3") function sqlite3_error_offset(db: Ptr<sqlite3>): i32;
 export declare c("sqlite3") function sqlite3_prepare_v3(
@@ -73,6 +87,18 @@ export declare c("sqlite3") function sqlite3_errstr(code: i32): Ptr<u8>;
 
 export declare c("sqlite3") function sqlite3_column_count(s: Ptr<sqlite3_stmt>): i32;
 export declare c("sqlite3") function sqlite3_column_name(s: Ptr<sqlite3_stmt>, i: i32): Ptr<u8>;
+export declare c("sqlite3") function sqlite3_column_database_name(
+  s: Ptr<sqlite3_stmt>,
+  i: i32,
+): Ptr<u8> | null;
+export declare c("sqlite3") function sqlite3_column_table_name(
+  s: Ptr<sqlite3_stmt>,
+  i: i32,
+): Ptr<u8> | null;
+export declare c("sqlite3") function sqlite3_column_origin_name(
+  s: Ptr<sqlite3_stmt>,
+  i: i32,
+): Ptr<u8> | null;
 export declare c("sqlite3") function sqlite3_column_decltype(
   s: Ptr<sqlite3_stmt>,
   i: i32,
@@ -90,15 +116,114 @@ export declare c("sqlite3") function sqlite3_column_blob(
 ): Ptr<u8> | null;
 export declare c("sqlite3") function sqlite3_column_bytes(s: Ptr<sqlite3_stmt>, i: i32): i32;
 
+export declare c("sqlite3") function sqlite3_backup_init(
+  to: Ptr<sqlite3>,
+  toName: CString,
+  from: Ptr<sqlite3>,
+  fromName: CString,
+): Ptr<sqlite3_backup> | null;
+export declare c("sqlite3") function sqlite3_backup_step(b: Ptr<sqlite3_backup>, pages: i32): i32;
+export declare c("sqlite3") function sqlite3_backup_remaining(b: Ptr<sqlite3_backup>): i32;
+export declare c("sqlite3") function sqlite3_backup_pagecount(b: Ptr<sqlite3_backup>): i32;
+export declare c("sqlite3") function sqlite3_backup_finish(b: Ptr<sqlite3_backup>): i32;
+export declare c("sqlite3") function sqlite3_sleep(ms: i32): i32;
+
+export declare c("sqlite3") function sqlite3_is_interrupted(db: Ptr<sqlite3>): i32;
+export declare c("sqlite3") function sqlite3_next_stmt(
+  db: Ptr<sqlite3>,
+  s: Ptr<sqlite3_stmt> | null,
+): Ptr<sqlite3_stmt> | null;
+export declare c("sqlite3") function sqlite3_mutex_alloc(kind: i32): Ptr<sqlite3_mutex> | null;
+export declare c("sqlite3") function sqlite3_mutex_free(m: Ptr<sqlite3_mutex>): void;
+export declare c("sqlite3") function sqlite3_mutex_enter(m: Ptr<sqlite3_mutex>): void;
+export declare c("sqlite3") function sqlite3_mutex_try(m: Ptr<sqlite3_mutex>): i32;
+export declare c("sqlite3") function sqlite3_mutex_leave(m: Ptr<sqlite3_mutex>): void;
+export declare c("sqlite3") function sqlite3_create_function_v2(
+  db: Ptr<sqlite3>,
+  name: CString,
+  arity: i32,
+  flags: i32,
+  own: Ptr<void>,
+  call: CFunction<(c: Ptr<sqlite3_context>, n: i32, v: Ptr<Ptr<sqlite3_value>>) => void> | null,
+  step: CFunction<(c: Ptr<sqlite3_context>, n: i32, v: Ptr<Ptr<sqlite3_value>>) => void> | null,
+  end: CFunction<(c: Ptr<sqlite3_context>) => void> | null,
+  forget: CFunction<(own: Ptr<void>) => void> | null,
+): i32;
+export declare c("sqlite3") function sqlite3_user_data(c: Ptr<sqlite3_context>): Ptr<void>;
+export declare c("sqlite3") function sqlite3_aggregate_context(
+  c: Ptr<sqlite3_context>,
+  n: i32,
+): Ptr<void> | null;
+export declare c("sqlite3") function sqlite3_value_type(v: Ptr<sqlite3_value>): i32;
+export declare c("sqlite3") function sqlite3_value_int64(v: Ptr<sqlite3_value>): i64;
+export declare c("sqlite3") function sqlite3_value_double(v: Ptr<sqlite3_value>): f64;
+export declare c("sqlite3") function sqlite3_value_text(v: Ptr<sqlite3_value>): Ptr<u8> | null;
+export declare c("sqlite3") function sqlite3_value_blob(v: Ptr<sqlite3_value>): Ptr<u8> | null;
+export declare c("sqlite3") function sqlite3_value_bytes(v: Ptr<sqlite3_value>): i32;
+export declare c("sqlite3") function sqlite3_result_int64(c: Ptr<sqlite3_context>, v: i64): void;
+export declare c("sqlite3") function sqlite3_result_double(c: Ptr<sqlite3_context>, v: f64): void;
+export declare c("sqlite3") function sqlite3_result_null(c: Ptr<sqlite3_context>): void;
+export declare c("sqlite3") function sqlite3_result_text(
+  c: Ptr<sqlite3_context>,
+  v: StrBytes,
+  n: i32,
+  destructor: Ptr<void>,
+): void;
+export declare c("sqlite3") function sqlite3_result_blob64(
+  c: Ptr<sqlite3_context>,
+  v: readonly u8[],
+  n: u64,
+  destructor: Ptr<void>,
+): void;
+export declare c("sqlite3") function sqlite3_result_error(
+  c: Ptr<sqlite3_context>,
+  v: StrBytes,
+  n: i32,
+): void;
+export declare c("sqlite3") function sqlite3_result_error_code(
+  c: Ptr<sqlite3_context>,
+  code: i32,
+): void;
+
 export declare c("c") function memcpy(dst: u8[], src: Ptr<u8>, n: usize): Ptr<u8>;
+// For the other way: one C function has one declaration.
+export declare c("c") function memmove(dst: Ptr<void>, src: readonly u8[], n: usize): Ptr<void>;
+
+export declare c("sqlite3") function sqlite3_serialize(
+  db: Ptr<sqlite3>,
+  schema: CString,
+  size: Out<i64>,
+  flags: u32,
+): Ptr<u8> | null;
+export declare c("sqlite3") function sqlite3_deserialize(
+  db: Ptr<sqlite3>,
+  schema: CString,
+  bytes: Ptr<u8>,
+  size: i64,
+  room: i64,
+  flags: u32,
+): i32;
 
 export declare c("sqlite3") function sqlite3_limit(db: Ptr<sqlite3>, id: i32, value: i32): i32;
 
 export declare c const SQLITE_OK: i32;
+export declare c const SQLITE_BUSY: i32;
+export declare c const SQLITE_LOCKED: i32;
 export declare c const SQLITE_CANTOPEN: i32;
 export declare c const SQLITE_LIMIT_LENGTH: i32;
 export declare c const SQLITE_ROW: i32;
 export declare c const SQLITE_DONE: i32;
+export declare c const SQLITE_INTERRUPT: i32;
+export declare c const SQLITE_NOMEM: i32;
+
+export declare c const SQLITE_DESERIALIZE_FREEONCLOSE: u32;
+export declare c const SQLITE_DESERIALIZE_READONLY: u32;
+export declare c const SQLITE_DESERIALIZE_RESIZEABLE: u32;
+
+export declare c const SQLITE_MUTEX_RECURSIVE: i32;
+export declare c const SQLITE_UTF8: i32;
+export declare c const SQLITE_DETERMINISTIC: i32;
+export declare c const SQLITE_DIRECTONLY: i32;
 
 export declare c const SQLITE_OPEN_READONLY: i32;
 export declare c const SQLITE_OPEN_READWRITE: i32;

@@ -1,0 +1,211 @@
+// sqlite (internal): `backup`, a copy of an open database in a file of its own.
+//
+// SQLite copies some pages at a time. Between two steps the connection's gate is open, so other
+// tasks go on using it: what they write to a page that was copied, SQLite writes to the copy too.
+// A write of another connection makes it start from the first page again.
+//
+// The copy's own connection is seen by nobody else, but SQLite also uses it when the source is
+// written, so it is only touched inside the source's gate until the copying has ended.
+
+import { Ptr, readCString } from "velt/ffi";
+import { existsSync, removeSync, statSync } from "velt/fs";
+import { Backoff } from "velt/sync";
+import { BackupOptions } from "./backup_options";
+import { cString, errorOf, openState, pragma, State } from "./connection";
+import { SqliteError, sqliteError } from "./errors";
+import {
+  SQLITE_BUSY,
+  SQLITE_DONE,
+  SQLITE_LOCKED,
+  SQLITE_OK,
+  sqlite3_backup,
+  sqlite3_backup_finish,
+  sqlite3_backup_init,
+  sqlite3_backup_pagecount,
+  sqlite3_backup_remaining,
+  sqlite3_backup_step,
+  sqlite3_errstr,
+  sqlite3_sleep,
+} from "./sqlite3";
+
+// How long to sleep before asking again for a lock another connection holds, in milliseconds.
+const NAP: i32 = 5;
+
+const MOST_PAGES: i64 = 2147483647;
+
+// One step's result: SQLite's code, and the pages of the source and those still to copy.
+struct Step {
+  rc: i32;
+  total: i64;
+  left: i64;
+}
+
+// A copy under way.
+class Copying {
+  #from: shared<State>;
+  #to: State;
+  #job: Ptr<sqlite3_backup>;
+  #ended: bool = false;
+
+  constructor(from: shared<State>, to: State, job: Ptr<sqlite3_backup>) {
+    this.#from = from;
+    this.#to = to;
+    this.#job = job;
+  }
+
+  // Copies `pages` more pages; null if the source was closed meanwhile.
+  step(pages: i32): Step | null {
+    const s = this.#from;
+    s.enter();
+    if (!s.open) {
+      s.leave();
+      return null;
+    }
+    // SAFETY: inside the source's gate, and the job is not finished.
+    const rc = unsafe { sqlite3_backup_step(this.#job, pages) };
+    // SAFETY: as above.
+    const total = unsafe { sqlite3_backup_pagecount(this.#job) } as i64;
+    // SAFETY: as above.
+    const left = unsafe { sqlite3_backup_remaining(this.#job) } as i64;
+    s.leave();
+    return { rc: rc, total: total, left: left };
+  }
+
+  // Ends the copy: one that is not complete is taken back. Also right when the source was closed:
+  // SQLite keeps it until this.
+  end(): SqliteError | null {
+    if (this.#ended) {
+      return null;
+    }
+    this.#ended = true;
+    this.#from.enter();
+    // SAFETY: inside the source's gate, and nothing uses the job after this.
+    unsafe {
+      sqlite3_backup_finish(this.#job);
+    }
+    this.#from.leave();
+    return this.#to.close();
+  }
+
+  // Drop hook, for a `progress` that panics.
+  [Symbol.dispose]() {
+    this.end();
+  }
+}
+
+function failed(rc: i32, path: string): SqliteError {
+  // SAFETY: SQLite's text for a code is NUL-terminated and never freed.
+  const why = unsafe { readCString(sqlite3_errstr(rc)) };
+  return sqliteError(rc, `backup to ${path}: ${why}`);
+}
+
+function start(s: shared<State>, path: string): Copying | SqliteError {
+  const main = cString("main");
+  if (main instanceof SqliteError) {
+    return main;
+  }
+  let to: State;
+  try {
+    // It never waits for a lock itself: that would keep the source's gate shut.
+    to = openState(path, false, true, 0);
+  } catch (e) {
+    return e;
+  }
+  s.enter();
+  if (!s.open) {
+    const closed = s.closedError();
+    s.leave();
+    to.close();
+    return closed;
+  }
+  // SAFETY: inside the source's gate, both connections are open, and the name is NUL-terminated.
+  const job = unsafe { sqlite3_backup_init(to.db, main, s.db, main) };
+  s.leave();
+  if (job === null) {
+    const e = errorOf(to.db);
+    to.close();
+    return e;
+  }
+  return new Copying(s, to, job);
+}
+
+// Copies until all is copied; `timeout` is how long to wait for a lock, in milliseconds.
+function copy(
+  s: shared<State>,
+  path: string,
+  opts: BackupOptions,
+  timeout: f64,
+): SqliteError | null {
+  const job = start(s, path);
+  if (job instanceof SqliteError) {
+    return job;
+  }
+  const asked = opts.pages ?? 1000;
+  const pages = (asked <= 0 ? -1 : asked > MOST_PAGES ? MOST_PAGES : asked) as i32;
+  let error: SqliteError | null = null;
+  let since = performance.now();
+  while (true) {
+    const step = job.step(pages);
+    if (step == null) {
+      error = s.closedError();
+      break;
+    }
+    const kind = step.rc & 255;
+    if (kind == SQLITE_BUSY || kind == SQLITE_LOCKED) {
+      if (performance.now() - since >= timeout) {
+        error = failed(step.rc, path);
+        break;
+      }
+      // SAFETY: it only sleeps.
+      unsafe {
+        sqlite3_sleep(NAP);
+      }
+      continue;
+    }
+    if (step.rc != SQLITE_OK && step.rc != SQLITE_DONE) {
+      error = failed(step.rc, path);
+      break;
+    }
+    opts.progress?.(step.total - step.left, step.total);
+    if (step.rc == SQLITE_DONE) {
+      break;
+    }
+    since = performance.now();
+    letOthersIn();
+  }
+  const closing = job.end();
+  return error ?? closing;
+}
+
+// A thread that waits at the gate asks for it over and over, so it gets in while this one spins.
+function letOthersIn() {
+  const pause = Backoff.create();
+  while (!pause.completed) {
+    pause.snooze();
+  }
+  pause.snooze();
+}
+
+/** Copies the database to the file `path` (see `Database.backup`). */
+export function backup(s: shared<State>, path: string, opts: BackupOptions): SqliteError | null {
+  const timeout = pragma(s, "busy_timeout");
+  if (timeout instanceof SqliteError) {
+    return timeout;
+  }
+  const isNew = !existsSync(path);
+  const error = copy(s, path, opts, parseFloat(timeout));
+  if (error == null) {
+    return null;
+  }
+  if (isNew) {
+    // SQLite made the file and took back what it wrote. A file that is not empty is not from here.
+    try {
+      if (statSync(path).size == 0) {
+        removeSync(path);
+      }
+    } catch (e) {
+      // Not made after all, or not to be removed: the backup's own error says more.
+    }
+  }
+  return s.note(error);
+}

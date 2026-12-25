@@ -9,4 +9,6 @@ export struct Taken {
   status: u8;
   conn: Conn | null;
   wait: Channel<Grant> | null;
+  /** How long to wait for it, in milliseconds; 0 for no limit. */
+  limit: i64;
 }

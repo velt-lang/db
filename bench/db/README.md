@@ -21,7 +21,9 @@ package compiles its own SQLite from `packages/sqlite/native` (with the zig Velt
 one `rusqlite` bundles must be the same version, or the race measures two versions. Postgres and
 Redis come from `BENCH_PG_URL` / `BENCH_REDIS_URL`, falling back to the `VELT_TEST_PG_URL` /
 `VELT_TEST_REDIS_URL` that `scripts/services.sh start` writes to `target/services/env.sh` (source
-it first); a backend without a URL shows as `n/a`. Every run
+it first); a backend without a URL shows as `n/a`. On macOS, PostgreSQL doesn't start without a
+locale ("postmaster became multithreaded during startup" in `target/services/pg.log`): where `LC_ALL`
+and `LANG` are unset, run `export LC_ALL=en_US.UTF-8` before `scripts/services.sh start`. Every run
 uses its own table (`bench_db_<lang>_<unique>`, dropped at the end) or key prefix
 (`<lang>-bench-db:<unique>:`, deleted at the end; never `FLUSHALL`).
 

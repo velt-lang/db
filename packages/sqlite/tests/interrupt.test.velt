@@ -1,0 +1,298 @@
+// `interrupt` and `statementTimeout`: what stops a call that takes too long, and what the connection
+// is like afterwards.
+import { open, Database, RowIterator, SqliteError } from "../src/lib";
+
+struct N {
+  n: i64;
+}
+
+// Counts for ever, giving no row.
+const ENDLESS: string =
+  "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT count(*) AS n FROM c";
+
+// Gives a row at once, and then looks for the second one for ever.
+const ONE_THEN_ENDLESS: string =
+  "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT i AS n FROM c WHERE i < 2";
+
+function codeOf(fn: () => void throws SqliteError): string {
+  try {
+    fn();
+    return "ok";
+  } catch (e) {
+    return `${e.code}: ${e.message}`;
+  }
+}
+
+// Interrupts until `done`: one that comes before the other task has started does nothing.
+async function interruptUntil(db: Database, done: shared<Atomic<bool>>) {
+  while (!done.load("acquire")) {
+    db.interrupt();
+    await sleep(1); // timing: gives the other task time to start
+  }
+}
+
+async function interrupted(db: Database, fn: () => void throws SqliteError): Promise<string> {
+  const done = shared(new Atomic<bool>(false));
+  const other = spawn(interruptUntil(db, done));
+  const code = codeOf(fn);
+  done.store(true, "release");
+  await other;
+  return code;
+}
+
+export async function test_interrupt_stops_each_kind_of_call() {
+  const db = open(":memory:");
+  const s = db.prepare(ENDLESS);
+  assertEq(
+    await interrupted(db, () => {
+      s.run();
+    }),
+    "SQLITE_INTERRUPT: interrupted",
+  );
+  assertEq(
+    await interrupted(db, () => {
+      s.get<N>();
+    }),
+    "SQLITE_INTERRUPT: interrupted",
+  );
+  assertEq(
+    await interrupted(db, () => {
+      s.all<N>();
+    }),
+    "SQLITE_INTERRUPT: interrupted",
+  );
+  assert(
+    (await interrupted(db, () => db.exec(ENDLESS))).startsWith("SQLITE_INTERRUPT: interrupted"),
+    "exec",
+  );
+  const rows = db.prepare(ONE_THEN_ENDLESS).iterate<N>();
+  assertEq(
+    await interrupted(db, () => {
+      while (!rows.next().done) {}
+    }),
+    "SQLITE_INTERRUPT: interrupted",
+  );
+  assert(rows.next().done, "the run has ended");
+  // The connection goes on as before.
+  const one: N | null = db.prepare("SELECT 1 AS n").get();
+  assertEq(one?.n, 1);
+  db.close();
+}
+
+// The message blames the limit only if that was it.
+export async function test_interrupt_of_a_call_with_a_limit() {
+  const db = open(":memory:", { statementTimeout: 60000 });
+  const s = db.prepare(ENDLESS);
+  assertEq(
+    await interrupted(db, () => {
+      s.run();
+    }),
+    "SQLITE_INTERRUPT: interrupted",
+  );
+  db.close();
+}
+
+export function test_interrupt_with_nothing_running_does_nothing() {
+  const db = open(":memory:");
+  db.interrupt();
+  const one: N | null = db.prepare("SELECT 1 AS n").get();
+  assertEq(one?.n, 1);
+  db.close();
+  assertEq(codeOf(() => db.interrupt()), "SQLITE_MISUSE: The database connection is not open");
+}
+
+// An iterator that is open counts as running, also between two rows.
+export function test_interrupt_reaches_an_open_iterator() {
+  const db = open(":memory:");
+  const rows: RowIterator<N> = db.prepare("SELECT 1 AS n UNION ALL SELECT 2").iterate();
+  assert(!rows.next().done, "a row");
+  db.interrupt();
+  assertEq(
+    codeOf(() => {
+      rows.next();
+    }),
+    "SQLITE_INTERRUPT: interrupted",
+  );
+  const one: N | null = db.prepare("SELECT 1 AS n").get();
+  assertEq(one?.n, 1);
+  db.close();
+}
+
+// A write that is stopped inside a transaction takes the transaction with it.
+export function test_a_stopped_write_rolls_its_transaction_back() {
+  const db = open(":memory:");
+  db.exec("CREATE TABLE t (n INTEGER)");
+  const endless = db.prepare(
+    "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) INSERT INTO t SELECT i FROM c",
+    { statementTimeout: 20 },
+  );
+  assertEq(
+    codeOf(() => {
+      db.transaction(() => {
+        db.exec("INSERT INTO t VALUES (0)");
+        endless.run();
+        return 0;
+      });
+    }),
+    "SQLITE_INTERRUPT: interrupted: it took longer than 20 ms",
+  );
+  assert(!db.inTransaction, "no transaction is open");
+  const left: N | null = db.prepare("SELECT count(*) AS n FROM t").get();
+  assertEq(left?.n, 0);
+  db.close();
+}
+
+export function test_a_limit_stops_each_kind_of_call() {
+  const db = open(":memory:", { statementTimeout: 20 });
+  const late = "SQLITE_INTERRUPT: interrupted: it took longer than 20 ms";
+  const s = db.prepare(ENDLESS);
+  for (const fn of [
+    () => {
+      s.run();
+    },
+    () => {
+      s.get<N>();
+    },
+    () => {
+      s.all<N>();
+    },
+    () => {
+      db.exec(ENDLESS);
+    },
+  ]) {
+    const t0 = performance.now();
+    assertEq(codeOf(fn), late);
+    const took = performance.now() - t0;
+    assert(took >= 20 && took < 5000, `20 ms, not ${took}`);
+  }
+  const rows = db.prepare(ONE_THEN_ENDLESS).iterate<N>();
+  assertEq(rows.next().value?.n, 1);
+  assertEq(
+    codeOf(() => {
+      rows.next();
+    }),
+    late,
+  );
+  assert(rows.next().done, "the run has ended");
+  // Calls that are quick enough are not touched.
+  const one: N | null = db.prepare("SELECT 1 AS n").get();
+  assertEq(one?.n, 1);
+  assertEq(db.pragma("user_version"), "0");
+  db.close();
+}
+
+// The time between two rows is the program's.
+export async function test_a_limit_is_for_each_row() {
+  const db = open(":memory:");
+  const s = db.prepare("SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3", {
+    statementTimeout: 200,
+  });
+  const seen: i64[] = [];
+  for (const row of s.iterate<N>()) {
+    seen.push(row.n);
+    await sleep(100); // timing: three times this is more than the limit
+  }
+  assertEq(seen, [1, 2, 3]);
+  db.close();
+}
+
+// A statement's own limit goes before the connection's, also for the same SQL, which is compiled once.
+export function test_whose_limit_counts() {
+  const db = open(":memory:", { statementTimeout: 20 });
+  const count = (
+    n: i64,
+  ): string => `WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < ${n}) SELECT count(*) AS n FROM c`;
+  // As many as take longer than the connection's limit, on any machine.
+  let n: i64 = 100000;
+  while (
+    codeOf(() => {
+      db.prepare(count(n)).get<N>();
+    }) ==
+    "ok"
+  ) {
+    n *= 4;
+  }
+  n *= 4; // well past it, for the comparison below
+  const free: N | null = db.prepare(count(n), { statementTimeout: Infinity }).get();
+  assertEq(free?.n, n);
+  assertEq(
+    codeOf(() => {
+      db.prepare(ENDLESS, { statementTimeout: 40 }).get<N>();
+    }),
+    "SQLITE_INTERRUPT: interrupted: it took longer than 40 ms",
+  );
+  assertEq(
+    codeOf(() => {
+      db.prepare(count(n)).get<N>();
+    }),
+    "SQLITE_INTERRUPT: interrupted: it took longer than 20 ms",
+  );
+  db.close();
+}
+
+export function test_limits_must_be_positive() {
+  const db = open(":memory:", { statementTimeout: Infinity });
+  const wrong = "SQLITE_MISUSE: statementTimeout must be at least 1 millisecond";
+  for (const ms of [0, -5, 0.5, 0.0 / 0.0]) {
+    assertEq(
+      codeOf(() => {
+        open(":memory:", { statementTimeout: ms });
+      }),
+      wrong,
+    );
+    assertEq(
+      codeOf(() => {
+        db.prepare("SELECT 1", { statementTimeout: ms });
+      }),
+      wrong,
+    );
+  }
+  const one: N | null = db.prepare("SELECT 1 AS n", { statementTimeout: 1e300 }).get();
+  assertEq(one?.n, 1);
+  db.close();
+}
+
+async function readsUntilClosed(db: Database): Promise<i64> {
+  let wrong: i64 = 0;
+  while (true) {
+    const code = codeOf(() => {
+      db.prepare("SELECT 1 AS n").get<N>();
+    });
+    if (code.startsWith("SQLITE_MISUSE")) {
+      return wrong;
+    }
+    if (code != "ok" && !code.startsWith("SQLITE_INTERRUPT")) {
+      wrong++;
+    }
+    await yieldNow();
+  }
+}
+
+async function interruptsUntilClosed(db: Database): Promise<i64> {
+  let n: i64 = 0;
+  while (codeOf(() => db.interrupt()) == "ok") {
+    n++;
+    await yieldNow();
+  }
+  return n;
+}
+
+// Interrupting while other tasks read and the connection is closed: SQLite must not be asked to
+// interrupt a connection that is gone.
+export async function test_interrupts_race_with_reads_and_close() {
+  for (let round = 0; round < 20; round++) {
+    const db = open(":memory:", { statementTimeout: 60000 });
+    const reads: Promise<i64>[] = [];
+    const stops: Promise<i64>[] = [];
+    for (let i = 0; i < 3; i++) {
+      reads.push(spawn(readsUntilClosed(db)));
+      stops.push(spawn(interruptsUntilClosed(db)));
+    }
+    await sleep(3); // timing: any moment will do
+    db.close();
+    for (const wrong of await Promise.all(reads)) {
+      assertEq(wrong, 0);
+    }
+    await Promise.all(stops);
+  }
+}

@@ -1,0 +1,149 @@
+// redis (internal): the replies of the stream commands, read from the flat nodes of a `RawReply`.
+
+import { RawReply } from "./raw_reply";
+import { nodeText, unexpected } from "./reply";
+import { ARRAY, NIL } from "./resp";
+import { asBytes, textAt } from "./text";
+import { Claimed, PendingSummary, StreamEntry } from "./stream_types";
+
+// Goes through a reply's nodes, which come in the order they were sent: an array, then its elements.
+class Walk {
+  private r: RawReply;
+  private at: usize = 0;
+
+  constructor(r: RawReply) {
+    this.r = r;
+  }
+
+  // Whether the next value is missing; then it is taken.
+  nil(): bool {
+    const is = this.at < this.r.nodes.length && this.r.nodes[this.at].tag == NIL;
+    if (is) {
+      this.at++;
+    }
+    return is;
+  }
+
+  // The length of the next value, an array.
+  array(): usize {
+    if (this.at >= this.r.nodes.length || this.r.nodes[this.at].tag != ARRAY) {
+      throw unexpected(this.r);
+    }
+    this.at++;
+    return this.r.nodes[this.at - 1].num as usize;
+  }
+
+  // Where the next value, one that is no array, is.
+  next(): usize {
+    if (this.at >= this.r.nodes.length || this.r.nodes[this.at].tag == ARRAY) {
+      throw unexpected(this.r);
+    }
+    this.at++;
+    return this.at - 1;
+  }
+
+  text(use: string): string {
+    const i = this.next();
+    return nodeText(this.r, i, use);
+  }
+}
+
+/** How a value is read: as text (`use` is what the error of one that is not names) or as bytes. */
+export type Read<V> = (r: RawReply, i: usize) => V;
+
+/** Values as text; `use` is what reads ones that are not. */
+export function textValues(use: string): Read<string> {
+  return (r, i) => nodeText(r, i, use);
+}
+
+/** Values as the bytes that are stored. */
+export function byteValues(r: RawReply, i: usize): u8[] {
+  return asBytes(textAt(r, i));
+}
+
+// What reads a stream whose ids, keys or fields are not text. (Ids always are.)
+const RAW: string = "call and asBytes()";
+
+function entry<V>(w: Walk, r: RawReply, read: Read<V>): StreamEntry<V> {
+  w.array();
+  const id = w.text(RAW);
+  if (w.nil()) {
+    return { id: id, fields: null };
+  }
+  const n = w.array();
+  const fields = new Map<string, V>();
+  for (let i: usize = 0; i + 1 < n; i += 2) {
+    const field = w.text(RAW);
+    fields.set(field, read(r, w.next()));
+  }
+  return { id: id, fields: fields };
+}
+
+function entries<V>(w: Walk, r: RawReply, read: Read<V>): StreamEntry<V>[] {
+  const n = w.array();
+  const out: StreamEntry<V>[] = [];
+  out.reserve(n);
+  for (let i: usize = 0; i < n; i++) {
+    // Redis 6.2 has nil where `xautoclaim` found an entry that was deleted.
+    if (!w.nil()) {
+      out.push(entry(w, r, read));
+    }
+  }
+  return out;
+}
+
+/** The entries of one stream (`xrange`). */
+export function replyEntries<V>(r: RawReply, read: Read<V>): StreamEntry<V>[] {
+  return entries(new Walk(r), r, read);
+}
+
+/** The entries of several streams by key (`xread`); empty if there were none in time. */
+export function replyStreams<V>(r: RawReply, read: Read<V>): Map<string, StreamEntry<V>[]> {
+  const out = new Map<string, StreamEntry<V>[]>();
+  const w = new Walk(r);
+  if (w.nil()) {
+    return out;
+  }
+  const n = w.array();
+  for (let i: usize = 0; i < n; i++) {
+    w.array();
+    const key = w.text(RAW);
+    out.set(key, entries(w, r, read));
+  }
+  return out;
+}
+
+/** What `xautoclaim` took over. */
+export function replyClaimed<V>(r: RawReply, read: Read<V>): Claimed<V> {
+  const w = new Walk(r);
+  const parts = w.array();
+  const next = w.text(RAW);
+  const claimed = entries(w, r, read);
+  const deleted: string[] = [];
+  if (parts > 2) {
+    const n = w.array();
+    for (let i: usize = 0; i < n; i++) {
+      deleted.push(w.text(RAW));
+    }
+  }
+  return { next: next, entries: claimed, deleted: deleted };
+}
+
+/** `XPENDING key group`. */
+export function replyPending(r: RawReply): PendingSummary {
+  const w = new Walk(r);
+  w.array();
+  const count = r.nodes[w.next()].num;
+  const first = w.nil() ? null : w.text(RAW);
+  const last = w.nil() ? null : w.text(RAW);
+  const consumers = new Map<string, i64>();
+  if (!w.nil()) {
+    const n = w.array();
+    for (let i: usize = 0; i < n; i++) {
+      w.array();
+      const name = w.text(RAW);
+      consumers.set(name, parseInt(w.text(RAW), 10) as i64);
+    }
+  }
+  return { count: count, first: first, last: last, consumers: consumers };
+}

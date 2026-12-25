@@ -1,0 +1,129 @@
+// postgres (internal): `Mailbox`, a listener's notifications that nobody took yet, or the calls of
+// `next()` that wait for one. It lives behind the listener's lock (listening.velt), where a call is
+// answered too: once, and if its task is gone, what it was handed is still in its channel and goes to
+// another (`leave`).
+
+import { Channel, channel } from "velt/sync";
+import { PgNotification } from "./notification";
+
+/** What a waiting `next()` gets: a notification, or `GAVE_UP` or `TIME_UP`. */
+export struct Handed {
+  note: PgNotification | null;
+  mark: u8;
+}
+
+export const NOTE: u8 = 0;
+/** None will come: `Listening.why` says why. */
+export const GAVE_UP: u8 = 1;
+/** Its time is up. */
+export const TIME_UP: u8 = 2;
+
+/** A `next()` in line. */
+export struct Taker {
+  id: i64;
+  hand: Channel<Handed>;
+}
+
+// Past this many notifications taken from the front, they are dropped once they are half of the array.
+const COMPACT_FROM: usize = 32;
+
+/** The notifications to take, or the calls waiting for one (see the module header). */
+export class Mailbox {
+  // `notes[head..]` are there to take, the oldest first.
+  private notes: (PgNotification | null)[] = [];
+  private head: usize = 0;
+  // The calls that wait, the first one first.
+  private takers: Taker[] = [];
+  private lastId: i64 = 0;
+
+  /** The oldest notification; null without one. */
+  take(): PgNotification | null {
+    if (this.head == this.notes.length) {
+      return null;
+    }
+    const n = this.notes[this.head];
+    this.notes[this.head] = null;
+    this.head++;
+    if (this.head == this.notes.length) {
+      this.notes.length = 0;
+      this.head = 0;
+    } else if (this.head >= COMPACT_FROM && this.head * 2 >= this.notes.length) {
+      this.notes = this.notes.slice(this.head as i64);
+      this.head = 0;
+    }
+    return n;
+  }
+
+  /** A place in line for the next notification. */
+  wait(): Taker {
+    this.lastId++;
+    const taker: Taker = { id: this.lastId, hand: channel<Handed>(1) };
+    this.takers.push(taker);
+    return taker;
+  }
+
+  /** Hands `n` to the call that waits longest, or keeps it. */
+  deliver(n: PgNotification) {
+    if (!this.hand(n)) {
+      this.notes.push(n);
+    }
+  }
+
+  /** `deliver` of one that was handed to a call that is gone: it is older than those kept. */
+  deliverAgain(n: PgNotification) {
+    if (this.hand(n)) {
+      return;
+    }
+    if (this.head > 0) {
+      this.head--;
+      this.notes[this.head] = n;
+    } else {
+      this.notes.unshift(n);
+    }
+  }
+
+  private hand(n: PgNotification): bool {
+    const taker = this.takers.shift() ?? null;
+    if (taker == null) {
+      return false;
+    }
+    taker.hand.trySend({ note: n, mark: NOTE });
+    return true;
+  }
+
+  /** The call `id` has waited long enough, if it still waits. */
+  expire(id: i64) {
+    this.withdraw(id)?.hand.trySend({ note: null, mark: TIME_UP });
+  }
+
+  /** Takes the call `id` out of line; null if it was answered. */
+  withdraw(id: i64): Taker | null {
+    const at = this.takers.findIndex((t) => t.id == id);
+    if (at < 0) {
+      return null;
+    }
+    const taker = this.takers[at];
+    this.takers.splice(at, 1);
+    return taker;
+  }
+
+  /** Tells every call that waits to give up; false if none does. */
+  giveUp(): bool {
+    const takers = this.takers;
+    this.takers = [];
+    for (const t of takers) {
+      t.hand.trySend({ note: null, mark: GAVE_UP });
+    }
+    return takers.length > 0;
+  }
+
+  /** The listener is closed: every call that waits gets nothing. */
+  close() {
+    for (const t of this.takers) {
+      t.hand.close();
+    }
+    this.takers = [];
+    this.notes = [];
+    this.head = 0;
+  }
+}

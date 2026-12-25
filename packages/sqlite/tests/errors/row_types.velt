@@ -13,4 +13,7 @@ function main() {
   db.prepare("SELECT 1 AS v").all<Anything>();
   db.prepare("SELECT 1 AS v").all<Nested>();
   db.prepare("SELECT 1 AS v").all<Hidden>();
+  db.prepare("SELECT 1 AS v").all<[i64, any]>();
+  db.prepare("SELECT 1 AS v").all<Date[]>();
+  db.prepare("SELECT 1 AS v").all<readonly [i64, ...string[]]>();
 }

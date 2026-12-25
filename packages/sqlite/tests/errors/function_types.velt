@@ -1,0 +1,23 @@
+// What SQL can't pass to a function or take from one: the error is where the function is made.
+import { open } from "../../src/lib";
+
+type Point = { x: i64 };
+
+function main() {
+  const db = open(":memory:");
+  db.function("f", (at: Date) => 1);
+  db.function("f", (p: Point) => 1);
+  db.function("f", (first: i64, xs: string[]) => 1);
+  db.function("f", (n: i64): Point => ({ x: n }));
+  db.function("f", (n: i64) => [n]);
+  db.aggregate("f", {
+    start: () => 0 as i64,
+    step: (s: i64, at: Date) => s,
+    result: (s: i64) => s,
+  });
+  db.aggregate("f", {
+    start: () => 0 as i64,
+    step: (s: i64, n: i64) => s,
+    result: (s: i64) => [s],
+  });
+}

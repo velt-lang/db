@@ -1,0 +1,83 @@
+// sqlite (internal): the generators of functions/generated.velt, run at compile time: the call of an
+// SQL function of the program. Its arguments are read into the types of its parameters, as a row is
+// read by position, and its result is handed over as a statement's parameter is.
+//
+// (In a module of their own: the compiler doesn't find the functions of a generator module that two
+// files of declarations name.)
+
+import { InstanceRequest, Model, Output, Type } from "velt/generate";
+import { Binding } from "../../rows/generate/params";
+import { Reader } from "../../rows/generate/rows";
+
+/** Is `t` what the compiler takes the parameters of `() => ...` for, `any[]`: none? */
+function isNone(model: Model, t: Type): bool {
+  return t.kind == "array" && model.type(t.args[0]).kind == "any";
+}
+
+/** The generator of `arityOf<P>(): i32`. */
+export function arityOf(req: InstanceRequest, out: Output): void {
+  const t = req.model.type(req.args[0]);
+  if (isNone(req.model, t)) {
+    out.line(`return 0;`);
+  } else {
+    out.line(`return ${t.kind == "tuple" ? (t.args.length as i64) : -1};`);
+  }
+}
+
+// Writes the code that reads the arguments, `req`'s first type; what to write between the
+// parentheses of the call, or null after an error.
+function read(req: InstanceRequest, out: Output): string | null {
+  const t = req.model.type(req.args[0]);
+  if (isNone(req.model, t)) {
+    return "";
+  }
+  const reader = new Reader(req, out);
+  reader.ofCall = true;
+  if (reader.refusesParameters()) {
+    return null;
+  }
+  reader.start();
+  if (t.kind == "tuple") {
+    return reader.elements("-1").join(", ");
+  }
+  reader.one("-1");
+  return "...x";
+}
+
+// Writes the code that makes the call `call`, which returns a `t`, and hands that over to `to`.
+function give(req: InstanceRequest, out: Output, t: Type, call: string, to: string): void {
+  const binding = new Binding(req, out);
+  binding.to = to;
+  if (t.kind == "void") {
+    out.line(`${call};`);
+    out.line(`${to}.null();`);
+  } else if (binding.gives(t)) {
+    out.line(`const given = ${call};`);
+    binding.value(t, "given");
+  } else {
+    out.error(`the result of an SQL function cannot be \`${t.display}\``, -1);
+  }
+}
+
+/** The generator of `callInto<P, R>(src, to, program)`. */
+export function callInto(req: InstanceRequest, out: Output): void {
+  const args = read(req, out);
+  if (args != null) {
+    give(req, out, req.model.type(req.args[1]), `${req.params[2]}.fn(${args})`, req.params[1]);
+  }
+}
+
+/** The generator of `stepInto<P, S>(src, group, step)`. */
+export function stepInto(req: InstanceRequest, out: Output): void {
+  const args = read(req, out);
+  if (args != null) {
+    const state = `${req.params[1]}.state`;
+    out.line(`${state} = ${req.params[2]}.fn(${state}${args.length > 0 ? ", " : ""}${args});`);
+  }
+}
+
+/** The generator of `finishInto<S, R>(to, group, finish)`. */
+export function finishInto(req: InstanceRequest, out: Output): void {
+  const call = `${req.params[2]}.fn(${req.params[1]}.state)`;
+  give(req, out, req.model.type(req.args[1]), call, req.params[0]);
+}

@@ -1,0 +1,138 @@
+// sqlite (internal): `Calling`, whether an SQL function of the program is running on a connection,
+// and on which thread.
+//
+// Such a function runs inside the connection's gate, on the thread that is in there. When it uses
+// the same connection it would wait at the gate for itself, while any other thread only waits its
+// turn. What tells the two apart is a mutex of SQLite's that the thread holds during the call: of a
+// recursive one, only the thread that holds it gets another hold.
+
+import { Ptr } from "velt/ffi";
+import { SqliteError } from "../errors";
+import { progress } from "../time_limit";
+import {
+  sqlite3_mutex,
+  sqlite3_mutex_alloc,
+  sqlite3_mutex_enter,
+  sqlite3_mutex_free,
+  sqlite3_mutex_leave,
+  sqlite3_mutex_try,
+  SQLITE_MUTEX_RECURSIVE,
+  SQLITE_OK,
+} from "../sqlite3";
+
+// What the call that runs on the connection has to do with its functions.
+class Current {
+  // When it has to end (time_limit.velt); null without a limit.
+  deadline: Ptr<void> | null = null;
+  // The error a function threw, while it is `waiting` to be the call's.
+  code: string = "";
+  message: string = "";
+  waiting: bool = false;
+}
+
+/** The calls of SQL functions on one connection: one at a time, since the gate lets one thread in. */
+export class Calling {
+  private mutex: Ptr<sqlite3_mutex> | null;
+  private running: Atomic<bool> = new Atomic<bool>(false);
+  private current: shared<Mutex<Current>> = shared(new Mutex<Current>(new Current()));
+
+  constructor() {
+    // SAFETY: SQLite is initialized once a connection is open.
+    this.mutex = unsafe { sqlite3_mutex_alloc(SQLITE_MUTEX_RECURSIVE) };
+  }
+
+  /** A function begins, on this thread; false without memory for the mutex. */
+  begin(): bool {
+    const m = this.mutex;
+    if (m === null) {
+      return false;
+    }
+    // SAFETY: the mutex is freed with this object.
+    unsafe {
+      sqlite3_mutex_enter(m);
+    }
+    this.running.store(true, "release");
+    return true;
+  }
+
+  /** It has returned. */
+  end() {
+    this.running.store(false, "release");
+    const m = this.mutex;
+    if (m !== null) {
+      // SAFETY: this thread entered it in `begin`.
+      unsafe {
+        sqlite3_mutex_leave(m);
+      }
+    }
+  }
+
+  /** Whether this thread is running one now. */
+  here(): bool {
+    const m = this.mutex;
+    if (m === null || !this.running.load("acquire")) {
+      return false;
+    }
+    // SAFETY: the mutex is freed with this object; it never waits.
+    if (unsafe { sqlite3_mutex_try(m) } != SQLITE_OK) {
+      return false;
+    }
+    // Another thread's function may have returned just before: asked again, now that no other
+    // thread can begin one.
+    const mine = this.running.load("acquire");
+    // SAFETY: this thread has just entered it.
+    unsafe {
+      sqlite3_mutex_leave(m);
+    }
+    return mine;
+  }
+
+  /** A call begins that has to end at `deadline`, or null: it is over, or has no limit. */
+  timed(deadline: Ptr<void> | null) {
+    this.current.with((c) => {
+      c.deadline = deadline;
+    });
+  }
+
+  /** Whether the time of the call that runs is up. */
+  late(): bool {
+    return this.current.with((c) => {
+      const deadline = c.deadline;
+      return deadline !== null && progress(deadline) != 0;
+    });
+  }
+
+  /** A function threw `e`: SQLite stops the statement, whose failure this is (`own`). */
+  threw(e: SqliteError) {
+    const code = e.code.clone();
+    const message = e.message.clone();
+    this.current.with((c) => {
+      c.code = code;
+      c.message = message;
+      c.waiting = true;
+    });
+  }
+
+  /** `e`, a failure of the connection, or the error a function threw if that is where it is from. */
+  own(e: SqliteError): SqliteError {
+    const message = e.message.clone();
+    const code = this.current.with((c) => {
+      const same = c.waiting && message == c.message;
+      c.waiting = false;
+      return same ? c.code.clone() : "";
+    });
+    return code.length == 0 ? e : new SqliteError(code, message);
+  }
+
+  /** Drop hook. */
+  [Symbol.dispose]() {
+    const m = this.mutex;
+    if (m !== null) {
+      // SAFETY: nobody else has this object any more, so no function runs.
+      unsafe {
+        sqlite3_mutex_free(m);
+      }
+      this.mutex = null;
+    }
+  }
+}

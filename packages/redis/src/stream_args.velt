@@ -1,0 +1,110 @@
+// redis (internal): the arguments of the stream commands.
+
+import { Encoder } from "./encoder";
+import { Payload } from "./payload";
+import { XAddOptions, XReadGroupOptions, XReadOptions } from "./stream_types";
+
+/** `XADD key [NOMKSTREAM] [MAXLEN [~] n] id field value …`. */
+export function xaddPayload<V extends (string | u8[])>(
+  key: string,
+  fields: Map<string, V>,
+  opts: XAddOptions,
+): Payload {
+  const nomkstream = opts.nomkstream ?? false;
+  const about = opts.approximate ?? false;
+  const maxlen = opts.maxlen;
+  const e = new Encoder();
+  const limit: usize = maxlen == null ? 0 : about ? 3 : 2;
+  e.command(3 + (nomkstream ? 1 : 0) + limit + fields.size * 2);
+  e.arg("XADD");
+  e.arg(key);
+  if (nomkstream) {
+    e.arg("NOMKSTREAM");
+  }
+  if (maxlen != null) {
+    e.arg("MAXLEN");
+    if (about) {
+      e.arg("~");
+    }
+    e.arg(`${maxlen}`);
+  }
+  e.arg(opts.id ?? "*");
+  for (const [field, value] of fields) {
+    e.arg(field);
+    e.value(value);
+  }
+  return e.payload();
+}
+
+/** `XREAD [COUNT n] [BLOCK ms] STREAMS key … id …`. */
+export function xreadArgs(streams: Map<string, string>, opts: XReadOptions): string[] {
+  const args = ["XREAD"];
+  limits(args, opts.count ?? null, opts.block ?? null);
+  addStreams(args, streams);
+  return args;
+}
+
+/** `XREADGROUP GROUP group consumer [COUNT n] [BLOCK ms] [NOACK] STREAMS key … id …`. */
+export function xreadgroupArgs(
+  group: string,
+  consumer: string,
+  streams: Map<string, string>,
+  opts: XReadGroupOptions,
+): string[] {
+  const args = ["XREADGROUP", "GROUP", group, consumer];
+  limits(args, opts.count ?? null, opts.block ?? null);
+  if (opts.noack ?? false) {
+    args.push("NOACK");
+  }
+  addStreams(args, streams);
+  return args;
+}
+
+function limits(args: string[], count: i64 | null, block: i64 | null) {
+  if (count != null) {
+    args.push("COUNT");
+    args.push(`${count}`);
+  }
+  if (block != null) {
+    args.push("BLOCK");
+    args.push(`${block}`);
+  }
+}
+
+// Every key, then every id, in the same order.
+function addStreams(args: string[], streams: Map<string, string>) {
+  args.push("STREAMS");
+  for (const key of streams.keys()) {
+    args.push(key);
+  }
+  for (const id of streams.values()) {
+    args.push(id);
+  }
+}
+
+/** `XRANGE key from to [COUNT n]`, or `XREVRANGE`. */
+export function rangeArgs(
+  command: string,
+  key: string,
+  from: string,
+  to: string,
+  count: i64 | null,
+): string[] {
+  const args = [command, key, from, to];
+  limits(args, count, null);
+  return args;
+}
+
+/** `XAUTOCLAIM key group consumer min-idle start [COUNT n]`. */
+export function claimArgs(
+  key: string,
+  group: string,
+  consumer: string,
+  minIdleMs: i64,
+  start: string,
+  count: i64 | null,
+): string[] {
+  const args = ["XAUTOCLAIM", key, group, consumer, `${minIdleMs}`, start];
+  limits(args, count, null);
+  return args;
+}

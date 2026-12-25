@@ -1,0 +1,186 @@
+// Lua scripts, against a real server ($VELT_TEST_REDIS_URL; the tests that need it return at once
+// without it) and fake ones. No test empties the server's script cache, which others may be using:
+// a script the server can't know has a text of its own.
+import { connect, RedisClient, RedisError, RedisReply, RedisScript } from "../src/lib";
+import { redisUrl, freshPrefix, cleanup } from "./support/redis";
+import { listen } from "velt/net";
+import { channel } from "velt/sync";
+
+// At module level, and used from many tasks.
+const ADD_UP_TO = new RedisScript(`
+  local n = redis.call("INCRBY", KEYS[1], ARGV[1])
+  if n > tonumber(ARGV[2]) then
+    redis.call("SET", KEYS[1], ARGV[2])
+    return tonumber(ARGV[2])
+  end
+  return n
+`);
+
+async function outcome(p: Promise<RedisReply, RedisError>): Promise<string> {
+  try {
+    const r = await p;
+    return `${r.kind} ${r.kind == "int" ? `${r.int}` : r.asString() ?? ""}`;
+  } catch (e) {
+    return e.code;
+  }
+}
+
+export async function test_eval() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  assertEq((await c.eval("return 7")).int, 7);
+  const r = await c.eval("return {KEYS[1], KEYS[2], ARGV[1], #ARGV}", ["a", "b"], ["x", "y"]);
+  assertEq(r.items.slice(0, 3).map((i) => i.asString()), ["a", "b", "x"]);
+  assertEq(r.items[3].int, 2);
+  // Bytes go in and come out as they are.
+  const echoed = await c.eval("return ARGV[1]", [], [[255u8, 0u8, 13u8, 10u8]]);
+  assertEq(echoed.asBytes(), [255, 0, 13, 10]);
+  assertEq((await c.eval("return false")).isNull(), true);
+  assertEq(await outcome(c.eval("return redis.error_reply('MINE no')")), "MINE");
+  assertEq(await outcome(c.eval("this is not Lua")), "ERR");
+  assertEq(await c.ping(), "PONG");
+  assertEq(await cleanup(c, p), 0);
+  c.close();
+}
+
+export async function test_a_script_the_server_does_not_know_yet() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const script = new RedisScript(`return redis.call("INCR", KEYS[1]) -- ${p}`);
+  assertEq(await outcome(c.evalsha(script.sha, [`${p}n`])), "NOSCRIPT");
+  assertEq((await script.run(c, [`${p}n`])).int, 1);
+  // Known by now, and by the hash the package worked out.
+  assertEq((await c.evalsha(script.sha, [`${p}n`])).int, 2);
+  assertEq((await script.run(c, [`${p}n`])).int, 3);
+
+  const other = `return "é" -- ${p}`;
+  const sha = await c.scriptLoad(other);
+  assertEq(sha, new RedisScript(other).sha);
+  assertEq((await c.evalsha(sha)).asString(), "é");
+  assertEq(await cleanup(c, p), 1);
+  c.close();
+}
+
+export async function test_scripts_in_a_pipeline_and_a_transaction() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const text = `return redis.call("INCRBY", KEYS[1], ARGV[1]) -- ${p}`;
+  const pl = c.pipeline();
+  pl.evalsha(new RedisScript(text).sha, [`${p}n`], ["1"]);
+  pl.eval(text, [`${p}n`], ["2"]);
+  pl.evalsha(new RedisScript(text).sha, [`${p}n`], ["3"]);
+  pl.eval("return ARGV[1]", [], [[254u8]]);
+  const r = await pl.exec();
+  assert(r[0].isError() && r[0].text.startsWith("NOSCRIPT"), "it was not loaded yet");
+  assertEq(r[1].int, 2);
+  assertEq(r[2].int, 5);
+  assertEq(r[3].asBytes(), [254]);
+  const tx = c.multi();
+  tx.evalsha(new RedisScript(text).sha, [`${p}n`], ["10"]);
+  tx.get(`${p}n`);
+  assertEq((await tx.exec())[1].asString(), "15");
+  assertEq(await cleanup(c, p), 1);
+  c.close();
+}
+
+// What goes over the wire: the hash alone, and the text only after "NOSCRIPT".
+export async function test_the_source_is_sent_only_when_it_is_needed() {
+  const l = await listen("127.0.0.1:0");
+  const heard = channel<string>(8);
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    for (const reply of [
+      "-NOSCRIPT No matching script\r\n",
+      ":1\r\n",
+      ":2\r\n",
+      "-ERR user_script\r\n",
+    ]) {
+      const words = (await s.readString()).split("\r\n");
+      heard.trySend(words.filter((_, i) => i > 0 && i % 2 == 0).join(" "));
+      await s.write(reply);
+    }
+    while ((await s.readString()).length > 0) {}
+    s.close();
+  });
+  const c = await connect(`redis://127.0.0.1:${l.port}`);
+  const script = new RedisScript("return 1");
+  assertEq(script.sha, "e0e1f9fabfc9d4800c877a703b823ac0578ff8db");
+  assertEq(await outcome(script.run(c, ["k"], ["v"])), "int 1");
+  assertEq(await outcome(script.run(c, ["k"], ["v"])), "int 2");
+  assertEq(await outcome(script.run(c)), "ERR");
+  c.close();
+  const all: (string | null)[] = [];
+  for (let i = 0; i < 4; i++) {
+    all.push(await heard.receive());
+  }
+  assertEq(all, [
+    `EVALSHA ${script.sha} 1 k v`,
+    "EVAL return 1 1 k v",
+    `EVALSHA ${script.sha} 1 k v`,
+    `EVALSHA ${script.sha} 0`,
+  ]);
+}
+
+// A script whose connection is lost may have run, so it is not sent again.
+export async function test_a_lost_connection_does_not_run_a_script_twice() {
+  const l = await listen("127.0.0.1:0");
+  const heard = channel<string>(2);
+  spawn(async () => {
+    const first = await l.accept();
+    await first.readString();
+    first.close();
+    const second = await l.accept();
+    l.close();
+    heard.trySend(await second.readString());
+    await second.write("+PONG\r\n");
+    while ((await second.readString()).length > 0) {}
+    second.close();
+  });
+  const c = await connect(`redis://127.0.0.1:${l.port}`);
+  assertEq(await outcome(new RedisScript("return 1").run(c)), "ECONNRESET");
+  assertEq(await c.ping(), "PONG");
+  assertEq(await heard.receive(), "*1\r\n$4\r\nPING\r\n");
+  c.close();
+}
+
+async function adds(c: RedisClient, key: string): Promise<i64> {
+  let last: i64 = 0;
+  for (let i = 0; i < 20; i++) {
+    last = (await ADD_UP_TO.run(c, [key], ["1", "700"])).int;
+  }
+  return last;
+}
+
+export async function test_many_tasks_share_a_script() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const tasks: Promise<i64, RedisError>[] = [];
+  for (let t = 0; t < 40; t++) {
+    tasks.push(spawn(adds(c, `${p}n`)));
+  }
+  let highest: i64 = 0;
+  for (const n of await Promise.all(tasks)) {
+    highest = n > highest ? n : highest;
+  }
+  assertEq(highest, 700);
+  assertEq(await c.get(`${p}n`), "700");
+  assertEq(await cleanup(c, p), 1);
+  c.close();
+}

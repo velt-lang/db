@@ -1,0 +1,12 @@
+// `Aggregate`: what `Database.aggregate` makes an SQL function of.
+
+/**
+ * An aggregate function: `start` gives the state of a new group, `step` the state after one more row,
+ * `result` what the function returns for the group. `step` may also change the state it gets, and
+ * return it.
+ */
+export struct Aggregate<S, P extends any[], R> {
+  start: () => S throws Error;
+  step: (state: S, ...args: P) => S throws Error;
+  result: (state: S) => R throws Error;
+}

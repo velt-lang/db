@@ -18,6 +18,12 @@ export class ReadBuffer {
   end: i64 = 0;
   /** Bytes moved so far to make room (what makes large replies linear). */
   moved: i64 = 0;
+  /** `max_reply_size`: the most bytes of one reply, or of one message outside a reply. */
+  cap: i64;
+
+  constructor(cap: i64) {
+    this.cap = cap;
+  }
 
   /** Starts with `leftover` already arrived. */
   load(leftover: u8[]) {

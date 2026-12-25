@@ -24,6 +24,11 @@ export function missingColumn(field: string, row: i64): Error {
   return new Error(`no column for field "${field}"${inRow(row)}`);
 }
 
+/** The error of a row of `count` columns read into a tuple of `expected` elements. */
+export function wrongCount(expected: i64, count: i64, row: i64): Error {
+  return new Error(`expected ${expected} column(s), found ${count}${inRow(row)}`);
+}
+
 /**
  * Cell `c`, of kind `k` and not NULL, as an `F` that no single cell is: an object or an array, out
  * of a column declared `JSON`, whose text is parsed; or, for `value`, a type a cell's own value may
@@ -76,7 +81,7 @@ function rowJson(src: Compiled): string {
   return `{${parts.join(",")}}`;
 }
 
-/** Every remaining row as a `T` that isn't read by column: a record, a `JsonValue`, a union. */
+/** Every remaining row as a `T` that isn't read by column: a `JsonValue`, a union, a record of them. */
 export function rowsAsJson<T>(src: Compiled): T[] throws Error {
   const rows: string[] = [];
   while (src.next()) {

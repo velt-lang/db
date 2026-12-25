@@ -1,0 +1,117 @@
+// sqlite (internal): `Arguments`, what SQL passes to one call of a function, for the generated code
+// (functions/generated.velt) to read into the types of its parameters. It has the methods of
+// `Compiled` (compiled.velt) that the generator of rows reads cells with.
+
+import { Ptr, readBytes, readUtf8 } from "velt/ffi";
+import { codeName, SQLITE_MISMATCH, SqliteError } from "../errors";
+import { K_BLOB, K_INTEGER, K_NULL, K_REAL, K_TEXT } from "../rows/kinds";
+import {
+  SQLITE_BLOB,
+  SQLITE_FLOAT,
+  SQLITE_INTEGER,
+  SQLITE_TEXT,
+  sqlite3_value,
+  sqlite3_value_blob,
+  sqlite3_value_bytes,
+  sqlite3_value_double,
+  sqlite3_value_int64,
+  sqlite3_value_text,
+  sqlite3_value_type,
+} from "../sqlite3";
+
+/** The arguments of one call of the SQL function `name`; only good until it returns. */
+export class Arguments {
+  name: string;
+  count: i32;
+  values: Ptr<Ptr<sqlite3_value>>;
+
+  constructor(name: string, count: i32, values: Ptr<Ptr<sqlite3_value>>) {
+    this.name = name;
+    this.count = count;
+    this.values = values;
+  }
+
+  private at(i: i64): Ptr<sqlite3_value> {
+    // SAFETY: SQLite passes `count` values, and `i` is below it.
+    return unsafe { Ptr.read(this.values, i as usize) };
+  }
+
+  columnCount(): i64 {
+    return this.count as i64;
+  }
+
+  /** What a message calls argument `i`. */
+  columnName(i: i64): string {
+    return `argument ${i + 1} of ${this.name}()`;
+  }
+
+  kind(i: i64): u8 {
+    // SAFETY: a value of the running call.
+    const t = unsafe { sqlite3_value_type(this.at(i)) };
+    if (t == SQLITE_INTEGER) {
+      return K_INTEGER;
+    }
+    if (t == SQLITE_FLOAT) {
+      return K_REAL;
+    }
+    if (t == SQLITE_TEXT) {
+      return K_TEXT;
+    }
+    return t == SQLITE_BLOB ? K_BLOB : K_NULL;
+  }
+
+  int(i: i64): i64 {
+    // SAFETY: a value of the running call.
+    return unsafe { sqlite3_value_int64(this.at(i)) };
+  }
+
+  float(i: i64): f64 {
+    // SAFETY: a value of the running call.
+    return unsafe { sqlite3_value_double(this.at(i)) };
+  }
+
+  text(i: i64): string {
+    // SAFETY: a value of the running call; its bytes are asked for after its text, as SQLite wants.
+    unsafe {
+      const p = sqlite3_value_text(this.at(i));
+      const n = sqlite3_value_bytes(this.at(i));
+      return p === null || n == 0 ? "" : readUtf8(p, n as usize);
+    }
+  }
+
+  blob(i: i64): u8[] {
+    // SAFETY: a value of the running call; its bytes are asked for after its blob, as SQLite wants.
+    unsafe {
+      const p = sqlite3_value_blob(this.at(i));
+      const n = sqlite3_value_bytes(this.at(i));
+      return p === null ? [] : readBytes(p, n as usize);
+    }
+  }
+
+  /** Argument `i`, of kind `k` and not NULL, as the value SQLite holds (`SqlValue`). */
+  value(i: i64, k: u8): i64 | f64 | string | u8[] {
+    if (k == K_INTEGER) {
+      return this.int(i);
+    }
+    if (k == K_REAL) {
+      return this.float(i);
+    }
+    if (k == K_BLOB) {
+      return this.blob(i);
+    }
+    return this.text(i);
+  }
+}
+
+/** The error of an argument that isn't what its parameter takes; what the generator calls. */
+export function wrongArgument(argument: string, expected: string, row: i64): SqliteError {
+  return new SqliteError(codeName(SQLITE_MISMATCH), `${argument}: expected ${expected}`);
+}
+
+/** The error of a call with `count` arguments; SQLite makes none, having been told how many. */
+export function wrongArguments(expected: i64, count: i64, row: i64): SqliteError {
+  return new SqliteError(
+    codeName(SQLITE_MISMATCH),
+    `expected ${expected} argument(s), found ${count}`,
+  );
+}
