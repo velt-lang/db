@@ -59,15 +59,15 @@ function messageOf(channel: Text, message: Text, pattern: string | null): RedisM
 
 /** Routes one push to `events` or `acks`; anything unexpected is ignored. */
 export function dispatch(r: RawReply, events: Channel<Event>, acks: Channel<Ack>) {
-  if (r.tags[0] == ERROR) {
-    acks.trySend({ failure: serverFailure(r.strs[0]) });
+  if (r.nodes[0].tag == ERROR) {
+    acks.trySend({ failure: serverFailure(r.nodes[0].text) });
     return;
   }
-  if (r.tags[0] != ARRAY || r.nums[0] == 0) {
+  if (r.nodes[0].tag != ARRAY || r.nodes[0].num == 0) {
     return;
   }
-  const kind = r.strs[1].toLowerCase();
-  const at = (i: usize): Text => (i < r.strs.length ? textAt(r, i) : { text: "", raw: null });
+  const kind = r.nodes[1].text.toLowerCase();
+  const at = (i: usize): Text => (i < r.nodes.length ? textAt(r, i) : { text: "", raw: null });
   if (kind == "message") {
     events.trySend({ failure: null, message: messageOf(at(2), at(3), null) });
   } else if (kind == "pmessage") {

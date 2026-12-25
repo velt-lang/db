@@ -1,10 +1,18 @@
-// redis (internal): `RawReply`, a parsed reply as parallel arrays (see reply.velt).
+// redis (internal): `RawReply`, a parsed reply as a flat array of nodes (see reply.velt).
+
+/** One value of a reply. */
+export struct ReplyNode {
+  /** What it is: `NIL` to `BYTES` (resp.velt). */
+  tag: u8;
+  /** An integer, or an array's length. */
+  num: i64;
+  /** The text of a string, a status or an error. */
+  text: string;
+  /** The bytes of a string that is not UTF-8 (a `BYTES` node), else null. */
+  raw: u8[] | null;
+}
 
 /** One reply: a node per value in pre-order, a node before its children (see reply.velt). */
 export struct RawReply {
-  tags: u8[];
-  nums: i64[];
-  strs: string[];
-  /** The strings that are not UTF-8, which a `BYTES` node numbers in `nums`; null without any. */
-  raws: u8[][] | null;
+  nodes: ReplyNode[];
 }

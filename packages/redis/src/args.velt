@@ -1,6 +1,7 @@
 // redis (internal): the encoding of commands that take options.
 
-import { Encoder, Payload } from "./encoder";
+import { Encoder } from "./encoder";
+import { Payload } from "./payload";
 import { SetOptions } from "./types";
 
 /** `SET key value [EX s] [PX ms] [NX] [XX]`. */
