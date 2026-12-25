@@ -23,7 +23,7 @@ dependencies: {
 },
 ```
 
-The packages need a build of Velt newer than 0.6.0, at commit `15aca88c9` or later, until 0.7.0 is
+The packages need a build of Velt newer than 0.6.0, at commit `5628510e3` or later, until 0.7.0 is
 released.
 
 ## Working on them
