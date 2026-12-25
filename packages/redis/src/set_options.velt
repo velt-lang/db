@@ -1,12 +1,17 @@
-// `SetOptions`: `set` options: expiry in seconds (`ex`) or milliseconds (`px`); set only if the …
+// `SetOptions`: what `set` does besides setting the value.
 
 /**
- * `set` options: expiry in seconds (`ex`) or milliseconds (`px`); set only if the key does not
- * exist (`nx`) or only if it does (`xx`).
+ * `set` options. The expiry, one of them: in seconds (`ex`) or milliseconds (`px`) from now, at a Unix
+ * time in seconds (`exat`) or milliseconds (`pxat`), or the one the key has already (`keepttl`);
+ * without one the key doesn't expire. And set only if the key does not exist (`nx`, Redis' `SETNX`)
+ * or only if it does (`xx`).
  */
 export struct SetOptions {
   ex?: number;
   px?: number;
+  exat?: number;
+  pxat?: number;
+  keepttl?: bool;
   nx?: bool;
   xx?: bool;
 }

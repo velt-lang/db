@@ -1,0 +1,11 @@
+// `GetExOptions`: what `getex` does to the expiry of the key it reads.
+
+/**
+ * `getex` options, one of them: a new expiry in seconds (`ex`) or milliseconds (`px`), or none any
+ * more (`persist`).
+ */
+export struct GetExOptions {
+  ex?: number;
+  px?: number;
+  persist?: bool;
+}

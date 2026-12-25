@@ -15,9 +15,13 @@ import {
   replyBytes,
   replyBytesArray,
   replyBytesMap,
+  replyElement,
+  replyElementBytes,
   replyInt,
   replyMap,
+  replyMembers,
   replyNullableBytes,
+  replyNullableInt,
   replyNullableStrings,
   replyStrings,
   replyText,
@@ -26,8 +30,18 @@ import {
 } from "./reply";
 import { RedisPipeline } from "./pipeline";
 import { RedisSubscriber } from "./subscriber";
-import { RedisConnectOptions, ScanOptions, SetOptions, ZMember } from "./types";
-import { setPayload } from "./args";
+import {
+  GetExOptions,
+  ListElement,
+  RedisConnectOptions,
+  ScanOptions,
+  ScoreBound,
+  ScoreRangeOptions,
+  SetOptions,
+  ZMember,
+} from "./types";
+import { runBlocking } from "./blocking";
+import { getExArgs, scoreRangeArgs, setPayload } from "./args";
 import { run, runPairs, runWith } from "./run";
 import { scanBytes, scanBytesPairs, scanMembers, scanPairs, scanTexts } from "./scan";
 
@@ -82,6 +96,29 @@ export struct RedisClient {
     return replyText(reply, "getBytes") != null;
   }
 
+  /** The value of `key`, which it deletes; null if it does not exist. */
+  async getdel(key: string): Promise<string | null> {
+    return replyText(
+      await run(this.handle, ["GETDEL", key]),
+      "getdelBytes (this one is deleted now)",
+    );
+  }
+
+  /** `getdel` as the bytes that were stored. */
+  async getdelBytes(key: string): Promise<u8[] | null> {
+    return replyBytes(await run(this.handle, ["GETDEL", key]));
+  }
+
+  /** The value of `key`, whose expiry it changes as `opts` says; null if it does not exist. */
+  async getex(key: string, opts: GetExOptions = {}): Promise<string | null> {
+    return replyText(await run(this.handle, getExArgs(key, opts)), "getexBytes");
+  }
+
+  /** `getex` as the bytes that are stored. */
+  async getexBytes(key: string, opts: GetExOptions = {}): Promise<u8[] | null> {
+    return replyBytes(await run(this.handle, getExArgs(key, opts)));
+  }
+
   /** Deletes keys; the number that existed. */
   async del(keys: string[]): Promise<i64> {
     return replyInt(await run(this.handle, ["DEL", ...keys]));
@@ -100,6 +137,16 @@ export struct RedisClient {
   /** Sets a time to live in milliseconds; false if the key does not exist. */
   async pexpire(key: string, ms: i64): Promise<bool> {
     return replyInt(await run(this.handle, ["PEXPIRE", key, `${ms}`])) == 1;
+  }
+
+  /** Lets the key expire at a Unix time in seconds; false if it does not exist. */
+  async expireat(key: string, seconds: i64): Promise<bool> {
+    return replyInt(await run(this.handle, ["EXPIREAT", key, `${seconds}`])) == 1;
+  }
+
+  /** Lets the key expire at a Unix time in milliseconds (`Date.now()`); false if it does not exist. */
+  async pexpireat(key: string, ms: i64): Promise<bool> {
+    return replyInt(await run(this.handle, ["PEXPIREAT", key, `${ms}`])) == 1;
   }
 
   /** Seconds to live; -1 without expiry, -2 if the key does not exist. */
@@ -148,6 +195,21 @@ export struct RedisClient {
     await runPairs(this.handle, ["MSET"], entries);
   }
 
+  /** "string", "hash", "list", "set", "zset" or "stream"; "none" if the key does not exist. */
+  async type(key: string): Promise<string> {
+    return replyText(await run(this.handle, ["TYPE", key]), "call") ?? "none";
+  }
+
+  /** Renames `key`, over whatever `newKey` was; throws "ERR" if `key` does not exist. */
+  async rename(key: string, newKey: string): Promise<void> {
+    await run(this.handle, ["RENAME", key, newKey]);
+  }
+
+  /** Renames `key` unless `newKey` exists; whether it did. Throws "ERR" if `key` does not exist. */
+  async renamenx(key: string, newKey: string): Promise<bool> {
+    return replyInt(await run(this.handle, ["RENAMENX", key, newKey])) == 1;
+  }
+
   /** Keys matching a glob pattern (KEYS blocks the server: for a large database, `scan`). */
   async keys(pattern: string): Promise<string[]> {
     return replyStrings(
@@ -185,6 +247,20 @@ export struct RedisClient {
   /** Sets every field of `fields`; the number of new fields. */
   async hmset<V extends (string | u8[])>(key: string, fields: Map<string, V>): Promise<i64> {
     return replyInt(await runPairs(this.handle, ["HSET", key], fields));
+  }
+
+  /** The values of `fields` (null for missing ones). */
+  async hmget(key: string, fields: string[]): Promise<(string | null)[]> {
+    return replyNullableStrings(await run(this.handle, ["HMGET", key, ...fields]), "hmgetBytes");
+  }
+
+  /** `hmget` as the bytes that are stored. */
+  async hmgetBytes(key: string, fields: string[]): Promise<(u8[] | null)[]> {
+    return replyNullableBytes(await run(this.handle, ["HMGET", key, ...fields]));
+  }
+
+  async hexists(key: string, field: string): Promise<bool> {
+    return replyInt(await run(this.handle, ["HEXISTS", key, field])) == 1;
   }
 
   /** Every field and value (an empty map if the key does not exist). */
@@ -258,6 +334,46 @@ export struct RedisClient {
   /** `rpop` as the bytes that were stored. */
   async rpopBytes(key: string): Promise<u8[] | null> {
     return replyBytes(await run(this.handle, ["RPOP", key]));
+  }
+
+  /**
+   * Takes the first element off the first of `keys` that has one, waiting up to `seconds` for one to
+   * be pushed (0: for ever); null when the time is up. It runs on a connection of its own, so other
+   * commands go on; there is one for each call that waits, and a few are kept for later calls.
+   * `close()` ends it ("EBADF"). If the connection is lost, or nobody takes the result, the element
+   * may be lost with it: work that must not be lost goes through a stream or `LMOVE`.
+   *
+   * Limit the wait with `seconds`, not with `timeout(client.blpop(…), ms)`: a call given up from
+   * outside goes on waiting, and takes the next element with it.
+   */
+  async blpop(keys: string[], seconds: number): Promise<ListElement<string> | null> {
+    return replyElement(
+      await runBlocking(this.handle, ["BLPOP", ...keys, `${seconds}`]),
+      "blpopBytes (this one is off the list now)",
+    );
+  }
+
+  /** `blpop` with the element as the bytes that were stored. */
+  async blpopBytes(keys: string[], seconds: number): Promise<ListElement<u8[]> | null> {
+    return replyElementBytes(await runBlocking(this.handle, ["BLPOP", ...keys, `${seconds}`]));
+  }
+
+  /** `blpop` of the last element. */
+  async brpop(keys: string[], seconds: number): Promise<ListElement<string> | null> {
+    return replyElement(
+      await runBlocking(this.handle, ["BRPOP", ...keys, `${seconds}`]),
+      "brpopBytes (this one is off the list now)",
+    );
+  }
+
+  /** `brpop` with the element as the bytes that were stored. */
+  async brpopBytes(keys: string[], seconds: number): Promise<ListElement<u8[]> | null> {
+    return replyElementBytes(await runBlocking(this.handle, ["BRPOP", ...keys, `${seconds}`]));
+  }
+
+  /** Keeps elements `start..=stop` (as `lrange` counts them) and removes the others. */
+  async ltrim(key: string, start: i64, stop: i64): Promise<void> {
+    await run(this.handle, ["LTRIM", key, `${start}`, `${stop}`]);
   }
 
   /** Elements `start..=stop` (negative indexes count from the end: `lrange(k, 0, -1)` is all). */
@@ -335,16 +451,49 @@ export struct RedisClient {
 
   /** Like `zrange`, with the scores. */
   async zrangeWithScores(key: string, start: i64, stop: i64): Promise<ZMember[]> {
-    const xs = replyStrings(
+    return replyMembers(
       await run(this.handle, ["ZRANGE", key, `${start}`, `${stop}`, "WITHSCORES"]),
       'call(["ZRANGE", …]) and asBytes()',
     );
-    const out: ZMember[] = [];
-    out.reserve((xs.length as usize) / 2);
-    for (let i: usize = 0; i + 1 < xs.length; i += 2) {
-      out.push({ member: xs[i], score: parseScore(xs[i + 1]) });
-    }
-    return out;
+  }
+
+  /**
+   * Members whose score is from `min` to `max`, lowest first: `zrangebyscore(key, 1, "(5")` leaves
+   * out 5 itself, `"-inf"` and `"+inf"` are no limit.
+   */
+  async zrangebyscore(
+    key: string,
+    min: ScoreBound,
+    max: ScoreBound,
+    opts: ScoreRangeOptions = {},
+  ): Promise<string[]> {
+    return replyStrings(
+      await run(this.handle, scoreRangeArgs(key, min, max, false, opts)),
+      'call(["ZRANGEBYSCORE", …]) and asBytes()',
+    );
+  }
+
+  /** Like `zrangebyscore`, with the scores. */
+  async zrangebyscoreWithScores(
+    key: string,
+    min: ScoreBound,
+    max: ScoreBound,
+    opts: ScoreRangeOptions = {},
+  ): Promise<ZMember[]> {
+    return replyMembers(
+      await run(this.handle, scoreRangeArgs(key, min, max, true, opts)),
+      'call(["ZRANGEBYSCORE", …]) and asBytes()',
+    );
+  }
+
+  /** The member's rank, 0 for the lowest score; null if it is not in the set. */
+  async zrank(key: string, member: string): Promise<i64 | null> {
+    return replyNullableInt(await run(this.handle, ["ZRANK", key, member]));
+  }
+
+  /** The member's rank from the other end, 0 for the highest score. */
+  async zrevrank(key: string, member: string): Promise<i64 | null> {
+    return replyNullableInt(await run(this.handle, ["ZREVRANK", key, member]));
   }
 
   /** The member's score, or null if it is not in the set. */
@@ -402,15 +551,15 @@ export struct RedisClient {
     return await RedisSubscriber.open(ep.url, ep.ca, names, patterns);
   }
 
-  /** A new, separate connection to the same server (for blocking commands). */
+  /** A new, separate connection to the same server (for blocking commands other than `blpop`). */
   async duplicate(): Promise<RedisClient> {
     const ep = endpointOf(this.handle);
     return { handle: await openClient(ep) };
   }
 
   /**
-   * Releases the handle; the connection closes once no command is in flight. Closing again does
-   * nothing.
+   * Releases the handle; the connection closes once no command is in flight (one that waits on the
+   * server, `blpop`, ends at once). Closing again does nothing.
    */
   close() {
     closeClient(this.handle);

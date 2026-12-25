@@ -70,6 +70,25 @@ export class RedisPipeline {
     }
   }
 
+  getdel(key: string) {
+    this.start("GETDEL", 1);
+    this.#out.arg(key);
+  }
+
+  mget(keys: string[]) {
+    this.start("MGET", keys.length);
+    for (const v of keys) {
+      this.#out.arg(v);
+    }
+  }
+
+  exists(keys: string[]) {
+    this.start("EXISTS", keys.length);
+    for (const v of keys) {
+      this.#out.arg(v);
+    }
+  }
+
   incr(key: string) {
     this.start("INCR", 1);
     this.#out.arg(key);
@@ -87,6 +106,12 @@ export class RedisPipeline {
     this.#out.arg(`${seconds}`);
   }
 
+  pexpire(key: string, ms: i64) {
+    this.start("PEXPIRE", 2);
+    this.#out.arg(key);
+    this.#out.arg(`${ms}`);
+  }
+
   hget(key: string, field: string) {
     this.start("HGET", 2);
     this.#out.arg(key);
@@ -98,6 +123,27 @@ export class RedisPipeline {
     this.#out.arg(key);
     this.#out.arg(field);
     this.#out.value(value);
+  }
+
+  hmget(key: string, fields: string[]) {
+    this.start("HMGET", fields.length + 1);
+    this.#out.arg(key);
+    for (const v of fields) {
+      this.#out.arg(v);
+    }
+  }
+
+  hgetall(key: string) {
+    this.start("HGETALL", 1);
+    this.#out.arg(key);
+  }
+
+  hdel(key: string, fields: string[]) {
+    this.start("HDEL", fields.length + 1);
+    this.#out.arg(key);
+    for (const v of fields) {
+      this.#out.arg(v);
+    }
   }
 
   lpush<V extends (string | u8[])>(key: string, values: readonly V[]) {
@@ -116,6 +162,30 @@ export class RedisPipeline {
     }
   }
 
+  lpop(key: string) {
+    this.start("LPOP", 1);
+    this.#out.arg(key);
+  }
+
+  rpop(key: string) {
+    this.start("RPOP", 1);
+    this.#out.arg(key);
+  }
+
+  lrange(key: string, start: i64, stop: i64) {
+    this.start("LRANGE", 3);
+    this.#out.arg(key);
+    this.#out.arg(`${start}`);
+    this.#out.arg(`${stop}`);
+  }
+
+  ltrim(key: string, start: i64, stop: i64) {
+    this.start("LTRIM", 3);
+    this.#out.arg(key);
+    this.#out.arg(`${start}`);
+    this.#out.arg(`${stop}`);
+  }
+
   sadd<V extends (string | u8[])>(key: string, members: readonly V[]) {
     this.start("SADD", members.length + 1);
     this.#out.arg(key);
@@ -124,10 +194,44 @@ export class RedisPipeline {
     }
   }
 
+  srem<V extends (string | u8[])>(key: string, members: readonly V[]) {
+    this.start("SREM", members.length + 1);
+    this.#out.arg(key);
+    for (const v of members) {
+      this.#out.value(v);
+    }
+  }
+
+  smembers(key: string) {
+    this.start("SMEMBERS", 1);
+    this.#out.arg(key);
+  }
+
   zadd(key: string, score: f64, member: string) {
     this.start("ZADD", 3);
     this.#out.arg(key);
     this.#out.arg(scoreArg(score));
+    this.#out.arg(member);
+  }
+
+  zrem(key: string, members: string[]) {
+    this.start("ZREM", members.length + 1);
+    this.#out.arg(key);
+    for (const v of members) {
+      this.#out.arg(v);
+    }
+  }
+
+  zrange(key: string, start: i64, stop: i64) {
+    this.start("ZRANGE", 3);
+    this.#out.arg(key);
+    this.#out.arg(`${start}`);
+    this.#out.arg(`${stop}`);
+  }
+
+  zscore(key: string, member: string) {
+    this.start("ZSCORE", 2);
+    this.#out.arg(key);
     this.#out.arg(member);
   }
 

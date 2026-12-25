@@ -29,6 +29,9 @@ const GATHER_FROM: i64 = 5;
 // How many channels a client keeps for commands to wait on, instead of making one per command.
 const MAX_FREE: usize = 64;
 
+// How many connections a client keeps for commands that wait on the server while none does.
+export const MAX_IDLE: usize = 4;
+
 // Past this many answered slots at the front of the line, `finish` drops them once they are half of
 // it: a line that never empties stays as long as what is in flight.
 const COMPACT_FROM: usize = 32;
@@ -57,12 +60,25 @@ struct Lost {
   reconnects: bool;
 }
 
+/** A connection in use by a command that waits on the server. */
+export struct Lent {
+  id: i64;
+  client: Client;
+}
+
+// What `Line.abandon` leaves to end.
+struct Abandoned {
+  stream: TcpStream | null;
+  waiting: Waiting[];
+}
+
 /** The state behind a client's lock. */
 export class Line {
   ep: Endpoint;
   // The open connection; null before a reconnect, after the reader saw it end.
   private stream: TcpStream | null;
   private closed: bool = false;
+  private abandoned: bool = false;
   private reconnecting: bool = false;
   // What was written and not answered yet: `slots[head..]`, the first one's replies arriving.
   private slots: Slot[] = [];
@@ -78,6 +94,10 @@ export class Line {
   private free: Channel<Outcome>[] = [];
   // Why queueing bytes failed, for the reader to report rather than the abort it caused.
   private sendFailure: Failure | null = null;
+  // The connections of commands that wait on the server (blocking.velt): in use, and kept for later.
+  private lent: Lent[] = [];
+  private lastLent: i64 = 0;
+  private idle: Client[] = [];
   // The bytes still to go out after the last write.
   private queued: i64 = 0;
 
@@ -224,6 +244,9 @@ export class Line {
 
   /** Reconnected: whoever waited goes out first. */
   install(s: TcpStream) {
+    if (this.abandoned) {
+      s.abort();
+    }
     this.stream = s;
     this.reconnecting = false;
     const waiting = this.waiting;
@@ -243,6 +266,18 @@ export class Line {
     return waiting;
   }
 
+  /**
+   * `close()` without waiting for replies: the socket to abort, and the requests that wait for a
+   * connection, which won't get one.
+   */
+  abandon(): Abandoned {
+    this.close();
+    this.abandoned = true;
+    const waiting = this.waiting;
+    this.waiting = [];
+    return { stream: this.stream, waiting: waiting };
+  }
+
   /** `close()`: no more requests; the socket to abort, if no reply is still to come. */
   close(): TcpStream | null {
     if (this.closed) {
@@ -254,6 +289,47 @@ export class Line {
     }
     this.free = [];
     return this.head < this.slots.length || this.gathered.length > 0 ? null : this.stream;
+  }
+
+  /** A connection for a command that waits on the server; null if none is idle. */
+  lend(): Lent | null {
+    const c = this.idle.pop() ?? null;
+    return c == null ? null : this.adopt(c);
+  }
+
+  /** Lends `c`, a new connection, to the caller; null if the client is closed. */
+  adopt(c: Client): Lent | null {
+    if (this.closed) {
+      return null;
+    }
+    this.lastLent++;
+    const lent: Lent = { id: this.lastLent, client: c };
+    this.lent.push(lent);
+    return lent;
+  }
+
+  /** The command on the connection lent as `id` is done: the connection, if it is one too many. */
+  takeBack(id: i64): Client | null {
+    const at = this.lent.findIndex((l) => l.id == id);
+    if (at < 0) {
+      // `letGo` took it.
+      return null;
+    }
+    const c = this.lent[at].client;
+    this.lent.splice(at, 1);
+    if (this.idle.length >= MAX_IDLE) {
+      return c;
+    }
+    this.idle.push(c);
+    return null;
+  }
+
+  /** `close()`: the connections to end with the client. */
+  letGo(): Client[] {
+    const all = this.lent.map((l) => l.client).concat(this.idle);
+    this.lent = [];
+    this.idle = [];
+    return all;
   }
 
   get isClosed(): bool {

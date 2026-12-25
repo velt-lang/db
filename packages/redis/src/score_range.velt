@@ -1,0 +1,13 @@
+// `ScoreBound` and `ScoreRangeOptions`: which members `zrangebyscore` gives.
+
+/**
+ * The lowest or highest score of a range, as a number (`1.0 / 0.0` is infinity) or as Redis writes it:
+ * `"(5"` leaves out 5 itself, `"-inf"` and `"+inf"` are no limit.
+ */
+export type ScoreBound = f64 | string;
+
+/** `zrangebyscore` options: skip `offset` members (0 if left out), then give at most `count`. */
+export struct ScoreRangeOptions {
+  offset?: i64;
+  count?: i64;
+}

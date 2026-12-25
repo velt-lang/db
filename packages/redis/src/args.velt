@@ -2,20 +2,23 @@
 
 import { Encoder } from "./encoder";
 import { Payload } from "./payload";
-import { SetOptions } from "./types";
+import { scoreArg } from "./reply";
+import { GetExOptions, ScoreBound, ScoreRangeOptions, SetOptions } from "./types";
 
-/** `SET key value [EX s] [PX ms] [NX] [XX]`. */
+/** `SET key value` with its options. */
 export function setPayload<V extends (string | u8[])>(
   key: string,
   value: V,
   opts: SetOptions,
 ): Payload {
-  const ex = opts.ex;
-  const px = opts.px;
+  const { ex, px, exat, pxat } = opts;
+  const keepttl = opts.keepttl ?? false;
   const nx = opts.nx ?? false;
   const xx = opts.xx ?? false;
   const e = new Encoder();
-  e.command(3 + (ex != null ? 2 : 0) + (px != null ? 2 : 0) + (nx ? 1 : 0) + (xx ? 1 : 0));
+  const timed =
+    (ex != null ? 2 : 0) + (px != null ? 2 : 0) + (exat != null ? 2 : 0) + (pxat != null ? 2 : 0);
+  e.command(3 + timed + (keepttl ? 1 : 0) + (nx ? 1 : 0) + (xx ? 1 : 0));
   e.arg("SET");
   e.arg(key);
   e.value(value);
@@ -27,6 +30,17 @@ export function setPayload<V extends (string | u8[])>(
     e.arg("PX");
     e.arg(`${px}`);
   }
+  if (exat != null) {
+    e.arg("EXAT");
+    e.arg(`${exat}`);
+  }
+  if (pxat != null) {
+    e.arg("PXAT");
+    e.arg(`${pxat}`);
+  }
+  if (keepttl) {
+    e.arg("KEEPTTL");
+  }
   if (nx) {
     e.arg("NX");
   }
@@ -34,4 +48,46 @@ export function setPayload<V extends (string | u8[])>(
     e.arg("XX");
   }
   return e.payload();
+}
+
+/** `GETEX key` with its options. */
+export function getExArgs(key: string, opts: GetExOptions): string[] {
+  const args = ["GETEX", key];
+  if (opts.ex != null) {
+    args.push("EX");
+    args.push(`${opts.ex}`);
+  }
+  if (opts.px != null) {
+    args.push("PX");
+    args.push(`${opts.px}`);
+  }
+  if (opts.persist ?? false) {
+    args.push("PERSIST");
+  }
+  return args;
+}
+
+/** `ZRANGEBYSCORE key min max`, with the scores if `scores`, and its options. */
+export function scoreRangeArgs(
+  key: string,
+  min: ScoreBound,
+  max: ScoreBound,
+  scores: bool,
+  opts: ScoreRangeOptions,
+): string[] {
+  const args = ["ZRANGEBYSCORE", key, boundArg(min), boundArg(max)];
+  if (scores) {
+    args.push("WITHSCORES");
+  }
+  if (opts.offset != null || opts.count != null) {
+    args.push("LIMIT");
+    args.push(`${opts.offset ?? 0}`);
+    // -1 is no limit.
+    args.push(`${opts.count ?? -1}`);
+  }
+  return args;
+}
+
+function boundArg(b: ScoreBound): string {
+  return typeof b === "string" ? b : scoreArg(b);
 }
