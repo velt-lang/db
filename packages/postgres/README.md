@@ -1,6 +1,6 @@
-# postgres
+# velt/db/postgres
 
-`import { connect, createPool, listen, Client, Pool, PgError } from "postgres"`. A PostgreSQL client
+`import { connect, createPool, listen, Client, Pool, PgError } from "velt/db/postgres"`. A PostgreSQL client
 written in plain Velt on `velt/net`, with an API close to node-postgres. Every call that talks to
 the server is async.
 
@@ -8,12 +8,12 @@ the server is async.
 // package.velt
 dependencies: {
   // From this repository (there is no public registry yet):
-  postgres: {
+  "velt/db/postgres": {
     git: "https://github.com/velt-lang/db",
     branch: "main",
     path: "packages/postgres",
   },
-  // Or a checkout: postgres: { path: "../db/packages/postgres" },
+  // Or a checkout: "velt/db/postgres": { path: "../db/packages/postgres" },
 },
 ```
 
@@ -155,7 +155,7 @@ The full guide: https://veltlang.com/docs/packages/postgres/.
   socket options, and a socket made in Velt with `declare c` can't become a `TcpStream`.
 
 ```ts
-import { connect, createPool } from "postgres";
+import { connect, createPool } from "velt/db/postgres";
 
 class User {
   id: i64;
@@ -216,7 +216,7 @@ although nobody waits for it any more: put `statement_timeout` in the URL for al
 `cancel()` on the client:
 
 ```ts
-import { connect } from "postgres";
+import { connect } from "velt/db/postgres";
 import { timeout, TimeoutError } from "velt/task";
 
 async function main() {
@@ -258,7 +258,7 @@ may have run and committed it.
 when those are used up, so it holds at most one page:
 
 ```ts
-import { createPool } from "postgres";
+import { createPool } from "velt/db/postgres";
 
 struct Visit {
   id: i64;
@@ -296,7 +296,7 @@ notification) instead. Decoded rows take more memory than their bytes in the rep
 ## LISTEN and NOTIFY
 
 ```ts
-import { connect, listen } from "postgres";
+import { connect, listen } from "velt/db/postgres";
 
 async function main() {
   const url = "postgres://postgres:velt@127.0.0.1:5432/app";
