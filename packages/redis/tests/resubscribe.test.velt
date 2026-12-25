@@ -1,0 +1,606 @@
+// A subscriber whose connection is lost, against fake servers and, where the server is part of it,
+// a real one ($VELT_TEST_REDIS_URL): it reconnects, subscribes to everything again and says that
+// messages may be missing.
+import { connect, RedisError, RedisMessage, RedisSubscriber, subscribe } from "../src/lib";
+import { Failure } from "../src/failure";
+import { GAVE_UP, Inbox, MESSAGE, Taker } from "../src/inbox";
+import { FAILED, Subscription } from "../src/subscription";
+import { endpointTo } from "../src/endpoint";
+import { WaitingNext } from "../src/waiting_next";
+import { redisUrl, freshPrefix } from "./support/redis";
+import { listen, streamPair, TcpListener, TcpStream } from "velt/net";
+import { Channel, channel } from "velt/sync";
+import { timeout, TimeoutError } from "velt/task";
+
+function bulk(s: string): string {
+  return `$${s.length}\r\n${s}\r\n`;
+}
+
+function confirms(verb: string, names: string[]): string {
+  return names.map((n) => `*3\r\n${bulk(verb)}${bulk(n)}:1\r\n`).join("");
+}
+
+function message(name: string, text: string): string {
+  return `*3\r\n${bulk("message")}${bulk(name)}${bulk(text)}`;
+}
+
+// A command as the fake server heard it, its words on one line.
+async function heard(s: TcpStream): Promise<string> {
+  const wire = await s.readString();
+  return wire
+    .split("\r\n")
+    .filter((w) => w.length > 0 && !"*$".includes(w[0]))
+    .join(" ");
+}
+
+// Reads until the peer leaves.
+async function drain(s: TcpStream) {
+  try {
+    while ((await s.readString()).length > 0) {}
+  } catch (e) {}
+  s.close();
+}
+
+async function outcome(p: Promise<void, RedisError>): Promise<string> {
+  try {
+    await p;
+    return "ok";
+  } catch (e) {
+    return e.code;
+  }
+}
+
+async function nextOf(sub: RedisSubscriber): Promise<string> {
+  try {
+    const m = await sub.next();
+    return m == null ? "null" : `${m.channel} ${m.message}${m.afterGap ? " after a gap" : ""}`;
+  } catch (e) {
+    return e.code;
+  }
+}
+
+function url(l: TcpListener): string {
+  return `redis://127.0.0.1:${l.port}`;
+}
+
+// Channels and patterns come back, the ones given up do not; only the first message is marked.
+export async function test_a_lost_connection_is_replaced_and_every_name_subscribed_again() {
+  const l = await listen("127.0.0.1:0");
+  const again = channel<string>(2);
+  spawn(async () => {
+    const first = await l.accept();
+    await heard(first);
+    await first.write(confirms("subscribe", ["a", "b"]));
+    await heard(first);
+    await first.write(confirms("psubscribe", ["n*"]));
+    await heard(first);
+    await first.write(confirms("unsubscribe", ["b"]) + message("a", "one"));
+    await heard(first); // the channel "last": the test has seen all of the above by then
+    first.close();
+    const second = await l.accept();
+    l.close();
+    let text = await heard(second);
+    while (!text.includes("PSUBSCRIBE")) {
+      text += ` ${await heard(second)}`;
+    }
+    again.trySend(text);
+    // A message may come between the confirmations.
+    await second.write(
+      confirms("subscribe", ["a"]) +
+        message("a", "two") +
+        confirms("psubscribe", ["n*"]) +
+        message("a", "three"),
+    );
+    await drain(second);
+  });
+  const sub = await subscribe(url(l), ["a", "b"]);
+  await sub.psubscribe(["n*"]);
+  await sub.unsubscribe(["b"]);
+  assertEq(await nextOf(sub), "a one");
+  assertEq(await outcome(sub.subscribe(["last"])), "ECONNRESET");
+  assertEq(await sub.resubscribed(), true);
+  assertEq(await again.receive(), "SUBSCRIBE a PSUBSCRIBE n*");
+  assertEq(await nextOf(sub), "a two after a gap");
+  assertEq(await nextOf(sub), "a three");
+  sub.close();
+  assertEq(await sub.resubscribed(), false);
+}
+
+// Messages that had arrived before the loss are not lost with it.
+export async function test_messages_before_the_loss_come_first() {
+  const l = await listen("127.0.0.1:0");
+  spawn(async () => {
+    const first = await l.accept();
+    await heard(first);
+    await first.write(confirms("subscribe", ["a"]) + message("a", "1") + message("a", "2"));
+    first.close();
+    const second = await l.accept();
+    l.close();
+    await heard(second);
+    await second.write(confirms("subscribe", ["a"]) + message("a", "3"));
+    await drain(second);
+  });
+  const sub = await subscribe(url(l), ["a"]);
+  assertEq(await sub.resubscribed(), true);
+  const seen: string[] = [];
+  for await (const m of sub) {
+    seen.push(`${m.message} ${m.afterGap}`);
+    if (seen.length == 3) {
+      break;
+    }
+  }
+  assertEq(seen, ["1 false", "2 false", "3 true"]);
+  sub.close();
+}
+
+// A change asked for while there is no connection waits for the next one and goes out after the
+// names of before.
+export async function test_a_change_waits_for_the_next_connection() {
+  const l = await listen("127.0.0.1:0");
+  const lost = channel<bool>(1);
+  const order = channel<string>(1);
+  spawn(async () => {
+    const first = await l.accept();
+    await heard(first);
+    await first.write(confirms("subscribe", ["a"]));
+    await heard(first);
+    first.close();
+    const second = await l.accept();
+    // The names of before are not confirmed yet: this connection doesn't count.
+    await heard(second);
+    second.close();
+    const third = await l.accept();
+    l.close();
+    let text = await heard(third);
+    while (!text.includes("late")) {
+      text += ` ${await heard(third)}`;
+    }
+    order.trySend(text);
+    await third.write(confirms("subscribe", ["a", "late"]));
+    await drain(third);
+  });
+  const sub = await subscribe(url(l), ["a"]);
+  assertEq(await outcome(sub.subscribe(["x"])), "ECONNRESET");
+  // No connection for the first 50 ms: this waits, and may meet the one that is dropped.
+  let late = await outcome(sub.subscribe(["late"]));
+  while (late == "ECONNRESET") {
+    late = await outcome(sub.subscribe(["late"]));
+  }
+  assertEq(late, "ok");
+  assertEq(await order.receive(), "SUBSCRIBE a SUBSCRIBE late");
+  sub.close();
+}
+
+// Two things that show only after the 10 s an attempt to reconnect goes on, at the same time.
+export async function test_what_takes_ten_seconds() {
+  await Promise.all([givesUpAndTriesAgain(), startsAfreshOnceItWorks()]);
+}
+
+// A subscriber that listens to nothing has nothing to restore: the connection works all the same,
+// and the next loss gets its own 10 s.
+async function startsAfreshOnceItWorks(): Promise<void> {
+  const l = await listen("127.0.0.1:0");
+  const later = channel<bool>(1);
+  spawn(async () => {
+    const first = await l.accept();
+    await heard(first);
+    await first.write(confirms("subscribe", ["a"]));
+    await heard(first);
+    await first.write(confirms("unsubscribe", ["a"]));
+    first.close();
+    const second = await l.accept();
+    await heard(second);
+    await second.write(confirms("subscribe", ["b"]));
+    await later.receive();
+    second.close();
+    const third = await l.accept();
+    l.close();
+    await heard(third);
+    await third.write(confirms("subscribe", ["b"]) + message("b", "back"));
+    await drain(third);
+  });
+  const sub = await subscribe(url(l), ["a"]);
+  await sub.unsubscribe(["a"]);
+  while (await outcome(sub.subscribe(["b"])) != "ok") {}
+  await sleep(10500); // timing: longer than the attempts after the first loss may go on
+  later.trySend(true);
+  assertEq(await nextOf(sub), "b back after a gap");
+  sub.close();
+}
+
+// Nobody listens any more: every `next()` that waits throws the connect error, once, and the one
+// after them tries again.
+async function givesUpAndTriesAgain(): Promise<void> {
+  const l = await listen("127.0.0.1:0");
+  const port = l.port;
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    await heard(s);
+    await s.write(confirms("subscribe", ["a"]));
+    s.close();
+  });
+  const sub = await subscribe(`redis://127.0.0.1:${port}`, ["a"]);
+  const waiting = spawn(outcome(sub.subscribe(["b"])));
+  const nexts: Promise<string>[] = [];
+  for (let i = 0; i < 5; i++) {
+    nexts.push(spawn(nextOf(sub)));
+  }
+  assertEq(await Promise.all(nexts), Array.from("12345").map((_) => "ECONNREFUSED"));
+  // The change waited too, or went out before the loss was seen.
+  assert(["ECONNREFUSED", "ECONNRESET"].includes(await waiting), "the change failed as well");
+
+  const back = await listen(`127.0.0.1:${port}`);
+  spawn(async () => {
+    const s = await back.accept();
+    back.close();
+    await heard(s);
+    await s.write(confirms("subscribe", ["a"]) + message("a", "hi"));
+    await drain(s);
+  });
+  assertEq(await nextOf(sub), "a hi after a gap");
+  sub.close();
+}
+
+// The server refuses the names it took before: trying on would not help.
+export async function test_a_refused_resubscription_is_final() {
+  const l = await listen("127.0.0.1:0");
+  spawn(async () => {
+    const first = await l.accept();
+    await heard(first);
+    await first.write(confirms("subscribe", ["a"]));
+    first.close();
+    const second = await l.accept();
+    l.close();
+    await heard(second);
+    await second.write("-NOPERM no access to channel a\r\n");
+    await drain(second);
+  });
+  const sub = await subscribe(url(l), ["a"]);
+  assertEq(await nextOf(sub), "NOPERM");
+  sub.close();
+  assertEq(await nextOf(sub), "null");
+}
+
+// `close()` while it reconnects ends everything that waits.
+export async function test_close_while_reconnecting() {
+  const l = await listen("127.0.0.1:0");
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    await heard(s);
+    await s.write(confirms("subscribe", ["a"]));
+    await heard(s);
+    s.close();
+  });
+  const sub = await subscribe(url(l), ["a"]);
+  assertEq(await outcome(sub.subscribe(["b"])), "ECONNRESET");
+  const next = spawn(nextOf(sub));
+  const back = spawn(sub.resubscribed());
+  const change = spawn(outcome(sub.subscribe(["c"])));
+  await sleep(20); // timing: lets them wait; closing before that ends them too
+  sub.close();
+  assertEq(await next, "null");
+  assertEq(await back, false);
+  assertEq(await change, "EBADF");
+}
+
+// A task that gives up on a change leaves the others their own confirmations.
+export async function test_giving_up_on_a_change_leaves_the_others_in_order() {
+  const l = await listen("127.0.0.1:0");
+  const release = channel<bool>(1);
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    await heard(s);
+    await s.write(confirms("subscribe", ["a"]));
+    await heard(s);
+    await release.receive();
+    await s.write(confirms("subscribe", ["b", "c"]) + "-NOPERM no\r\n");
+    await drain(s);
+  });
+  const sub = await subscribe(url(l), ["a"]);
+  let gaveUp = false;
+  try {
+    await timeout(sub.subscribe(["b", "c"]), 20);
+  } catch (e) {
+    gaveUp = e instanceof TimeoutError;
+  }
+  assert(gaveUp, "it gave up");
+  const second = outcome(sub.subscribe(["d"]));
+  release.trySend(true);
+  assertEq(await second, "NOPERM");
+  sub.close();
+}
+
+async function manyChanges(sub: RedisSubscriber, prefix: string, task: i64): Promise<void> {
+  for (let i: i64 = 0; i < 20; i++) {
+    await sub.subscribe([`${prefix}${task}:${i}`, `${prefix}${task}:${i}+`]);
+    if (i > 0) {
+      await sub.unsubscribe([`${prefix}${task}:${i - 1}`, `${prefix}${task}:${i - 1}+`]);
+    }
+  }
+}
+
+// A real server that kills the connection: every name of many tasks is back, and nothing else.
+export async function test_many_names_survive_a_killed_connection() {
+  const real = redisUrl();
+  if (real == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(real);
+  const sub = await subscribe(c, [`${p}first`]);
+  const tasks: Promise<void, RedisError>[] = [];
+  for (let t: i64 = 0; t < 30; t++) {
+    tasks.push(spawn(manyChanges(sub, p, t)));
+  }
+  await Promise.all(tasks);
+  await sub.psubscribe([`${p}pattern:*`]);
+  const before = (await c.call(["PUBSUB", "CHANNELS", `${p}*`])).items.length;
+  assertEq(before, 61);
+
+  // Only this subscriber's connection: others may be running against this server.
+  const list = (await c.call(["CLIENT", "LIST", "TYPE", "pubsub"])).text;
+  const mine = list.split("\n").find((line) => line.includes(" sub=61 psub=1 "));
+  const id = (mine ?? panic("the subscriber's connection")).split(" ")[0].slice(3);
+  assertEq((await c.call(["CLIENT", "KILL", "ID", id])).int, 1);
+  assertEq(await sub.resubscribed(), true);
+  assertEq((await c.call(["PUBSUB", "CHANNELS", `${p}*`])).items.length, 61);
+  assertEq(await c.publish(`${p}29:19+`, "here"), 1);
+  assertEq(await c.publish(`${p}29:18`, "gone"), 0);
+  assertEq(await c.publish(`${p}pattern:x`, "there"), 1);
+  assertEq(await nextOf(sub), `${p}29:19+ here after a gap`);
+  assertEq(await nextOf(sub), `${p}pattern:x there`);
+  sub.close();
+  c.close();
+}
+
+// A change is confirmed name by name, but takes effect as a whole: one cut off halfway changed
+// nothing.
+export async function test_a_change_cut_off_halfway_changes_nothing() {
+  const l = await listen("127.0.0.1:0");
+  const again = channel<string>(2);
+  spawn(async () => {
+    const first = await l.accept();
+    await heard(first);
+    await first.write(confirms("subscribe", ["a", "b"]));
+    await heard(first);
+    await first.write(confirms("subscribe", ["c"])); // and not "d"
+    first.close();
+    const second = await l.accept();
+    again.trySend(await heard(second));
+    await second.write(confirms("subscribe", ["a", "b"]));
+    await heard(second);
+    await second.write(confirms("unsubscribe", ["a"])); // and not "b"
+    second.close();
+    const third = await l.accept();
+    l.close();
+    again.trySend(await heard(third));
+    await third.write(confirms("subscribe", ["a", "b"]));
+    await drain(third);
+  });
+  const sub = await subscribe(url(l), ["a", "b"]);
+  assertEq(await outcome(sub.subscribe(["c", "d"])), "ECONNRESET");
+  assertEq(await sub.resubscribed(), true);
+  assertEq(await outcome(sub.unsubscribe(["a", "b"])), "ECONNRESET");
+  assertEq(await sub.resubscribed(), true);
+  assertEq(await again.receive(), "SUBSCRIBE a b");
+  assertEq(await again.receive(), "SUBSCRIBE a b");
+  sub.close();
+}
+
+// Tasks that share a subscriber: each message goes to one, and `close()` ends them all.
+export async function test_tasks_share_the_messages() {
+  const l = await listen("127.0.0.1:0");
+  const release = channel<bool>(1);
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    await heard(s);
+    await s.write(confirms("subscribe", ["a"]));
+    await release.receive();
+    for (let i = 0; i < 300; i++) {
+      await s.write(message("a", `${i}`));
+    }
+    await drain(s);
+  });
+  const sub = await subscribe(url(l), ["a"]);
+  const all = channel<string>();
+  const workers: Promise<string>[] = [];
+  for (let i = 0; i < 8; i++) {
+    workers.push(
+      spawn(async () => {
+        while (true) {
+          const got = await nextOf(sub);
+          if (got == "null") {
+            return got;
+          }
+          all.trySend(got);
+        }
+      }),
+    );
+  }
+  release.trySend(true);
+  const seen = new Set<string>();
+  for (let i = 0; i < 300; i++) {
+    seen.add(await all.receive() ?? "");
+  }
+  assertEq(seen.size, 300);
+  sub.close();
+  assertEq(await Promise.all(workers), Array.from("12345678").map((_) => "null"));
+  assertEq(all.length, 0);
+}
+
+async function nextWithin(sub: RedisSubscriber, ms: i64): Promise<string> {
+  try {
+    return (await sub.next(ms))?.message ?? "null";
+  } catch (e) {
+    return e.code;
+  }
+}
+
+// A `next()` whose time is up takes no message with it: the next one goes to a call that still
+// waits, or is there for a later one.
+export async function test_a_next_whose_time_is_up_takes_no_message() {
+  const l = await listen("127.0.0.1:0");
+  const release = channel<bool>(4);
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    await heard(s);
+    await s.write(confirms("subscribe", ["a"]));
+    for (const text of ["1", "2", "3", "4"]) {
+      await release.receive();
+      await s.write(message("a", text));
+    }
+    await drain(s);
+  });
+  const sub = await subscribe(url(l), ["a"]);
+  const impatient = nextWithin(sub, 20);
+  const patient = nextWithin(sub, 60000);
+  assertEq(await impatient, "ENOMSG");
+  const endless = nextWithin(sub, 9223372036854775807);
+  release.trySend(true);
+  assertEq(await patient, "1");
+  release.trySend(true);
+  assertEq(await endless, "2");
+  assertEq(await nextWithin(sub, 1), "ENOMSG");
+  release.trySend(true);
+  assertEq(await nextOf(sub), "a 3");
+  // A channel is used again by later calls, but not while an earlier one's timer may end it.
+  const soon = nextWithin(sub, 30);
+  release.trySend(true);
+  assertEq(await soon, "4");
+  const last = spawn(nextOf(sub));
+  await sleep(50); // timing: past the end of the timer before
+  sub.close();
+  assertEq(await last, "null");
+  assertEq(await nextWithin(sub, 20), "null");
+}
+
+async function hammer(sub: RedisSubscriber): Promise<i64> {
+  let got: i64 = 0;
+  while (true) {
+    const m = await nextWithin(sub, 1);
+    if (m == "null") {
+      return got;
+    }
+    got += m == "ENOMSG" ? 0 : 1;
+  }
+}
+
+// Limits that run out just as messages come: every message goes to someone, once.
+export async function test_limits_that_race_with_messages() {
+  const l = await listen("127.0.0.1:0");
+  const done = channel<bool>(1);
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    await heard(s);
+    await s.write(confirms("subscribe", ["a"]));
+    for (let i = 0; i < 400; i++) {
+      await s.write(message("a", `${i}`));
+      if (i % 4 == 0) {
+        await sleep(1); // timing: about the limit of the calls
+      }
+    }
+    done.trySend(true);
+    await drain(s);
+  });
+  const sub = await subscribe(url(l), ["a"]);
+  const tasks: Promise<i64>[] = [];
+  for (let i = 0; i < 6; i++) {
+    tasks.push(spawn(hammer(sub)));
+  }
+  await done.receive();
+  await sleep(100); // timing: the last messages are read by then
+  sub.close();
+  let total: i64 = 0;
+  for (const n of await Promise.all(tasks)) {
+    total += n;
+  }
+  assertEq(total, 400);
+}
+
+// A message is kept only after the inbox said that no call waits. One that came in between gets it.
+export function test_a_call_that_comes_just_before_a_message_is_kept() {
+  const inbox = new Inbox();
+  assert(inbox.taker() == null, "nobody waits");
+  const first = inbox.wait();
+  const second = inbox.wait();
+  inbox.keep(new RedisMessage("a", "1", null));
+  assertEq(first.hand.tryReceive()?.message?.message, "1");
+  assert(second.hand.tryReceive() == null, "one message, one call");
+  assertEq(inbox.withdraw(first.id), false);
+  assertEq(inbox.withdraw(second.id), true);
+  // Nobody waits now: messages are kept in order, however many.
+  for (let i = 0; i < 200; i++) {
+    inbox.keep(new RedisMessage("a", `${i}`, null));
+  }
+  for (let i = 0; i < 200; i++) {
+    assertEq(inbox.take()?.message, `${i}`);
+  }
+  assert(inbox.take() == null, "all are taken");
+}
+
+type State = shared<Mutex<Subscription>>;
+
+function stateOf(s: TcpStream): State {
+  const to = "redis://127.0.0.1";
+  return shared(new Mutex<Subscription>(new Subscription(endpointTo(to), s)));
+}
+
+function placeOf(state: State): Taker {
+  return state.with((l) => l.next()).place ?? panic("a place in line");
+}
+
+// Goes away the way a dropped task does: its value is dropped.
+function waitAndGo(state: State, place: Taker) {
+  const waiting = new WaitingNext(state, place);
+  assert(!waiting.released, "it's waiting");
+}
+
+// A task that goes away while its `next()` waits takes no message with it, at whichever moment.
+export async function test_a_next_whose_task_went_away_takes_no_message() {
+  const [a, b] = streamPair();
+  const state = stateOf(a);
+  const text = (): string | null => state.with((l) => l.next()).message?.message ?? null;
+
+  // Before a message came: it leaves the line.
+  waitAndGo(state, placeOf(state));
+  assert(state.with((l) => l.taker()) == null, "nobody is in line");
+
+  // Out of line, and the message on its way: it is passed on when it comes.
+  const second = placeOf(state);
+  assertEq(state.with((l) => l.taker())?.id, second.id);
+  waitAndGo(state, second);
+  second.hand.trySend({ message: new RedisMessage("a", "x", null), mark: MESSAGE });
+  const next = state.with((l) => l.next());
+  assertEq((next.message ?? (await next.place?.hand.receive())?.message)?.message, "x");
+
+  // With the message in hand: it comes before those that came later.
+  const third = placeOf(state);
+  state.with((l) => l.keep(new RedisMessage("a", "1", null)));
+  state.with((l) => l.keep(new RedisMessage("a", "2", null)));
+  waitAndGo(state, third);
+  assertEq([text(), text()], ["1", "2"]);
+
+  // The same with another call in line, which gets it.
+  const fourth = placeOf(state);
+  const fifth = placeOf(state);
+  state.with((l) => l.keep(new RedisMessage("a", "3", null)));
+  waitAndGo(state, fourth);
+  assertEq(fifth.hand.tryReceive()?.message?.message, "3");
+
+  // It was to throw why the subscriber gave up: the next call throws it.
+  const sixth = placeOf(state);
+  const why: Failure = { code: "ECONNREFUSED", message: "gone", server: false };
+  for (const t of state.with((l) => l.gaveUp(why)).takers) {
+    t.hand.trySend({ message: null, mark: GAVE_UP });
+  }
+  waitAndGo(state, sixth);
+  assertEq(state.with((l) => l.next()).status, FAILED);
+  a.close();
+  b.close();
+}

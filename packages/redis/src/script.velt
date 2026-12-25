@@ -1,0 +1,44 @@
+// `RedisScript`: a Lua script that is used more than once.
+
+import { sha1Hex } from "velt/crypto";
+import { RedisClient } from "./client";
+import { RedisError } from "./errors";
+import { RedisReply } from "./reply";
+
+/**
+ * A Lua script to run many times: `const s = new RedisScript(source)`, then
+ * `await s.run(client, keys, args)`. Redis keeps the scripts it has run, so only the script's hash
+ * goes over the wire, and the source just when the server doesn't have it (the first time, after a
+ * restart or a `SCRIPT FLUSH`). It holds no connection: keep it at module level and use it with any
+ * client, from any task.
+ */
+export class RedisScript {
+  readonly source: string;
+  /** The SHA-1 of `source` in hex, the name the server knows it by. */
+  readonly sha: string;
+
+  constructor(source: string) {
+    this.source = source;
+    this.sha = sha1Hex(source);
+  }
+
+  /**
+   * Runs the script atomically: `KEYS` are the keys it uses, `ARGV` the other arguments, text or
+   * bytes. An error in it throws `RedisError` with its code ("ERR", or what the script gave).
+   */
+  async run<V extends (string | u8[]) = string>(
+    client: RedisClient,
+    keys: string[] = [],
+    args: readonly V[] = [],
+  ): Promise<RedisReply> throws RedisError {
+    try {
+      return await client.evalsha(this.sha, keys, args);
+    } catch (e) {
+      // The server doesn't have it, so nothing ran, and sending it again can't run it twice.
+      if (e.code != "NOSCRIPT") {
+        throw e;
+      }
+    }
+    return await client.eval(this.source, keys, args);
+  }
+}

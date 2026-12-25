@@ -1,10 +1,48 @@
-// redis (internal): `Endpoint`, where a client connects.
+// redis (internal): `Endpoint`, where and how a client connects.
 
-import { Target } from "./url";
+import { RedisError } from "./errors";
+import { RedisConnectOptions } from "./types";
+import { parseUrl, Target } from "./url";
 
-/** Where to connect: what `duplicate()`, subscribers and reconnecting need to open another. */
+// Connecting (TCP + TLS + handshake) fails with `ETIMEDOUT` after this long, unless told otherwise.
+const CONNECT_TIMEOUT_MS: i64 = 10000;
+
+// The longest wait, about 30 years. `Infinity` is a natural way to write "no limit", but as an i64 it
+// would overflow where a deadline is worked out, and be over at once.
+const MAX_WAIT_MS: f64 = 1000000000000;
+
+/** `ms` as a wait that a deadline can be worked out from: whole, and not too long. */
+export function waitOf(ms: f64): i64 {
+  return Math.ceil(ms > MAX_WAIT_MS ? MAX_WAIT_MS : ms) as i64;
+}
+
+/** What `duplicate()`, subscribers and reconnecting need to open another connection. */
 export struct Endpoint {
-  url: string;
   ca: string;
   target: Target;
+  /** How long one attempt to connect may take, in milliseconds. */
+  connectTimeout: i64;
+  /** How long a command may take, in milliseconds; 0: as long as it does. */
+  commandTimeout: i64;
+}
+
+/** The endpoint of `url`; a bad URL or time limit throws `RedisError` ("EINVAL"). */
+export function endpointTo(url: string, opts: RedisConnectOptions = {}): Endpoint {
+  return {
+    ca: opts.ca ?? "",
+    target: parseUrl(url),
+    connectTimeout: limit("connectTimeout", opts.connectTimeout ?? null, CONNECT_TIMEOUT_MS),
+    commandTimeout: limit("commandTimeout", opts.commandTimeout ?? null, 0),
+  };
+}
+
+function limit(name: string, ms: number | null, otherwise: i64): i64 {
+  if (ms == null) {
+    return otherwise;
+  }
+  // Written so that NaN is refused too.
+  if (!(ms >= 1)) {
+    throw new RedisError("EINVAL", `${name} must be at least 1 millisecond`);
+  }
+  return waitOf(ms);
 }

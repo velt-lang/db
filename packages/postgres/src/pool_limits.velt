@@ -1,0 +1,33 @@
+// postgres (internal): `PoolLimits`, how long things in a pool may last (pool_state.velt).
+
+import { errorOf } from "./errors";
+import { invalid } from "./failure";
+import { PoolOptions } from "./pool_options";
+
+/** How long things in a pool may last, in milliseconds; 0 for no limit. */
+export struct PoolLimits {
+  wait: i64;
+  idle: i64;
+  life: i64;
+}
+
+/** A pool without limits. */
+export function noLimits(): PoolLimits {
+  return { wait: 0, idle: 0, life: 0 };
+}
+
+function limit(name: string, ms: i64): i64 {
+  if (ms < 0) {
+    throw errorOf(invalid(`${name} is ${ms}: it is a number of milliseconds, or 0 for no limit`));
+  }
+  return ms;
+}
+
+/** The limits `opts` asks for. */
+export function limitsOf(opts: PoolOptions): PoolLimits {
+  return {
+    wait: limit("waitTimeout", opts.waitTimeout ?? 0),
+    idle: limit("idleTimeout", opts.idleTimeout ?? 0),
+    life: limit("maxLifetime", opts.maxLifetime ?? 0),
+  };
+}

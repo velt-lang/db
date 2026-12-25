@@ -15,6 +15,9 @@ export const SSL_REQUIRE: u8 = 2;
 export const SSL_VERIFY_CA: u8 = 3;
 export const SSL_VERIFY_FULL: u8 = 4;
 
+// `max_reply_size` when it is 0 or left out.
+const NO_CAP: i64 = 9223372036854775807;
+
 /** A parsed connection string. */
 export class PgConfig {
   user: string | null = null;
@@ -32,6 +35,10 @@ export class PgConfig {
    * when it is set, else 30 seconds.
    */
   startupTimeoutMs: i64 = 30000;
+  /** `statement_timeout`, in milliseconds: after that the server stops a statement; 0 for never. */
+  statementTimeoutMs: i64 | null = null;
+  /** `max_reply_size`, in bytes: the most the server may send for one request. */
+  maxReplySize: i64 = NO_CAP;
   sslMode: u8 = SSL_PREFER;
   /** The contents of the `sslrootcert` file, or "". */
   rootCert: string = "";
@@ -153,6 +160,22 @@ function option(c: PgConfig, key: string, value: string) {
       if (n > 0) {
         c.startupTimeoutMs = n * 1000;
       }
+      break;
+    }
+    case "statement_timeout": {
+      const n = decimal(value);
+      if (n < 0 || n > 2147483647) {
+        throw bad("invalid value for option `statement_timeout`");
+      }
+      c.statementTimeoutMs = n;
+      break;
+    }
+    case "max_reply_size": {
+      const n = decimal(value);
+      if (n < 0) {
+        throw bad("invalid value for option `max_reply_size`");
+      }
+      c.maxReplySize = n == 0 ? NO_CAP : n;
       break;
     }
     case "sslmode":

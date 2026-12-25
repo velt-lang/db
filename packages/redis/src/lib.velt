@@ -7,7 +7,11 @@
 // the others. A lost connection is reopened automatically: commands already sent on it throw
 // `RedisError` "ECONNRESET" (they may have run), later ones wait while the client reconnects
 // with backoff (for up to 10 s, then they throw the connect error, e.g. "ECONNREFUSED").
-// Subscribers do not reconnect.
+// A subscriber reconnects too, subscribes to everything again and marks the first message after it
+// (`afterGap`), since messages may be missing.
+//
+// Values are text or bytes: `set(key, bytes)`, `getBytes(key)`. Reading bytes that are not UTF-8 as
+// text throws "ENOTUTF8" rather than changing them.
 //
 // Every failure throws `RedisError` with a `code`: the server's error code for error replies
 // ("WRONGTYPE", "ERR", "NOAUTH", …) or an I/O code ("ECONNREFUSED", "ECONNRESET", "EINVAL").
@@ -17,5 +21,23 @@ export { RedisError } from "./errors";
 export { RedisMessage } from "./message";
 export { RedisPipeline } from "./pipeline";
 export { RedisReply, RedisReplyKind } from "./reply";
+export { RedisScript } from "./script";
+export {
+  Claimed,
+  PendingSummary,
+  StreamEntry,
+  XAddOptions,
+  XReadGroupOptions,
+  XReadOptions,
+} from "./stream_types";
 export { psubscribe, RedisSubscriber, subscribe } from "./subscriber";
-export { RedisConnectOptions, SetOptions, ZMember } from "./types";
+export {
+  GetExOptions,
+  ListElement,
+  RedisConnectOptions,
+  ScanOptions,
+  ScoreBound,
+  ScoreRangeOptions,
+  SetOptions,
+  ZMember,
+} from "./types";

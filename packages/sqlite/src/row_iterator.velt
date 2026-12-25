@@ -1,0 +1,118 @@
+// sqlite (internal): `RowIterator`, the rows of one run of a statement, read one at a time.
+//
+// Between two rows the connection's gate is open, so the program may run anything on the connection
+// meanwhile, the same SQL too. That is why a run has a compiled statement of its own: the ones the
+// connection keeps are shared by every `Statement` of their SQL, and start again with each run.
+
+import { Compiled } from "./compiled";
+import { finalize, State } from "./connection";
+import { codeName, SQLITE_MISMATCH, SqliteError } from "./errors";
+import { readRow } from "./rows/read";
+
+/**
+ * The rows of a statement, one at a time, for `for...of` or `next()`; made by
+ * `Statement.iterate()`. The run ends, and what it holds in the database is released, after the
+ * last row, when a loop over it is left early, on an error, with `close()`, and when it is dropped.
+ */
+export class RowIterator<T> implements IterableIterator<T, SqliteError> {
+  #state: shared<State>;
+  #compiled: Compiled;
+  // Milliseconds one `next()` may take; 0 for no limit.
+  #limit: f64;
+  #ended: bool = false;
+
+  /** Use `statement.iterate()`. */
+  constructor(state: shared<State>, compiled: Compiled, limit: f64) {
+    this.#state = state;
+    this.#compiled = compiled;
+    this.#limit = limit;
+  }
+
+  // Ends the run; the caller is inside the gate. Also right on a closed connection: SQLite keeps
+  // what this statement needs until it is finalized.
+  private end() {
+    this.#ended = true;
+    finalize(this.#compiled.stmt);
+    this.#state.afterIterator();
+  }
+
+  /** The next row, or a `done` result after the last one. */
+  next(): IteratorResult<T> throws SqliteError {
+    if (this.#ended) {
+      return { value: undefined, done: true };
+    }
+    const s = this.#state;
+    const c = this.#compiled;
+    s.enter();
+    if (!s.open) {
+      const closed = s.closedError();
+      this.end();
+      s.leave();
+      throw closed;
+    }
+    const refused = s.blocked ? s.refused() : null;
+    if (refused != null) {
+      s.leave();
+      throw refused;
+    }
+    let row: T | null = null;
+    let decode: string | null = null;
+    c.failed = 0;
+    if (this.#limit > 0) {
+      s.beginLimit(this.#limit);
+    }
+    try {
+      row = readRow<T>(c);
+    } catch (e) {
+      decode = e.message;
+    }
+    if (this.#limit > 0) {
+      s.endLimit();
+    }
+    // A failure SQLite met while stepping comes first, then one of decoding.
+    let error: SqliteError | null = null;
+    if (c.failed != 0) {
+      error = s.failureWithin(this.#limit);
+    } else if (decode != null) {
+      error = s.note(
+        new SqliteError(
+          codeName(SQLITE_MISMATCH),
+          `row does not match the requested type: ${decode}`,
+        ),
+      );
+    }
+    if (error != null || row == null) {
+      this.end();
+    }
+    s.leave();
+    if (error != null) {
+      throw error;
+    }
+    return row == null ? { value: undefined, done: true } : { value: row, done: false };
+  }
+
+  /** Ends the run before its last row; `next()` is then done. Ending it again does nothing. */
+  close() {
+    if (!this.#ended) {
+      this.#state.enter();
+      this.end();
+      this.#state.leave();
+    }
+  }
+
+  /** What a `for...of` that is left early calls: `close()`. */
+  return(): IteratorResult<T> {
+    this.close();
+    return { value: undefined, done: true };
+  }
+
+  /** The iterator itself. */
+  [Symbol.iterator](): RowIterator<T> {
+    return this;
+  }
+
+  /** Drop hook: ends the run. */
+  [Symbol.dispose]() {
+    this.close();
+  }
+}

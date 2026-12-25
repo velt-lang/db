@@ -1,0 +1,9 @@
+// `DeserializeOptions`: `deserialize` options.
+
+/** `deserialize` options. */
+export struct DeserializeOptions {
+  /** Refuse to write ("SQLITE_READONLY"). */
+  readonly?: bool;
+  /** As in `OpenOptions`. */
+  statementTimeout?: number;
+}

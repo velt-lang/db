@@ -1,0 +1,111 @@
+// postgres (internal): `Portal`, a statement whose rows are read a page at a time (iterate.velt).
+//
+// The server keeps a portal to the end of the transaction it was opened in. Each page is a request of
+// its own, so other statements of the client go in between, and nothing holds the connection while
+// the program deals with a page's rows.
+
+import { finish, refused, replyTo } from "./connection";
+import { NEEDS_JSON, NOT_PREPARED, SENT } from "./builder";
+import { prepare } from "./describe";
+import { PgError } from "./errors";
+import { Input } from "./input";
+import { Conn } from "./line";
+import { allRows } from "./ops";
+import { Prepared } from "./prepared";
+import { Sent } from "./sent";
+
+/** A portal, closed on the server when this is dropped: at the end of its loop, or when that is left. */
+export class Portal {
+  private conn: Conn;
+  private generation: i64;
+  private name: string;
+  private statement: shared<Prepared> | null = null;
+  /** Whether there may be more rows. */
+  more: bool = false;
+  /** Whether the server has it: after its last row too, until it is closed or the transaction ends. */
+  open: bool = false;
+
+  constructor(conn: Conn, generation: i64) {
+    this.conn = conn;
+    this.generation = generation;
+    this.name = conn.with((l) => l.portalName());
+  }
+
+  /** Runs `sql` for its first `count` rows. */
+  async first<T, P>(sql: string, params: P, count: i64): Promise<T[]> throws PgError {
+    const conn = this.conn;
+    const generation = this.generation;
+    const name = this.name;
+    let text: string | null = null;
+    while (true) {
+      const carried = text;
+      const s = conn.with((l) => l.sendPortal<P>(generation, sql, params, carried, name, count));
+      if (s.status == SENT) {
+        this.statement = s.statement;
+        return await this.page<T>(s, sql);
+      }
+      if (s.status == NEEDS_JSON) {
+        text = JSON.stringify(params);
+      } else if (s.status == NOT_PREPARED) {
+        await prepare(conn, generation, sql, s.named);
+      } else {
+        throw refused(conn, s);
+      }
+    }
+  }
+
+  /** The next `count` rows. */
+  async next<T>(count: i64): Promise<T[]> throws PgError {
+    const statement = this.statement;
+    if (statement == null) {
+      return [];
+    }
+    const generation = this.generation;
+    const name = this.name;
+    const s = this.conn.with((l) => l.sendFetch(generation, name, statement, count));
+    if (s.status != SENT) {
+      this.more = false;
+      this.open = false;
+      throw refused(this.conn, s);
+    }
+    return await this.page<T>(s, "");
+  }
+
+  private async page<T>(s: Sent, sql: string): Promise<T[]> throws PgError {
+    this.more = false;
+    // From here on, a task that goes away leaves it open.
+    this.open = true;
+    let input: Input;
+    try {
+      input = await replyTo(this.conn, s, sql);
+    } catch (e) {
+      // The server closed it with the error.
+      this.open = false;
+      throw e;
+    }
+    this.more = input.suspended;
+    return allRows<T>(this.conn, input);
+  }
+
+  [Symbol.dispose]() {
+    if (!this.open) {
+      return;
+    }
+    const generation = this.generation;
+    const name = this.name;
+    // In line now, before whatever the client sends next.
+    const s = this.conn.with((l) => l.sendClosePortal(generation, name));
+    if (s.status == SENT) {
+      spawn(answered(this.conn, s));
+    }
+  }
+}
+
+/** Reads the reply of a request that nobody waits for. */
+export async function answered(conn: Conn, s: Sent) {
+  try {
+    finish(conn, await replyTo(conn, s, ""));
+  } catch (e) {
+    // The connection is gone, and what ran on it with it.
+  }
+}

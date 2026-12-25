@@ -1,0 +1,299 @@
+// `connectTimeout` and `commandTimeout`, mostly against fake servers, which can be as slow as a test
+// needs. The last one uses a real one ($VELT_TEST_REDIS_URL; it returns at once without it).
+import { connect, RedisClient, RedisError } from "../src/lib";
+import { redisUrl, freshPrefix, cleanup } from "./support/redis";
+import { listen, TcpListener, TcpStream } from "velt/net";
+import { channel } from "velt/sync";
+
+function url(l: TcpListener): string {
+  return `redis://127.0.0.1:${l.port}`;
+}
+
+async function outcome(p: Promise<string | null, RedisError>): Promise<string> {
+  try {
+    return (await p) ?? "null";
+  } catch (e) {
+    return e.code;
+  }
+}
+
+async function connecting(to: string, ms: number): Promise<string> {
+  try {
+    const c = await connect(to, { connectTimeout: ms });
+    c.close();
+    return "connected";
+  } catch (e) {
+    return e.code;
+  }
+}
+
+async function drain(s: TcpStream) {
+  try {
+    while ((await s.readString()).length > 0) {}
+  } catch (e) {}
+  s.close();
+}
+
+export async function test_connecting_takes_no_longer_than_it_may() {
+  const l = await listen("127.0.0.1:0");
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    await drain(s); // the password is never answered
+  });
+  const t0 = performance.now();
+  assertEq(await connecting(`redis://secret@127.0.0.1:${l.port}`, 60), "ETIMEDOUT");
+  const took = performance.now() - t0;
+  assert(took >= 59 && took < 5000, `60 ms, not the 10 s of before: ${took}`);
+}
+
+export async function test_limits_must_be_positive() {
+  for (const ms of [0, -5, 0.5, 0.0 / 0.0]) {
+    assertEq(await connecting("redis://127.0.0.1:1", ms), "EINVAL");
+    let code = "connected";
+    try {
+      const c = await connect("redis://127.0.0.1:1", { commandTimeout: ms });
+      c.close();
+    } catch (e) {
+      code = e.code.clone();
+    }
+    assertEq(code, "EINVAL");
+  }
+}
+
+// `Infinity` is no limit, not one that is over at once. Nothing listens on port 1.
+export async function test_connecting_without_a_limit() {
+  assertEq(await connecting("redis://127.0.0.1:1", Infinity), "ECONNREFUSED");
+}
+
+// The same for a command, and for one that waits on the server, whose own time comes on top.
+export async function test_commands_without_a_limit() {
+  const l = await listen("127.0.0.1:0");
+  spawn(async () => {
+    const main = await l.accept();
+    await main.readString();
+    await sleep(20); // timing: a limit that is over at once would be by now
+    await main.write("$1\r\nx\r\n");
+    const waits = await l.accept();
+    l.close();
+    for (let i = 0; i < 2; i++) {
+      await waits.readString();
+      await sleep(20); // timing: as above
+      await waits.write("*2\r\n$1\r\na\r\n$1\r\ny\r\n");
+    }
+    await drain(waits);
+    await drain(main);
+  });
+  const c = await connect(url(l), { connectTimeout: Infinity, commandTimeout: Infinity });
+  assertEq(await outcome(c.get("a")), "x");
+  assertEq(await outcome(popped(c, "a", 1)), "y");
+  assertEq(await outcome(popped(c, "a", 1e300)), "y");
+  c.close();
+}
+
+// A server that answers others keeps its connection: the late reply is thrown away, and the commands
+// after it get their own.
+export async function test_a_late_reply_goes_to_nobody() {
+  const l = await listen("127.0.0.1:0");
+  const answer = channel<string>(4);
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    await s.readString();
+    while (true) {
+      const reply = await answer.receive();
+      if (reply == null) {
+        break;
+      }
+      await s.write(reply);
+    }
+    await drain(s);
+  });
+  const c = await connect(url(l), { commandTimeout: 400 });
+  const first = spawn(outcome(c.get("a")));
+  const slow = spawn(outcome(c.get("b")));
+  await sleep(20); // timing: both are sent, and the first is answered before their time is up
+  answer.trySend("$5\r\nfirst\r\n");
+  assertEq(await first, "first");
+  assertEq(await slow, "ETIMEDOUT");
+  const next = spawn(outcome(c.get("c")));
+  answer.trySend("$4\r\nlate\r\n$3\r\nown\r\n");
+  assertEq(await next, "own");
+  answer.close();
+  c.close();
+}
+
+// Not one byte in the time a command may take: the other side is gone. The connection is given up,
+// what else was sent on it fails, and the next command goes to a new one.
+export async function test_a_silent_connection_counts_as_lost() {
+  const l = await listen("127.0.0.1:0");
+  const firstEnded = channel<bool>(1);
+  spawn(async () => {
+    const first = await l.accept();
+    await drain(first);
+    firstEnded.trySend(true);
+  });
+  const c = await connect(url(l), { commandTimeout: 400 });
+  const early = spawn(outcome(c.get("a")));
+  await sleep(100); // timing: sent later, so its own time is not up yet when the first one's is
+  const other = spawn(outcome(c.get("b")));
+  assertEq(await early, "ETIMEDOUT");
+  assertEq(await other, "ECONNRESET");
+  assertEq(await firstEnded.receive(), true);
+  spawn(async () => {
+    const second = await l.accept();
+    l.close();
+    await second.readString();
+    await second.write("$3\r\nnew\r\n");
+    await drain(second);
+  });
+  assertEq(await outcome(c.get("c")), "new");
+  c.close();
+}
+
+// The time a command waits for a connection counts, and one whose time is up is not sent when there
+// is one.
+export async function test_a_command_that_waits_for_a_connection() {
+  const l = await listen("127.0.0.1:0");
+  const login = channel<bool>(1);
+  const heard = channel<string>(1);
+  spawn(async () => {
+    const first = await l.accept();
+    await first.readString();
+    await first.write("+OK\r\n");
+    await first.readString();
+    first.close();
+    const second = await l.accept();
+    l.close();
+    await second.readString();
+    await login.receive();
+    await second.write("+OK\r\n");
+    heard.trySend(await second.readString());
+    await second.write("$2\r\nin\r\n");
+    await drain(second);
+  });
+  const c = await connect(`redis://secret@127.0.0.1:${l.port}`, { commandTimeout: 400 });
+  assertEq(await outcome(c.get("a")), "ECONNRESET");
+  assertEq(await outcome(c.get("late")), "ETIMEDOUT");
+  const next = spawn(outcome(c.get("next")));
+  await sleep(5); // timing: it waits for the connection too
+  login.trySend(true);
+  assertEq(await next, "in");
+  assertEq(await heard.receive(), "*2\r\n$3\r\nGET\r\n$4\r\nnext\r\n");
+  c.close();
+}
+
+// A closed client waits for the replies still to come, but not for one whose time is up.
+export async function test_close_does_not_wait_for_late_replies() {
+  const l = await listen("127.0.0.1:0");
+  const left = channel<bool>(1);
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    await s.readString();
+    await sleep(20); // timing: after both were sent
+    await s.write("$1\r\nx\r\n");
+    await drain(s);
+    left.trySend(true);
+  });
+  const c = await connect(url(l), { commandTimeout: 400 });
+  const first = spawn(outcome(c.get("a")));
+  const never = spawn(outcome(c.get("b")));
+  assertEq(await first, "x");
+  c.close();
+  assertEq(await never, "ETIMEDOUT");
+  assertEq(await left.receive(), true);
+}
+
+export async function test_a_pipeline_has_the_limit_too() {
+  const l = await listen("127.0.0.1:0");
+  spawn(async () => {
+    const s = await l.accept();
+    l.close();
+    await s.readString();
+    await s.write("+OK\r\n"); // and not the second reply
+    await drain(s);
+  });
+  const c = await connect(url(l), { commandTimeout: 50 });
+  const p = c.pipeline();
+  p.set("a", "1");
+  p.get("a");
+  let code = "no error";
+  try {
+    await p.exec();
+  } catch (e) {
+    code = e.code.clone();
+  }
+  assertEq(code, "ETIMEDOUT");
+  c.close();
+}
+
+async function popped(c: RedisClient, key: string, seconds: number): Promise<string | null> {
+  return (await c.blpop([key], seconds))?.value ?? null;
+}
+
+// Commands that wait on the server have the limit on top of their own time, and none if they wait
+// for ever. One whose time is up closes its connection, where it may still wait.
+export async function test_commands_that_wait_have_their_own_time_on_top() {
+  const l = await listen("127.0.0.1:0");
+  const ended = channel<bool>(1);
+  spawn(async () => {
+    const main = await l.accept();
+    const first = await l.accept();
+    await first.readString();
+    await sleep(120); // timing: past the client's limit
+    await first.write("*2\r\n$1\r\na\r\n$1\r\n1\r\n");
+    await first.readString();
+    await sleep(120); // timing: past the limit, within the call's own second
+    await first.write("*2\r\n$1\r\na\r\n$1\r\n2\r\n");
+    await first.readString();
+    await sleep(120); // timing: the same for a call that may take longer than an i64 can say
+    await first.write("*2\r\n$1\r\na\r\n$1\r\n3\r\n");
+    await first.readString();
+    await first.write("*2\r\n"); // the last call's answer never gets further
+    await drain(first);
+    ended.trySend(true);
+    l.close();
+    await drain(main);
+  });
+  const c = await connect(url(l), { commandTimeout: 50 });
+  assertEq(await outcome(popped(c, "a", 0)), "1");
+  assertEq(await outcome(popped(c, "a", 1)), "2");
+  assertEq(await outcome(popped(c, "a", 1e300)), "3");
+  const t0 = performance.now();
+  assertEq(await outcome(popped(c, "a", 0.1)), "ETIMEDOUT");
+  assert(performance.now() - t0 >= 149, "its own time and the limit");
+  assertEq(await ended.receive(), true);
+  c.close();
+}
+
+async function work(c: RedisClient, prefix: string, task: i64): Promise<i64> {
+  let right: i64 = 0;
+  for (let i: i64 = 0; i < 40; i++) {
+    await c.set(`${prefix}${task}`, `${i}`);
+    right += (await c.get(`${prefix}${task}`)) == `${i}` ? 1 : 0;
+  }
+  return right;
+}
+
+export async function test_many_tasks_with_a_limit() {
+  const real = redisUrl();
+  if (real == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(real, { commandTimeout: 30000 });
+  const tasks: Promise<i64, RedisError>[] = [];
+  for (let t: i64 = 0; t < 100; t++) {
+    tasks.push(spawn(work(c, p, t)));
+  }
+  for (const n of await Promise.all(tasks)) {
+    assertEq(n, 40);
+  }
+  // A second connection has the limits of the first.
+  const d = await c.duplicate();
+  assertEq(await d.ping(), "PONG");
+  d.close();
+  assertEq(await cleanup(c, p), 100);
+  c.close();
+}

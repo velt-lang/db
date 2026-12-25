@@ -1,0 +1,10 @@
+// sqlite (internal): `Callback`, a closure SQLite calls for an SQL function of the program.
+
+import { CallbackContext, NativeCallback, Ptr } from "velt/ffi";
+import { sqlite3_context, sqlite3_value } from "../sqlite3";
+
+/** What a callback is told: a call with `n` arguments, or -1 for the end of an aggregate's group. */
+export type Call = (target: CallbackContext, call: Ptr<sqlite3_context>, n: i32, values: Ptr<Ptr<sqlite3_value>> | null) => void;
+
+/** Kept while SQLite may call it. */
+export type Callback = shared<NativeCallback<Call>>;

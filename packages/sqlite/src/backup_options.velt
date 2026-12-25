@@ -1,0 +1,12 @@
+// `BackupOptions`: `Database.backup` options.
+
+/** `Database.backup` options. */
+export struct BackupOptions {
+  /**
+   * How many pages (of 4 KiB, unless the database has others) are copied before other tasks may use
+   * the connection again (default 1000). 0 copies all at once.
+   */
+  pages?: i64;
+  /** Called after each such step, with the pages copied so far and the pages there are. */
+  progress?: (copied: i64, total: i64) => void;
+}

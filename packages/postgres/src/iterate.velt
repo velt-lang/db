@@ -1,0 +1,142 @@
+// postgres (internal): `iterate`, a statement's rows one at a time, of a client and of a pool.
+
+import { simple } from "./connection";
+import { SENT } from "./builder";
+import { errorOf, PgError } from "./errors";
+import { Failure, invalid } from "./failure";
+import { Conn } from "./line";
+import { answered, Portal } from "./portal";
+import { borrow } from "./pool";
+import { closeClient, connectionGone, PoolHandle } from "./pool_state";
+import { Sent } from "./sent";
+
+/** The rows a page has unless the caller says otherwise. */
+export const PAGE_ROWS: i64 = 500;
+
+function badPage(page: i64): Failure | null {
+  return page >= 1 && page <= 2147483647
+    ? null
+    : invalid(`a page of ${page} rows: it takes at least 1`);
+}
+
+/** The rows of `sql`, on a client inside a transaction. */
+export async function* clientRows<T, P>(
+  conn: Conn,
+  generation: i64,
+  sql: string,
+  params: P,
+  page: i64,
+): AsyncGenerator<T, PgError> {
+  const bad = badPage(page);
+  if (bad != null) {
+    throw errorOf(bad);
+  }
+  const f = conn.with((l) => l.whyUnusable(generation));
+  if (f != null) {
+    throw errorOf(f);
+  }
+  if (!conn.with((l) => l.inTransaction)) {
+    throw errorOf(
+      invalid(
+        "iterate on a client needs an open transaction, which keeps the rows: use client.transaction, or pool.iterate",
+      ),
+    );
+  }
+  const portal = new Portal(conn, generation);
+  let rows: T[] = await portal.first<T, P>(sql, params, page);
+  while (true) {
+    for (const r of rows) {
+      yield r;
+    }
+    if (!portal.more) {
+      return;
+    }
+    rows = await portal.next<T>(page);
+  }
+}
+
+/**
+ * A pool's connection inside the transaction of `poolRows`. If the loop is left, that is rolled back
+ * and the connection returned; if its task goes away while a request runs, the connection is closed,
+ * so the server stops too.
+ */
+export class Reading {
+  private pool: PoolHandle;
+  private conn: Conn;
+  private generation: i64;
+  /** A request is on its way. */
+  busy: bool = true;
+  released: bool = false;
+
+  constructor(pool: PoolHandle, conn: Conn, generation: i64) {
+    this.pool = pool;
+    this.conn = conn;
+    this.generation = generation;
+  }
+
+  [Symbol.dispose]() {
+    if (this.released) {
+      return;
+    }
+    const generation = this.generation;
+    if (!this.busy) {
+      const s = this.conn.with((l) => l.sendSimple(generation, "ROLLBACK"));
+      if (s.status == SENT) {
+        spawn(rolledBack(this.conn, generation, s));
+        return;
+      }
+    }
+    this.conn.with((l) => {
+      l.endClient(generation);
+      l.lost();
+    });
+    connectionGone(this.pool);
+  }
+}
+
+async function rolledBack(conn: Conn, generation: i64, s: Sent) {
+  await answered(conn, s);
+  closeClient(conn, generation);
+}
+
+/** The rows of `sql`, on a connection of the pool and in a transaction of its own. */
+export async function* poolRows<T, P>(
+  pool: PoolHandle,
+  sql: string,
+  params: P,
+  page: i64,
+): AsyncGenerator<T, PgError> {
+  const bad = badPage(page);
+  if (bad != null) {
+    throw errorOf(bad);
+  }
+  const conn = await borrow(pool);
+  const generation = conn.with((l) => l.lease());
+  const reading = new Reading(pool, conn, generation);
+  const portal = new Portal(conn, generation);
+  try {
+    await simple(conn, generation, "BEGIN");
+    let rows: T[] = await portal.first<T, P>(sql, params, page);
+    while (true) {
+      reading.busy = false;
+      for (const r of rows) {
+        yield r;
+      }
+      reading.busy = true;
+      if (!portal.more) {
+        break;
+      }
+      rows = await portal.next<T>(page);
+    }
+    // Which closes the portal.
+    portal.open = false;
+    await simple(conn, generation, "COMMIT");
+  } catch (e) {
+    // `Reading` rolls back.
+    portal.open = false;
+    reading.busy = false;
+    throw e;
+  }
+  reading.released = true;
+  closeClient(conn, generation);
+}

@@ -41,6 +41,27 @@ export function isBytes(model: Model, t: Type): bool {
   return t.kind == "array" && t.literal != "rest" && model.type(t.args[0]).repr == "u8";
 }
 
+/** Is `t` the values a cell holds that aren't NULL: `SqlValue` without its `null`? */
+export function isSqlValue(model: Model, t: Type): bool {
+  if (t.kind != "union" || t.arms.length != 4) {
+    return false;
+  }
+  let found: i64 = 0;
+  for (const a of t.arms) {
+    const arm = model.type(a);
+    if (arm.kind == "string") {
+      found = found | 1;
+    } else if (isBytes(model, arm)) {
+      found = found | 2;
+    } else if (arm.kind == "number" && arm.repr == "i64") {
+      found = found | 4;
+    } else if (arm.kind == "number" && arm.repr == "f64") {
+      found = found | 8;
+    }
+  }
+  return found == 15;
+}
+
 /** Is `t` a number, a boolean or a string? */
 export function isScalar(t: Type): bool {
   return t.kind == "number" || t.kind == "boolean" || t.kind == "string";

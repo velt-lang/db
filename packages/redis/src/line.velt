@@ -8,6 +8,7 @@ import { Channel, channel } from "velt/sync";
 import { Endpoint } from "./endpoint";
 import { closedFailure, Failure, ioFailure } from "./failure";
 import { Outcome } from "./outcome";
+import { Payload } from "./payload";
 import { ONE, Slot } from "./slot";
 import { Waiting } from "./waiting";
 
@@ -28,6 +29,9 @@ const GATHER_FROM: i64 = 5;
 // How many channels a client keeps for commands to wait on, instead of making one per command.
 const MAX_FREE: usize = 64;
 
+// How many connections a client keeps for commands that wait on the server while none does.
+export const MAX_IDLE: usize = 4;
+
 // Past this many answered slots at the front of the line, `finish` drops them once they are half of
 // it: a line that never empties stays as long as what is in flight.
 const COMPACT_FROM: usize = 32;
@@ -35,10 +39,16 @@ const COMPACT_FROM: usize = 32;
 // A sender with this many bytes still to go out waits for the peer to read them.
 export const MAX_QUEUED: i64 = 256 * 1024;
 
-// What `Line.submit` found, the channel the outcome comes on, and the socket to wait on when too
-// much is queued for a peer that doesn't read.
-struct Submitted {
+/**
+ * What `Line.submit` found, the channel the outcome comes on, and the socket to wait on when too
+ * much is queued for a peer that doesn't read.
+ */
+export struct Submitted {
   status: u8;
+  /** How long to wait for the outcome, in milliseconds; 0: as long as it takes. */
+  limit: i64;
+  /** `Line.reads` when it was sent, for `timedOut`. */
+  reads: i64;
   done: Channel<Outcome>;
   crowded: TcpStream | null;
 }
@@ -56,12 +66,25 @@ struct Lost {
   reconnects: bool;
 }
 
+/** A connection in use by a command that waits on the server. */
+export struct Lent {
+  id: i64;
+  client: Client;
+}
+
+// What `Line.abandon` leaves to end.
+struct Abandoned {
+  stream: TcpStream | null;
+  waiting: Waiting[];
+}
+
 /** The state behind a client's lock. */
 export class Line {
   ep: Endpoint;
   // The open connection; null before a reconnect, after the reader saw it end.
   private stream: TcpStream | null;
   private closed: bool = false;
+  private abandoned: bool = false;
   private reconnecting: bool = false;
   // What was written and not answered yet: `slots[head..]`, the first one's replies arriving.
   private slots: Slot[] = [];
@@ -70,6 +93,8 @@ export class Line {
   // While `gathers` (`pop` sets it): the requests to go out in one write at `release`.
   private gathers: bool = false;
   private gathered: Waiting[] = [];
+  // How often bytes came, over all connections; a new connection counts too.
+  private reads: i64 = 0;
   // The requests answered by what the reader's last read brought.
   private answered: i64 = 0;
   // Channels no command is waiting on. Each carries one outcome per use, so reuse is safe; a
@@ -77,6 +102,10 @@ export class Line {
   private free: Channel<Outcome>[] = [];
   // Why queueing bytes failed, for the reader to report rather than the abort it caused.
   private sendFailure: Failure | null = null;
+  // The connections of commands that wait on the server (blocking.velt): in use, and kept for later.
+  private lent: Lent[] = [];
+  private lastLent: i64 = 0;
+  private idle: Client[] = [];
   // The bytes still to go out after the last write.
   private queued: i64 = 0;
 
@@ -85,17 +114,19 @@ export class Line {
     this.stream = stream;
   }
 
-  submit(payload: string, want: i64, kind: u8): Submitted {
+  submit(payload: Payload, want: i64, kind: u8): Submitted {
     const done = this.free.pop() ?? channel<Outcome>(1);
     const status = this.queue(payload, want, kind, done);
     return {
       status: status,
+      limit: this.ep.commandTimeout,
+      reads: this.reads,
       done: done,
       crowded: status == SENT && this.queued >= MAX_QUEUED ? this.stream : null,
     };
   }
 
-  private queue(payload: string, want: i64, kind: u8, done: Channel<Outcome>): u8 {
+  private queue(payload: Payload, want: i64, kind: u8, done: Channel<Outcome>): u8 {
     if (this.closed) {
       return CLOSED;
     }
@@ -126,9 +157,10 @@ export class Line {
 
   // Queues the bytes, and the slot their replies complete; false if the socket takes no more: it
   // is aborted, so the reader ends it and whoever waits goes to the next connection.
-  private write(s: TcpStream, payload: string, want: i64, kind: u8, done: Channel<Outcome>): bool {
+  private write(s: TcpStream, payload: Payload, want: i64, kind: u8, done: Channel<Outcome>): bool {
     try {
-      this.queued = s.writeLater(payload);
+      const bytes = payload.bytes;
+      this.queued = bytes == null ? s.writeLater(payload.text) : s.writeBytesLater(bytes);
     } catch (e) {
       if (this.sendFailure == null) {
         this.sendFailure = e instanceof IoError ? ioFailure(e.code, e.message) : closedFailure();
@@ -178,6 +210,7 @@ export class Line {
 
   /** The reader waits for more. */
   readerWaits() {
+    this.reads++;
     this.answered = 0;
   }
 
@@ -222,11 +255,19 @@ export class Line {
 
   /** Reconnected: whoever waited goes out first. */
   install(s: TcpStream) {
+    if (this.abandoned) {
+      s.abort();
+    }
     this.stream = s;
+    this.reads++;
     this.reconnecting = false;
     const waiting = this.waiting;
     this.waiting = [];
     for (const w of waiting) {
+      if (w.done.closed) {
+        // Its time was up before there was a connection: it isn't sent any more.
+        continue;
+      }
       if (!this.write(s, w.payload, w.want, w.kind, w.done)) {
         this.waiting.push(w);
       }
@@ -241,6 +282,46 @@ export class Line {
     return waiting;
   }
 
+  // Whether someone still waits for a reply. A request whose time was up closed its channel.
+  private unanswered(): bool {
+    for (let i = this.head; i < this.slots.length; i++) {
+      if (!this.slots[i].done.closed) {
+        return true;
+      }
+    }
+    return this.gathered.length > 0 || this.waiting.some((w) => !w.done.closed);
+  }
+
+  /**
+   * The time of a request sent at `reads` was up: the socket to abort, if any. A closed client that
+   * waits for no other reply is done with it. And if not one byte came since, the other side is
+   * probably gone without a word, which TCP notices only after minutes: the connection counts as
+   * lost, and the next request opens another. A server that is busy but answers others keeps it.
+   */
+  timedOut(reads: i64): TcpStream | null {
+    if (this.stream != null && reads == this.reads) {
+      this.sendFailure = {
+        code: "ECONNRESET",
+        message: "the Redis connection was given up: nothing came in the time a command may take",
+        server: false,
+      };
+      return this.stream;
+    }
+    return this.closed && !this.unanswered() ? this.stream : null;
+  }
+
+  /**
+   * `close()` without waiting for replies: the socket to abort, and the requests that wait for a
+   * connection, which won't get one.
+   */
+  abandon(): Abandoned {
+    this.close();
+    this.abandoned = true;
+    const waiting = this.waiting;
+    this.waiting = [];
+    return { stream: this.stream, waiting: waiting };
+  }
+
   /** `close()`: no more requests; the socket to abort, if no reply is still to come. */
   close(): TcpStream | null {
     if (this.closed) {
@@ -251,7 +332,62 @@ export class Line {
       done.close();
     }
     this.free = [];
-    return this.head < this.slots.length || this.gathered.length > 0 ? null : this.stream;
+    return this.unanswered() ? null : this.stream;
+  }
+
+  /** A connection for a command that waits on the server; null if none is idle. */
+  lend(): Lent | null {
+    const c = this.idle.pop() ?? null;
+    return c == null ? null : this.adopt(c);
+  }
+
+  /** Lends `c`, a new connection, to the caller; null if the client is closed. */
+  adopt(c: Client): Lent | null {
+    if (this.closed) {
+      return null;
+    }
+    this.lastLent++;
+    const lent: Lent = { id: this.lastLent, client: c };
+    this.lent.push(lent);
+    return lent;
+  }
+
+  /** The command on the connection lent as `id` is done: the connection, if it is one too many. */
+  takeBack(id: i64): Client | null {
+    const c = this.forget(id);
+    if (c == null) {
+      // `letGo` took it.
+      return null;
+    }
+    if (this.idle.length >= MAX_IDLE) {
+      return c;
+    }
+    this.idle.push(c);
+    return null;
+  }
+
+  /** The connection lent as `id` won't come back. */
+  forget(id: i64): Client | null {
+    const at = this.lent.findIndex((l) => l.id == id);
+    if (at < 0) {
+      return null;
+    }
+    const c = this.lent[at].client;
+    this.lent.splice(at, 1);
+    return c;
+  }
+
+  /** How many connections for commands that wait are in use, and how many are kept for later ones. */
+  get blockingCounts(): { lent: usize; idle: usize } {
+    return { lent: this.lent.length, idle: this.idle.length };
+  }
+
+  /** `close()`: the connections to end with the client. */
+  letGo(): Client[] {
+    const all = this.lent.map((l) => l.client).concat(this.idle);
+    this.lent = [];
+    this.idle = [];
+    return all;
   }
 
   get isClosed(): bool {

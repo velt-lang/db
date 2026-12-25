@@ -58,7 +58,7 @@ import { renderValue } from "./values";
 /** A connection's reading end (see the module header). */
 export class Input {
   /** The bytes arrived and not taken yet. */
-  buffer: ReadBuffer = new ReadBuffer();
+  buffer: ReadBuffer;
   stream: PgStream;
   // TLS: what the last read said is buffered past it (`PgStream.tryReadTls`), so the next one needs
   // no lock to know whether to wait first. Only a read changes it; a new `Input` reads first, since
@@ -102,7 +102,9 @@ export class Input {
   /** Why a value could not be read, once rows were read. */
   failure: Failure | null = null;
 
-  constructor(stream: PgStream, none: shared<Prepared>) {
+  /** `cap`: `PgConfig.maxReplySize`. */
+  constructor(stream: PgStream, none: shared<Prepared>, cap: i64) {
+    this.buffer = new ReadBuffer(cap);
     this.stream = stream;
     this.more = stream.tls != null;
     this.statement = none;
@@ -184,6 +186,11 @@ export class Input {
   serverError(): Failure {
     const p = this.errorAt;
     return errorFields(this.buffer.bytes, p + 5, p + this.errorSize);
+  }
+
+  /** Whether the execution stopped at the number of rows asked for, so there may be more. */
+  get suspended(): bool {
+    return this.completeAt >= 0 && this.buffer.bytes[this.completeAt] == PORTAL_SUSPENDED;
   }
 
   /** The count in the reply's last `CommandComplete`. */
@@ -333,8 +340,16 @@ export class Input {
     if (codec == C_BYTEA) {
       return K_BYTES;
     }
-    if (codec == C_JSON || codec == C_JSONB) {
+    if (codec == C_JSON) {
       return K_JSON;
+    }
+    if (codec == C_JSONB) {
+      // Its version comes first; there is only this one.
+      if (len > 0 && this.buffer.bytes[this.starts[i]] == 1) {
+        return K_JSON;
+      }
+      this.bad(i, "a jsonb without the version 1");
+      return K_NULL;
     }
     if (codec == C_ARRAY) {
       return K_ARRAY;
@@ -392,7 +407,7 @@ export class Input {
     const conn = this.conn;
     if (!this.parked && conn != null) {
       const buf = this.buffer;
-      spawn(drainAbandoned(conn, this.stream, buf.bytes.slice(buf.pos, buf.end)));
+      spawn(drainAbandoned(conn, this.stream, buf.bytes.slice(buf.pos, buf.end), buf.cap));
     }
   }
 }

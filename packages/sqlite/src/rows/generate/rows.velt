@@ -4,15 +4,33 @@
 //
 // - numbers, `bool`, `string`, `u8[]` and types of fixed strings straight from the cell;
 // - `T | null` and `a?: T` the same, with NULL as `null`, or as the field left out;
+// - `SqlValue` as what the cell holds;
 // - any other type through the JSON text of that cell alone (`jsonCell`).
+//
+// A tuple takes the columns by position, each element read as a field is; an array reads every
+// column as its element, and a record as its value when one cell holds that.
 
 import { Field, InstanceRequest, Model, Output, Type } from "velt/generate";
-import { isBytes, isCellValue, isFloat, isHidden, isScalar, key, member, wordsOf } from "./fields";
+import {
+  isBytes,
+  isCellValue,
+  isFloat,
+  isHidden,
+  isScalar,
+  isSqlValue,
+  key,
+  member,
+  wordsOf,
+} from "./fields";
 import { unreadable } from "./unreadable";
 
-/** How a field takes its column. */
+/** How a field, or an element of a tuple, an array or a record, takes its column. */
 class Target {
-  field: Field;
+  /** The field's name; "" for an element. */
+  name: string;
+  /** Its type as declared, and where (-1: nowhere). */
+  declared: i64;
+  at: i64;
   /** The type of a cell that isn't NULL. */
   type: Type;
   /** What NULL gives: `null`, `undefined`, or "" when the field takes none. */
@@ -22,17 +40,20 @@ class Target {
   /** Is it read before the object is built, since there is no empty value of its type to start with? */
   first: bool;
 
-  constructor(out: Output, model: Model, owner: Type, f: Field) {
-    const t = model.type(f.type);
-    this.field = f;
+  constructor(out: Output, model: Model, owner: Type, declared: i64, f: Field | null) {
+    const t = model.type(declared);
+    const optional = f != null && f.optional;
+    this.name = f == null ? "" : f.name;
+    this.declared = declared;
+    this.at = f == null ? -1 : f.at;
     this.type = t.kind == "option" ? model.type(t.args[0]) : t;
     if (t.kind == "option") {
       this.nothing = t.literal == "undefined" ? "undefined" : "null";
     } else {
-      this.nothing = f.optional ? "undefined" : "";
+      this.nothing = optional ? "undefined" : "";
     }
     // A class has all its fields from the start; an object's `a?: T` is a key it may lack.
-    this.absent = f.optional && owner.kind != "class";
+    this.absent = optional && owner.kind != "class";
     this.first =
       this.nothing.length == 0 &&
       !isScalar(this.type) &&
@@ -57,21 +78,55 @@ function byColumn(t: Type): bool {
   return true;
 }
 
+// How a row is read: its fields by name, a tuple's elements by position, every column into an array or
+// a record, or all of it through JSON text.
+const BY_NAME = "name";
+const BY_POSITION = "position";
+const INTO_ARRAY = "array";
+const INTO_RECORD = "record";
+const AS_JSON = "json";
+
+function shapeOf(out: Output, model: Model, t: Type): string {
+  if (byColumn(t)) {
+    return BY_NAME;
+  }
+  if (t.kind == "tuple") {
+    return BY_POSITION;
+  }
+  if (t.kind == "array" && t.literal != "rest") {
+    return INTO_ARRAY;
+  }
+  if (t.kind == "record" && model.type(t.args[0]).kind == "string") {
+    const value = model.type(t.args[1]);
+    const cell = value.kind == "option" ? model.type(value.args[0]) : value;
+    const whole = value.kind != "option" || value.literal == "null";
+    return whole && isOneCell(out, model, cell) ? INTO_RECORD : AS_JSON;
+  }
+  return AS_JSON;
+}
+
+/** Is `t` read straight from a cell, not through JSON text? */
+function isOneCell(out: Output, model: Model, t: Type): bool {
+  return (
+    isScalar(t) || isBytes(model, t) || isSqlValue(model, t) || wordsOf(out, model, t).length > 0
+  );
+}
+
 /** The generator of `rowsInto<T>(src: Compiled): T[]`. */
 export function rowsInto(req: InstanceRequest, out: Output): void {
   const reader = new Reader(req, out);
   if (reader.refuses()) {
     return;
   }
-  if (!byColumn(reader.row)) {
+  if (reader.shape == AS_JSON) {
     out.line(`return rowsAsJson<${reader.rowName}>(${reader.src});`);
     return;
   }
-  reader.columns();
+  reader.start();
   out.line(`const rows: ${reader.rowName}[] = [];`);
   out.line(`let row: i64 = 0;`);
   out.line(`while (${reader.src}.next()) {`);
-  reader.read("row");
+  reader.one("row");
   out.line(`rows.push(x);`);
   out.line(`row++;`);
   out.line(`}`);
@@ -84,23 +139,27 @@ export function rowInto(req: InstanceRequest, out: Output): void {
   if (reader.refuses()) {
     return;
   }
-  if (!byColumn(reader.row)) {
+  if (reader.shape == AS_JSON) {
     out.line(`return rowAsJson<${reader.rowName}>(${reader.src});`);
     return;
   }
-  reader.columns();
-  reader.read("-1");
+  reader.start();
+  reader.one("-1");
   out.line(`return x;`);
 }
 
 /** Writes the code that reads rows of one type by column. */
-class Reader {
+export class Reader {
   out: Output;
   model: Model;
   row: Type;
   rowName: string;
   src: string;
+  shape: string;
+  /** The fields, a tuple's elements, or the one element every column of an array or a record is. */
   targets: Target[] = [];
+  /** Are the columns a function's arguments? Those have no declared type, so no `bool` of its own. */
+  ofCall: bool = false;
 
   constructor(req: InstanceRequest, out: Output) {
     this.out = out;
@@ -108,34 +167,63 @@ class Reader {
     this.row = req.model.type(req.args[0]);
     this.rowName = out.typeName(req.args[0]);
     this.src = req.params[0];
-    for (const f of this.row.fields) {
-      this.targets.push(new Target(out, req.model, this.row, f));
+    this.shape = shapeOf(out, req.model, this.row);
+    if (this.shape == BY_NAME) {
+      for (const f of this.row.fields) {
+        this.targets.push(new Target(out, req.model, this.row, f.type, f));
+      }
+    } else if (this.shape == BY_POSITION) {
+      for (const a of this.row.args) {
+        this.targets.push(new Target(out, req.model, this.row, a, null));
+      }
+    } else if (this.shape != AS_JSON) {
+      const element = this.row.args[this.shape == INTO_RECORD ? 1 : 0];
+      this.targets.push(new Target(out, req.model, this.row, element, null));
     }
   }
 
   /** Reports what no row can be read into, at each call that asks for it: true when there is any. */
   refuses(): bool {
     const row = this.row;
-    if (!byColumn(row)) {
-      const what = unreadable(this.model, row.id);
+    if (this.shape != BY_NAME) {
+      // What a tuple with a rest would take, no column says.
+      const rest = row.kind == "array" && row.literal == "rest";
+      const what = rest ? `\`${row.display}\`` : unreadable(this.model, row.id);
       if (what.length > 0) {
         this.out.error(`a row cannot be read into ${what}`, -1);
       }
       return what.length > 0;
     }
     for (const t of this.targets) {
-      const direct =
-        isScalar(t.type) ||
-        isBytes(this.model, t.type) ||
-        wordsOf(this.out, this.model, t.type).length > 0;
+      const direct = isOneCell(this.out, this.model, t.type);
       const what = direct ? "" : unreadable(this.model, t.type.id);
       if (what.length > 0) {
-        const at: [i64, string][] = t.field.at >= 0 ? [[t.field.at, "this field"]] : [];
+        const at: [i64, string][] = t.at >= 0 ? [[t.at, "this field"]] : [];
         this.out.error(
-          `a row cannot be read into \`${row.display}\`: no column can fill its field "${t.field.name}" with ${what}`,
+          `a row cannot be read into \`${row.display}\`: no column can fill its field "${t.name}" with ${what}`,
           -1,
           at,
         );
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Reports a parameter that no argument of SQL can be. */
+  refusesParameters(): bool {
+    if (this.shape != BY_POSITION && this.shape != INTO_ARRAY) {
+      this.out.error(
+        "an SQL function has either named parameters or `...xs: T[]` alone, for any number",
+        -1,
+      );
+      return true;
+    }
+    for (const t of this.targets) {
+      const undefinedToo = t.nothing == "undefined";
+      if (undefinedToo || !isOneCell(this.out, this.model, t.type)) {
+        const what = this.model.type(t.declared).display;
+        this.out.error(`a parameter of an SQL function cannot be \`${what}\``, -1);
         return true;
       }
     }
@@ -148,8 +236,82 @@ class Reader {
     return this.targets.length <= 15;
   }
 
-  /** The code before the first row: each column's field. */
-  columns(): void {
+  /** The code before the first row. */
+  start(): void {
+    if (this.shape == BY_NAME) {
+      this.columns();
+    } else {
+      this.out.line(`const count = ${this.src}.columnCount();`);
+    }
+  }
+
+  /** The code that reads the current row into a new local `x`; `row` as for `read`. */
+  one(row: string): void {
+    if (this.shape == BY_NAME) {
+      this.read(row);
+    } else if (this.shape == BY_POSITION) {
+      this.tuple(row);
+    } else {
+      this.list(row);
+    }
+  }
+
+  // `one` for a tuple: its elements are the columns, in order and all of them.
+  private tuple(row: string): void {
+    const values = this.elements(row);
+    this.out.line(`const x: ${this.rowName} = [${values.join(", ")}];`);
+  }
+
+  /** The code that reads a tuple's elements into a new local each; their names. */
+  elements(row: string): string[] {
+    const n = this.targets.length as i64;
+    this.out.line(`if (count != ${n}) { throw wrongCount(${n}, count, ${row}); }`);
+    const values: string[] = [];
+    for (let i: i64 = 0; i < n; i++) {
+      const t = this.targets[i];
+      this.element(t, `v${i}`, `${i}`, row);
+      values.push(`v${i}`);
+    }
+    return values;
+  }
+
+  // `one` for an array or a record: each column is an element of the one type.
+  private list(row: string): void {
+    const out = this.out;
+    const record = this.shape == INTO_RECORD;
+    const t = this.targets[0];
+    // Filled as one that may change: the row's type may be a `readonly` array.
+    const element = out.typeName(t.declared);
+    out.line(
+      record ? `const xs: Record<string, ${element}> = {};` : `const xs: (${element})[] = [];`,
+    );
+    out.line(`for (let i: i64 = 0; i < count; i++) {`);
+    this.element(t, "v", "i", row);
+    out.line(record ? `xs[${this.src}.columnName(i)] = v;` : `xs.push(v);`);
+    out.line(`}`);
+    out.line(`const x: ${this.rowName} = xs;`);
+  }
+
+  // The code that reads column `column` as `t` into a new local `v`.
+  private element(t: Target, v: string, column: string, row: string): void {
+    const out = this.out;
+    const type = out.typeName(t.declared);
+    out.line(
+      t.first ? `let ${v}: (${type}) | null = null;` : `let ${v}: ${type} = ${this.empty(t)};`,
+    );
+    const name = `${this.src}.columnName(${column})`;
+    out.line(`{`);
+    out.line(`const c: i64 = ${column};`);
+    this.cell(t, v, name, row);
+    out.line(`}`);
+    if (t.first) {
+      const expected = out.literal(this.model.type(t.declared).display);
+      out.line(`if (${v} == null) { throw wrongCell(${name}, ${expected}, ${row}); }`);
+    }
+  }
+
+  // The code that matches each column to its field.
+  private columns(): void {
     const out = this.out;
     const src = this.src;
     out.line(`const count = ${src}.columnCount();`);
@@ -161,7 +323,7 @@ class Reader {
     out.line(`let f: i64 = -1;`);
     out.line(`switch (${src}.columnName(c)) {`);
     for (let i: i64 = 0; i < (this.targets.length as i64); i++) {
-      out.line(`case ${out.literal(this.targets[i].field.name)}: f = ${i}; break;`);
+      out.line(`case ${out.literal(this.targets[i].name)}: f = ${i}; break;`);
     }
     out.line(`}`);
     out.line(
@@ -178,7 +340,7 @@ class Reader {
    * read into its field, except for the types without an empty value, read before it is built, and
    * the fields that may be absent, set at the end when their cell gave a value.
    */
-  read(row: string): void {
+  private read(row: string): void {
     const out = this.out;
     const n = this.targets.length as i64;
     const firsts: i64[] = [];
@@ -187,11 +349,11 @@ class Reader {
       const t = this.targets[i];
       if (t.first) {
         firsts.push(i);
-        out.line(`let v${i}: ${out.typeName(t.field.type)} | null = null;`);
+        out.line(`let v${i}: ${out.typeName(t.declared)} | null = null;`);
       } else {
         rest.push(i);
         if (t.absent) {
-          out.line(`let v${i}: ${out.typeName(t.field.type)} | undefined = undefined;`);
+          out.line(`let v${i}: ${out.typeName(t.declared)} | undefined = undefined;`);
         } else if (t.nothing.length == 0) {
           out.line(`let seen${i} = false;`);
         }
@@ -201,7 +363,7 @@ class Reader {
     const props: string[] = [];
     for (let i: i64 = 0; i < n; i++) {
       const t = this.targets[i];
-      const name = t.field.name;
+      const name = t.name;
       if (t.first) {
         out.line(`if (v${i} == null) { throw missingColumn(${out.literal(name)}, ${row}); }`);
         props.push(`${key(out, name)}: v${i}`);
@@ -216,9 +378,9 @@ class Reader {
     for (const i of rest) {
       const t = this.targets[i];
       if (t.absent) {
-        out.line(`if (v${i} !== undefined) { ${member(out, "x", t.field.name)} = v${i}; }`);
+        out.line(`if (v${i} !== undefined) { ${member(out, "x", t.name)} = v${i}; }`);
       } else if (t.nothing.length == 0) {
-        const name = out.literal(t.field.name);
+        const name = out.literal(t.name);
         out.line(`if (!seen${i}) { throw missingColumn(${name}, ${row}); }`);
       }
     }
@@ -258,18 +420,20 @@ class Reader {
     for (const i of which) {
       out.line(`${first ? "" : "} else "}if (f == ${i}) {`);
       first = false;
-      this.cell(i, row);
+      const t = this.targets[i];
+      const into = t.first || t.absent ? `v${i}` : member(out, "x", t.name);
+      this.cell(t, into, out.literal(t.name), row);
+      if (!t.first && t.nothing.length == 0) {
+        out.line(`seen${i} = true;`);
+      }
     }
     out.line(`}`);
     out.line(`}`);
   }
 
-  // The code that reads column `c` into field `i`.
-  private cell(i: i64, row: string): void {
+  // The code that reads column `c` into `into` as `t`; `name` is the expression of the column's name.
+  private cell(t: Target, into: string, name: string, row: string): void {
     const out = this.out;
-    const t = this.targets[i];
-    const name = out.literal(t.field.name);
-    const into = t.first || t.absent ? `v${i}` : member(out, "x", t.field.name);
     out.line(`const k = ${this.src}.kind(c);`);
     if (t.nothing.length > 0) {
       out.line(`if (k == K_NULL) {`);
@@ -279,8 +443,6 @@ class Reader {
     this.value(t, into, name, row);
     if (t.nothing.length > 0) {
       out.line(`}`);
-    } else if (!t.first) {
-      out.line(`seen${i} = true;`);
     }
   }
 
@@ -310,7 +472,8 @@ class Reader {
       out.line(`if (!${range.length > 0 ? `(ok && ${range})` : "ok"}) { ${wrong(type.repr)} }`);
       out.line(`${into} = ${type.repr == "i64" ? "n" : `n as ${type.repr}`};`);
     } else if (type.kind == "boolean") {
-      out.line(`if (k != K_BOOL) { ${wrong("boolean")} }`);
+      const zeroOne = `(k == K_INTEGER && (${src}.int(c) == 0 || ${src}.int(c) == 1))`;
+      out.line(`if (!${this.ofCall ? zeroOne : "(k == K_BOOL)"}) { ${wrong("boolean")} }`);
       out.line(`${into} = ${src}.int(c) != 0;`);
     } else if (type.kind == "string") {
       out.line(`if (k != K_TEXT && k != K_JSON) { ${wrong("string")} }`);
@@ -318,6 +481,11 @@ class Reader {
     } else if (isBytes(this.model, type)) {
       out.line(`if (k != K_BLOB) { ${wrong("bytes")} }`);
       out.line(`${into} = ${src}.blob(c);`);
+    } else if (isSqlValue(this.model, type)) {
+      if (t.nothing.length == 0) {
+        out.line(`if (k == K_NULL) { ${wrong(type.display)} }`);
+      }
+      out.line(`${into} = ${src}.value(c, k);`);
     } else {
       this.other(t, into, name, row, wrong);
     }

@@ -1,7 +1,8 @@
 # Every pull request and every push to main: scripts/check.sh in debug (with the leak check) and with
-# --release. Linux has PostgreSQL and Redis and runs every test; Windows and macOS run sqlite in
-# full, and of postgres and redis the tests that need no server. Branch protection needs only the
-# job `ci`.
+# --release, for the packages whose files changed (scripts/changed-packages.sh), and for all of them
+# when the compiler or the checks did. Linux has PostgreSQL and Redis and runs every test; Windows and
+# macOS run sqlite in full, and of postgres and redis the tests that need no server. Branch protection
+# needs only the job `ci`.
 name: ci
 
 on:
@@ -22,15 +23,47 @@ env:
   # each OS. It is the oldest one the packages work with (README.md): change both together. Once
   # 0.7.0 is released, a release can take its place, except for the leak check, which needs a debug
   # build.
-  VELT_COMMIT: 15aca88c98c1971137c0e5a30040b9141f21b517
+  VELT_COMMIT: 5628510e387482ee5f40cd0fe062a58a46a47a6a
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      args: ${{ steps.changed.outputs.args }}
+      os: ${{ steps.changed.outputs.os }}
+      servers: ${{ steps.changed.outputs.servers }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: the packages that changed
+        id: changed
+        env:
+          # A pull request is checked out merged into its base, the merge's first parent.
+          BEFORE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          changed=$(scripts/changed-packages.sh "$BEFORE" HEAD)
+          packages=$(grep -vx format <<<"$changed" | xargs || true)
+          os='["ubuntu-latest", "windows-latest", "macos-latest"]'
+          args=$packages
+          if [ -z "$packages" ]; then
+            os='[]'
+            if [ -n "$changed" ]; then args=--format os='["ubuntu-latest"]'; fi
+          fi
+          servers=false
+          case " $packages " in *" postgres "* | *" redis "*) servers=true ;; esac
+          { echo "args=$args"; echo "os=$os"; echo "servers=$servers"; } | tee -a "$GITHUB_OUTPUT"
+          echo "Tested: ${args:-nothing, only texts changed}" >> "$GITHUB_STEP_SUMMARY"
+
   check:
     name: check (${{ matrix.os }})
+    needs: [changes]
+    if: needs.changes.outputs.os != '[]'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(needs.changes.outputs.os) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -95,13 +128,13 @@ jobs:
           echo "VELT_ZIG=$here/$zig" >> "$GITHUB_ENV"
 
       - name: PostgreSQL and Redis
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && needs.changes.outputs.servers == 'true'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q postgresql redis-server
           ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1 >> "$GITHUB_PATH"
       - name: the servers
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && needs.changes.outputs.servers == 'true'
         run: scripts/services.sh start
       - name: no servers
         if: runner.os != 'Linux'
@@ -110,26 +143,35 @@ jobs:
       - name: scripts/check.sh, debug builds
         env:
           VELT_DB_LEAKS: "1"
-        run: scripts/check.sh
+          ARGS: ${{ needs.changes.outputs.args }}
+        run: scripts/check.sh $ARGS
       - name: scripts/check.sh, release builds
-        if: ${{ !cancelled() && env.VELT != '' }}
-        run: scripts/check.sh --release
+        if: ${{ !cancelled() && env.VELT != '' && needs.changes.outputs.args != '--format' }}
+        env:
+          ARGS: ${{ needs.changes.outputs.args }}
+        run: scripts/check.sh --release $ARGS
       - name: the servers' logs
-        if: ${{ failure() && runner.os == 'Linux' }}
+        if: ${{ failure() && runner.os == 'Linux' && needs.changes.outputs.servers == 'true' }}
         run: tail -n 100 target/services/*.log
 
   # The one name branch protection requires. It reports whatever happens to the others: a job that
-  # is skipped because one it needs failed would count as passed.
+  # is skipped because one it needs failed would count as passed. `check` may be skipped only when
+  # nothing that is tested changed.
   ci:
     if: always()
-    needs: [check]
+    needs: [changes, check]
     runs-on: ubuntu-latest
     steps:
       - name: every job passed
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          CHANGES: ${{ needs.changes.result }}
+          OS: ${{ needs.changes.outputs.os }}
+          CHECK: ${{ needs.check.result }}
         run: |
-          echo "$RESULTS"
-          for result in $RESULTS; do
-            [ "$result" = success ] || exit 1
-          done
+          echo "changes: $CHANGES, check: $CHECK on $OS"
+          [ "$CHANGES" = success ] || exit 1
+          if [ "$OS" = '[]' ]; then
+            [ "$CHECK" = skipped ]
+          else
+            [ "$CHECK" = success ]
+          fi

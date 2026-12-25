@@ -5,10 +5,21 @@ import { PgStream } from "./transport";
 import { TcpStream } from "velt/net";
 import { AbortController, AbortSignal } from "velt/task";
 import { Channel, channel } from "velt/sync";
+import { CancelKey } from "./cancel_key";
 import { Builder, FAILED, NOT_PREPARED, SENT } from "./builder";
-import { closed, connectionClosed, Failure } from "./failure";
+import { closed, connectionClosed, Failure, failure } from "./failure";
 import { FailureLog } from "./failure_log";
-import { copyBytes, describeStatement, Out, parse, query, terminate } from "./frontend";
+import {
+  closePortal,
+  copyBytes,
+  describeStatement,
+  executePortal,
+  Out,
+  parse,
+  query,
+  sync,
+  terminate,
+} from "./frontend";
 import { Input } from "./input";
 import { PgType } from "./pg_type";
 import { PoolHandle } from "./pool_state";
@@ -26,6 +37,12 @@ struct Next {
   idle: bool;
   /** The connection ended with the line's end. */
   closes: bool;
+}
+
+/** What `startCancel` found: why it can't be, the key to do it with, or neither: nothing runs. */
+export struct CancelStart {
+  why: Failure | null;
+  key: CancelKey | null;
 }
 
 // How many channels a connection keeps for requests to wait on, instead of making one each.
@@ -60,6 +77,14 @@ export class Line {
   copyOpen: bool = false;
   /** The server's transaction status after the last reply. */
   status: u8 = 73;
+  /** What `cancel` needs (cancel.velt); null if the server sent no key. */
+  cancelKey: CancelKey | null = null;
+  // Requests to cancel under way: the server's signal may still come.
+  private cancels: i64 = 0;
+  /** When its pool replaces the connection (`performance.now()`); 0 for never. */
+  expiresAt: f64 = 0;
+  // Portals named so far.
+  private portals: i64 = 0;
   /** What failed on this client. */
   failures: FailureLog = new FailureLog();
   private stream: PgStream;
@@ -174,6 +199,55 @@ export class Line {
       return this.notSent(FAILED, why, false);
     }
     return this.built(this.builder.one<P>(sql, params, text, rows));
+  }
+
+  /** Sends `run` for the first `count` rows, whose portal `name` stays for `sendFetch`. */
+  sendPortal<P>(
+    generation: i64,
+    sql: string,
+    params: P,
+    text: string | null,
+    name: string,
+    count: i64,
+  ): Sent {
+    const why = this.unusable(generation);
+    if (why != null) {
+      return this.notSent(FAILED, why, false);
+    }
+    return this.built(this.builder.portal<P>(sql, params, text, name, count));
+  }
+
+  /** Asks for the next `count` rows of the portal `name`, whose rows follow `statement`. */
+  sendFetch(generation: i64, name: string, statement: shared<Prepared>, count: i64): Sent {
+    const why = this.unusable(generation);
+    if (why != null) {
+      return this.notSent(FAILED, why, false);
+    }
+    executePortal(this.builder.out, name, count);
+    sync(this.builder.out);
+    return this.enter(statement, false);
+  }
+
+  /** Closes the portal `name`. */
+  sendClosePortal(generation: i64, name: string): Sent {
+    const why = this.unusable(generation);
+    if (why != null) {
+      return this.notSent(FAILED, why, false);
+    }
+    closePortal(this.builder.out, name);
+    sync(this.builder.out);
+    return this.enter(this.none, false);
+  }
+
+  /** Whether a transaction is open, as far as the server has said. */
+  get inTransaction(): bool {
+    return this.depth > 0 || this.status != 73;
+  }
+
+  /** A name for a new portal. */
+  portalName(): string {
+    this.portals++;
+    return `velt_p${this.portals}`;
   }
 
   /** `run` of a statement without values. */
@@ -389,13 +463,36 @@ export class Line {
     }
   }
 
+  /** The client numbered `generation` wants what it runs stopped; `endCancel` follows a key. */
+  startCancel(generation: i64): CancelStart {
+    if (generation != this.generation) {
+      return { why: closed("client"), key: null };
+    }
+    if (this.head == this.slots.length) {
+      return { why: null, key: null };
+    }
+    const key = this.cancelKey;
+    if (key == null) {
+      const why = "the server gave no key for cancelling when this connection opened";
+      return { why: failure("ENOTSUP", why), key: null };
+    }
+    this.cancels++;
+    return { why: null, key: key };
+  }
+
+  /** The server has taken the request to cancel, or can't be reached. */
+  endCancel() {
+    this.cancels--;
+  }
+
   get isLost(): bool {
     return this.lostIt;
   }
 
   /**
    * It can go back in a pool: unbroken, idle outside a transaction, and nothing in flight. A request
-   * still in line may leave a transaction open, and a `COPY` still open never lets the next one go.
+   * still in line may leave a transaction open, a `COPY` still open never lets the next one go, and
+   * a request to cancel might stop the next user's statement. Nor can one whose time is up.
    */
   get reusable(): bool {
     return (
@@ -403,7 +500,9 @@ export class Line {
       this.depth == 0 &&
       this.status == 73 &&
       this.head == this.slots.length &&
-      !this.copyOpen
+      !this.copyOpen &&
+      this.cancels == 0 &&
+      (this.expiresAt == 0 || performance.now() < this.expiresAt)
     );
   }
 

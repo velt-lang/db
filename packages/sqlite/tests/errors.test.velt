@@ -76,7 +76,7 @@ export function test_constraints_and_parameters() {
     failure(() => {
       ins.run();
     }),
-    "SQLITE_RANGE | the statement has 1 parameter(s) but none were given (use runWith / getWith / allWith)",
+    "SQLITE_RANGE | the statement has 1 parameter(s) but none were given (use runWith / getWith / allWith / iterateWith)",
   );
   assertEq(
     failure(() => {

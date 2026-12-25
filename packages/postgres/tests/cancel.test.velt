@@ -1,0 +1,245 @@
+// `Client.cancel` and `statement_timeout`: against a fake server, what is sent and when the
+// connection may be used again; against a real one (VELT_TEST_PG_URL), what stops.
+import { Client, connect, createPool, PgError } from "../src/lib";
+import { connect as open, listen } from "velt/net";
+import { Channel, channel } from "velt/sync";
+import { be32, complete, fakeUrl, join, msg, ready, serve, serverError } from "./support/fake";
+import { pgUrl } from "./support/pg";
+
+// The process number and secret of the fake session.
+const KEY: u8[] = [0, 0, 4, 210, 1, 2, 3, 4];
+
+struct Fake {
+  url: string;
+  port: number;
+  // What came on the connection that cancels.
+  request: Channel<u8[]>;
+  // A token lets the server close that connection.
+  letGo: Channel<bool>;
+}
+
+// A server that lets one client in and answers its first statement with `answer` once a second
+// connection has sent something. `key` is the session's `BackendKeyData`, if it gives one.
+async function fake(answer: u8[], key: u8[] = msg("K", KEY)): Promise<Fake> {
+  const l = await listen("127.0.0.1:0");
+  const f: Fake = {
+    url: fakeUrl(l.port),
+    port: l.port,
+    request: channel<u8[]>(1),
+    letGo: channel<bool>(1),
+  };
+  spawn(async () => {
+    const s = await l.accept();
+    try {
+      await s.read();
+      const ok = be32(0);
+      await s.writeBytes(join([msg("R", ok), key, ready()]));
+      await s.read();
+      const c = await l.accept();
+      f.request.trySend(await c.read());
+      await s.writeBytes(answer);
+      await f.letGo.receive();
+      c.close();
+      while ((await s.read()).length > 0) {}
+    } catch (e) {
+      // A client that left.
+    }
+    s.close();
+    l.close();
+  });
+  return f;
+}
+
+async function codeOf<T>(p: Promise<T, PgError>): Promise<string> {
+  try {
+    await p;
+    return "no error";
+  } catch (e) {
+    return e.code;
+  }
+}
+
+const STOPPED = "57014";
+
+export async function test_the_request_carries_the_session_s_key() {
+  const f = await fake(join([serverError(STOPPED, "canceling statement"), ready()]));
+  f.letGo.trySend(true);
+  const db = await connect(f.url);
+  const running = spawn(codeOf(db.batch("SELECT pg_sleep(60)")));
+  await started(db);
+  await db.cancel();
+  // Its length, the code 80877102 and the key.
+  const want: u8[] = be32(16).concat(be32(80877102)).concat(KEY);
+  assertEq(await f.request.receive(), want);
+  assertEq(await running, STOPPED);
+  db.close();
+}
+
+// Lets a statement of another task go out first.
+async function started(db: Client) {
+  // timing: gives the spawned task time to send; the test is right but weaker if it hasn't
+  await sleep(100);
+}
+
+export async function test_nothing_to_stop_or_no_key() {
+  // One connection is all this server takes: a second would fail.
+  const db = await connect(fakeUrl(await serve([join([complete("SELECT 1"), ready()])])));
+  await db.cancel();
+  const running = spawn(codeOf(db.batch("SELECT 1; SELECT 2")));
+  await running;
+  await db.cancel();
+  db.close();
+  assertEq(await codeOf(db.cancel()), "ECLOSED");
+
+  const none: u8[] = [];
+  const f = await fake(join([complete("SELECT 1"), ready()]), none);
+  f.letGo.trySend(true);
+  const quiet = await connect(f.url);
+  const waiting = spawn(codeOf(quiet.batch("SELECT 1")));
+  await started(quiet);
+  assertEq(await codeOf(quiet.cancel()), "ENOTSUP");
+  // Lets the server answer.
+  const s = await open(`127.0.0.1:${f.port}`);
+  await s.write("now");
+  assertEq(await waiting, "no error");
+  s.close();
+  quiet.close();
+}
+
+// The statement ends by itself while the request is under way. The server's signal could still come,
+// so the pool must not give the connection to anyone else.
+export async function test_a_connection_being_cancelled_is_not_reused() {
+  for (const early of [true, false]) {
+    const f = await fake(join([complete("SELECT 1"), ready()]));
+    const pool = createPool({ url: f.url, max: 1 });
+    const db = await pool.connect();
+    const running = spawn(codeOf(db.batch("SELECT 1")));
+    await started(db);
+    const cancelling = spawn(codeOf(db.cancel()));
+    assertEq(await running, "no error");
+    if (early) {
+      db.close();
+      assertEq(pool.idleCount, 0);
+      f.letGo.trySend(true);
+      assertEq(await cancelling, "no error");
+    } else {
+      f.letGo.trySend(true);
+      assertEq(await cancelling, "no error");
+      db.close();
+      assertEq(pool.idleCount, 1);
+    }
+    pool.end();
+  }
+}
+
+export async function test_a_server_that_does_not_take_the_request() {
+  const f = await fake(join([complete("SELECT 1"), ready()]));
+  const db = await connect(`${f.url}&connect_timeout=1`);
+  const running = spawn(codeOf(db.batch("SELECT 1")));
+  await started(db);
+  assertEq(await codeOf(db.cancel()), "ETIMEDOUT");
+  assertEq(await running, "no error");
+  f.letGo.trySend(true);
+  db.close();
+}
+
+struct Num {
+  n: i64;
+}
+
+async function one(db: Client): Promise<i64> {
+  const r: Num | null = await db.selectOne("SELECT 1::int8 AS n");
+  return r?.n ?? 0;
+}
+
+// Until the server says that the session of `db` runs a statement with pg_sleep.
+async function sleeping(watch: Client, pid: i64) {
+  for (let i = 0; i < 500; i++) {
+    const r: Num | null = await watch.queryOne(
+      "SELECT count(*) AS n FROM pg_stat_activity WHERE pid = $1::int4 AND state = 'active' AND wait_event = 'PgSleep'",
+      [pid],
+    );
+    if ((r?.n ?? 0) == 1) {
+      return;
+    }
+    // timing: polls the server for the statement to have started
+    await sleep(20);
+  }
+  panic("the statement did not start");
+}
+
+async function pidOf(db: Client): Promise<i64> {
+  const r: Num | null = await db.selectOne("SELECT pg_backend_pid()::int8 AS n");
+  return r?.n ?? 0;
+}
+
+export async function test_a_running_statement_stops() {
+  const url = pgUrl();
+  if (url == null) {
+    return;
+  }
+  const db = await connect(url);
+  const watch = await connect(url);
+  const pid = await pidOf(db);
+  const start = performance.now();
+  const running = spawn(codeOf(db.run("SELECT pg_sleep(60)")));
+  await sleeping(watch, pid);
+  // Sent behind it: only the running one stops.
+  const next = spawn(one(db));
+  await db.cancel();
+  assertEq(await running, STOPPED);
+  assertEq(await next, 1);
+  assert(performance.now() - start < 30000, "it did not sleep on");
+  assertEq(await pidOf(db), pid);
+  // Nothing is running now, and nothing is stopped later.
+  await db.cancel();
+  assertEq(await one(db), 1);
+  watch.close();
+  db.close();
+}
+
+export async function test_cancel_in_a_transaction_and_in_a_pool() {
+  const url = pgUrl();
+  if (url == null) {
+    return;
+  }
+  const pool = createPool({ url: url, max: 2 });
+  const watch = await pool.connect();
+  const db = await pool.connect();
+  await db.batch("CREATE TEMP TABLE cancelled (id int)");
+  const pid = await pidOf(db);
+  const running = spawn(
+    codeOf(
+      db.transaction(async (tx) => {
+        await tx.run("INSERT INTO cancelled VALUES (1)");
+        await tx.run("SELECT pg_sleep(60)");
+        return 0;
+      }),
+    ),
+  );
+  await sleeping(watch, pid);
+  await db.cancel();
+  assertEq(await running, STOPPED);
+  const left: Num | null = await db.selectOne("SELECT count(*) AS n FROM cancelled");
+  assertEq(left?.n, 0);
+  db.close();
+  watch.close();
+  assertEq(pool.idleCount, 2);
+  pool.end();
+}
+
+export async function test_statement_timeout() {
+  const url = pgUrl();
+  if (url == null) {
+    return;
+  }
+  const pool = createPool({
+    url: `${url}${url.includes("?") ? "&" : "?"}statement_timeout=200`,
+    max: 1,
+  });
+  assertEq(await codeOf(pool.run("SELECT pg_sleep(60)")), STOPPED);
+  // The connection is free again.
+  assertEq(await pool.run("SELECT 1"), 1);
+  assertEq(pool.idleCount, 1);
+  pool.end();
+}

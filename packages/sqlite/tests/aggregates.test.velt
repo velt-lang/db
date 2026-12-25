@@ -1,0 +1,286 @@
+// Aggregate functions written in Velt: their groups, and what becomes of a group when its query
+// doesn't get to the end.
+import { Database, open, SqliteError, SqlValue } from "../src/lib";
+
+class List {
+  xs: i64[] = [];
+}
+
+// Says when the state it belongs to is gone.
+class Watched {
+  gone: shared<Atomic<i64>>;
+  sum: i64 = 0;
+
+  constructor(gone: shared<Atomic<i64>>) {
+    this.gone = gone;
+  }
+
+  [Symbol.dispose]() {
+    this.gone.add(1, "acqrel");
+  }
+}
+
+function failure(body: () => void throws Error): string {
+  try {
+    body();
+  } catch (e) {
+    return `${e instanceof SqliteError ? e.code : "?"}: ${e.message}`;
+  }
+  return "no error";
+}
+
+function rows(db: Database, sql: string): string {
+  return JSON.stringify(db.prepare(sql).all<SqlValue[]>());
+}
+
+function setup(): Database {
+  const db = open(":memory:");
+  db.exec(`
+    CREATE TABLE t (kind TEXT, n INTEGER);
+    INSERT INTO t VALUES ('a', 1), ('b', 10), ('a', 2), ('b', 20), ('c', 5);
+  `);
+  db.aggregate("product", {
+    start: () => 1 as i64,
+    step: (p: i64, n: i64) => p * n,
+    result: (p: i64) => p,
+  });
+  db.aggregate("listed", {
+    start: () => new List(),
+    step: (l: List, n: i64) => {
+      l.xs.push(n);
+      return l;
+    },
+    result: (l: List) => l.xs.join(),
+  });
+  return db;
+}
+
+export function test_groups() {
+  const db = setup();
+  assertEq(
+    rows(db, "SELECT kind, product(n), listed(n) FROM t GROUP BY kind ORDER BY kind"),
+    '[["a",2,"1,2"],["b",200,"10,20"],["c",5,"5"]]',
+  );
+  // One function in several places at a time, and in a query inside another's.
+  assertEq(
+    rows(db, "SELECT listed(n), listed(-n), listed(DISTINCT kind = 'a') FROM t"),
+    '[["1,10,2,20,5","-1,-10,-2,-20,-5","1,0"]]',
+  );
+  assertEq(
+    rows(db, "SELECT product((SELECT product(n) FROM t AS u WHERE u.kind = t.kind)) FROM t"),
+    `[[${2 * 200 * 2 * 200 * 5}]]`,
+  );
+  db.close();
+}
+
+export function test_a_group_without_rows() {
+  const db = setup();
+  assertEq(rows(db, "SELECT product(n), listed(n) FROM t WHERE 0"), '[[1,""]]');
+  assertEq(rows(db, "SELECT product(n) FROM t WHERE 0 GROUP BY kind"), "[]");
+  db.close();
+}
+
+export function test_an_aggregate_of_several_arguments() {
+  const db = setup();
+  db.aggregate("weighted", {
+    start: (): f64[] => [0, 0],
+    step: (s: f64[], value: f64, weight: f64 | null) => [
+      s[0] + value * (weight ?? 1),
+      s[1] + (weight ?? 1),
+    ],
+    result: (s: f64[]) => s[1] == 0 ? null : s[0] / s[1],
+  });
+  db.aggregate("rows_seen", {
+    start: () => 0 as i64,
+    step: (n: i64) => n + 1,
+    result: (n: i64) => n,
+  });
+  assertEq(
+    rows(db, "SELECT weighted(n, NULL), weighted(n, 0), rows_seen() FROM t"),
+    "[[7.6,null,5]]",
+  );
+  db.close();
+}
+
+// The state isn't copied at each step: a hundred thousand values take no time to speak of.
+export function test_a_long_group() {
+  const db = setup();
+  const sql = `
+    WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000)
+    SELECT length(listed(x)) FROM c`;
+  const start = performance.now();
+  assertEq(rows(db, sql), "[[588894]]");
+  assert(performance.now() - start < 20000);
+  db.close();
+}
+
+class Counts {
+  gone: shared<Atomic<i64>> = shared(new Atomic<i64>(0));
+  started: shared<Atomic<i64>> = shared(new Atomic<i64>(0));
+  results: shared<Atomic<i64>> = shared(new Atomic<i64>(0));
+}
+
+// `watched(n)`: a sum whose step throws for a 3, and with counts of what is called.
+function watch(db: Database, counts: Counts) {
+  const gone = counts.gone;
+  const started = counts.started;
+  const results = counts.results;
+  db.aggregate("watched", {
+    start: () => {
+      started.add(1, "acqrel");
+      return new Watched(gone);
+    },
+    step: (w: Watched, n: i64) => {
+      if (n == 3) {
+        throw new SqliteError("MY_CODE", "three");
+      }
+      w.sum += n;
+      return w;
+    },
+    result: (w: Watched) => {
+      results.add(1, "acqrel");
+      return w.sum;
+    },
+  });
+}
+
+function counted(c: Counts): string {
+  return `${c.started.load("acquire")} ${c.gone.load("acquire")} ${c.results.load("acquire")}`;
+}
+
+export function test_a_step_that_throws() {
+  const db = open(":memory:");
+  const c = new Counts();
+  watch(db, c);
+  assertEq(rows(db, "SELECT watched(value) FROM json_each('[1,2]')"), "[[3]]");
+  assertEq(counted(c), "1 1 1");
+  assertEq(
+    failure(() => {
+      rows(db, "SELECT watched(value) FROM json_each('[1,3,2]')");
+    }),
+    "MY_CODE: three",
+  );
+  // The state is gone, and nobody was asked for the result.
+  assertEq(counted(c), "2 2 1");
+  // Another in the same row has its state freed too.
+  failure(() => {
+    rows(db, "SELECT watched(value + 10), watched(value) FROM json_each('[1,3,2]')");
+  });
+  assertEq(c.started.load("acquire"), c.gone.load("acquire"));
+  assertEq(rows(db, "SELECT watched(value) FROM json_each('[4]')"), "[[4]]");
+  db.close();
+}
+
+export function test_start_and_result_that_throw() {
+  const db = open(":memory:");
+  const c = new Counts();
+  const gone = c.gone;
+  db.aggregate("bad_start", {
+    start: (): i64 => {
+      throw new SqliteError("MY_CODE", "start");
+    },
+    step: (s: i64, n: i64) => s,
+    result: (s: i64) => s,
+  });
+  db.aggregate("bad_result", {
+    start: () => new Watched(gone),
+    step: (w: Watched, n: i64) => w,
+    result: (w: Watched): i64 => {
+      throw new SqliteError("MY_CODE", "result");
+    },
+  });
+  for (const list of ["[]", "[1,2]"]) {
+    assertEq(
+      failure(() => {
+        rows(db, `SELECT bad_start(value) FROM json_each('${list}')`);
+      }),
+      "MY_CODE: start",
+    );
+    assertEq(
+      failure(() => {
+        rows(db, `SELECT bad_result(value) FROM json_each('${list}')`);
+      }),
+      "MY_CODE: result",
+    );
+  }
+  assertEq(gone.load("acquire"), 2);
+  db.close();
+}
+
+export function test_arguments_that_do_not_fit() {
+  const db = open(":memory:");
+  const c = new Counts();
+  watch(db, c);
+  assertEq(
+    failure(() => {
+      rows(db, "SELECT watched(value) FROM json_each('[1,\"x\"]')");
+    }),
+    "SQLITE_MISMATCH: argument 1 of watched(): expected i64",
+  );
+  assertEq(counted(c), "1 1 0");
+  db.close();
+}
+
+export function test_a_query_that_is_given_up() {
+  const db = open(":memory:");
+  const c = new Counts();
+  watch(db, c);
+  const same = db;
+  db.function("stop_at", (n: i64, at: i64) => {
+    if (n == at) {
+      same.interrupt();
+    }
+    return n;
+  });
+  assert(
+    failure(() => {
+      rows(db, "SELECT watched(stop_at(value, 2)) FROM json_each('[1,2,4]')");
+    }).startsWith("SQLITE_INTERRUPT"),
+  );
+  assertEq(c.started.load("acquire"), 1);
+  assertEq(c.gone.load("acquire"), 1);
+  // Left after the first group, with the second under way or not begun.
+  const sql = "SELECT watched(value) FROM json_each('[1,2,1,2]') GROUP BY value";
+  for (const row of db.prepare(sql).iterate<[i64]>()) {
+    assertEq(row[0], 2);
+    break;
+  }
+  assertEq(c.started.load("acquire"), c.gone.load("acquire"));
+  // And with the connection closed before the iterator.
+  const open_one = db.prepare(sql).iterate<[i64]>();
+  assertEq(open_one.next().value?.[0], 2);
+  db.close();
+  open_one.close();
+  assertEq(c.started.load("acquire"), c.gone.load("acquire"));
+}
+
+export function test_no_sliding_windows() {
+  const db = setup();
+  assert(
+    failure(() => {
+      rows(db, "SELECT product(n) OVER (ORDER BY n) FROM t");
+    }).startsWith("SQLITE_ERROR: product() may not be used as a window function"),
+  );
+  db.close();
+}
+
+async function grouped(db: Database): Promise<i64> {
+  let good: i64 = 0;
+  for (let i = 0; i < 30; i++) {
+    const r = rows(db, "SELECT listed(n), product(n) FROM t GROUP BY kind ORDER BY kind");
+    if (r == '[["1,2",2],["10,20",200],["5",5]]') {
+      good++;
+    }
+  }
+  return good;
+}
+
+export async function test_aggregates_from_many_tasks() {
+  const db = setup();
+  const tasks: Promise<i64>[] = [];
+  for (let t = 0; t < 16; t++) {
+    tasks.push(spawn(grouped(db)));
+  }
+  assertEq((await Promise.all(tasks)).reduce((a, b) => a + b, 0), 480);
+  db.close();
+}

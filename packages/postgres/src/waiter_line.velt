@@ -50,6 +50,11 @@ export class WaiterLine<C> {
     return this.first < (this.waiters.length as usize);
   }
 
+  /** How long the line is, waiters served ahead of their turn included. */
+  get length(): i64 {
+    return (this.waiters.length as i64) - (this.first as i64);
+  }
+
   /** A task on worker `worker` waits on `ch`. */
   add(ch: C, worker: i64) {
     const place = this.base + (this.waiters.length as i64);
@@ -143,13 +148,13 @@ export class WaiterLine<C> {
     return place - front - this.served < LOOK_AHEAD;
   }
 
-  /** Empties the line: what the waiters not served yet wait on. */
-  takeAll(): C[] {
-    const out: C[] = [];
+  /** Empties the line: the waiters not served yet, in order. */
+  takeAll(): Waiter<C>[] {
+    const out: Waiter<C>[] = [];
     for (let k = this.first; k < (this.waiters.length as usize); k++) {
       const w = this.waiters[k];
       if (w.worker != SERVED) {
-        out.push(w.ch);
+        out.push(w);
       }
     }
     this.waiters = [];

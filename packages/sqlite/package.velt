@@ -56,7 +56,8 @@ export const pkg: Package = {
     ],
     // Made by .github/workflows/release-sqlite.yml, whose tag is the part after `download/`.
     prebuilt: {
-      url: "https://github.com/velt-lang/db/releases/download/sqlite-v{version}/sqlite-{triple}.bundle",
+      url:
+        "https://github.com/velt-lang/db/releases/download/sqlite-v{version}/sqlite-{triple}.bundle",
     },
   },
 };

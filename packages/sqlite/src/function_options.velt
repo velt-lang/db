@@ -1,0 +1,16 @@
+// `FunctionOptions`: options of `Database.function` and `Database.aggregate`.
+
+/** What SQLite may assume of an SQL function, and where it may be used. */
+export struct FunctionOptions {
+  /**
+   * The function gives the same result for the same arguments, always. SQLite then may call it once
+   * for many rows, or while it prepares a statement, and allows it in indexes and in generated
+   * columns. Nothing checks that it is so.
+   */
+  deterministic?: bool;
+  /**
+   * Only SQL of the program may call the function, not a view, a trigger, a default or an index of
+   * the database file. For functions with effects, and files that somebody else made.
+   */
+  directOnly?: bool;
+}

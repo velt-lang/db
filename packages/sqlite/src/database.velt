@@ -4,6 +4,8 @@
 // `close()`; then every copy throws "SQLITE_MISUSE" (closing again does nothing). Closing the
 // database while statements exist is safe: they then throw "SQLITE_MISUSE".
 
+import { backup as backupOf } from "./backup";
+import { BackupOptions } from "./backup_options";
 import {
   close as closeState,
   exec as execOn,
@@ -14,9 +16,16 @@ import {
   State,
 } from "./connection";
 import { SqliteError } from "./errors";
+import { Aggregate } from "./aggregate";
+import { defineAggregate, defineFunction } from "./functions/define";
+import { FunctionOptions } from "./function_options";
 import { Statement } from "./statement";
-import { Transaction } from "./transaction";
+import { SAVEPOINT, Transaction } from "./transaction";
+import { DeserializeOptions } from "./deserialize_options";
+import { deserialize as deserializeState, serialize as serializeOf } from "./serialize";
 import { OpenOptions } from "./open_options";
+import { PrepareOptions } from "./prepare_options";
+import { limitOf } from "./time_limit";
 
 /** An open connection (see the header for handle rules). */
 export struct Database {
@@ -31,10 +40,25 @@ export struct Database {
       opts.readonly ?? false,
       !(opts.fileMustExist ?? false),
       opts.timeout ?? 5000,
+      limitOf(opts.statementTimeout),
     );
     const db: Database = { handle: shared(state) };
     if (opts.wal ?? false) {
       db.pragma("journal_mode = WAL");
+    }
+    return db;
+  }
+
+  /** Makes an in-memory database of `bytes`: what `deserialize(bytes, opts)` does. */
+  static deserialize(bytes: readonly u8[], opts: DeserializeOptions = {}): Database {
+    const limit = limitOf(opts.statementTimeout);
+    const db: Database = { handle: shared(deserializeState(bytes, opts.readonly ?? false, limit)) };
+    // SQLite only looks at the bytes when it reads the first page.
+    try {
+      db.pragma("schema_version");
+    } catch (e) {
+      db.close();
+      throw e;
     }
     return db;
   }
@@ -48,13 +72,15 @@ export struct Database {
   }
 
   /** Compiles one statement (throws for bad SQL). */
-  prepare(sql: string): Statement {
+  prepare(sql: string, opts: PrepareOptions = {}): Statement {
     const text = sql.trim();
     const r = prepareOn(this.handle, text);
     if (r instanceof SqliteError) {
       throw r;
     }
-    return new Statement(this.handle, text, r);
+    const own = opts.statementTimeout;
+    const limit = own == null ? this.handle.timeLimit : limitOf(own);
+    return new Statement(this.handle, text, r, limit);
   }
 
   /**
@@ -83,28 +109,122 @@ export struct Database {
   }
 
   /**
-   * Runs `fn` in a transaction and commits it. If `fn` throws, or any operation on this
-   * connection failed meanwhile (even one `fn` caught), everything `fn` did is rolled back and
-   * the error is thrown here: the transaction is all-or-nothing. Nested calls use a savepoint:
-   * a failed inner transaction undoes only its own work, and the outer one continues if `fn`
-   * catches its error. Use `begin()` to decide about commit or rollback yourself.
+   * Runs `fn` in a transaction and commits it. If `fn` throws, or any operation on this connection
+   * failed meanwhile (even one `fn` caught), everything `fn` did is rolled back and the error is
+   * thrown here: the transaction is all-or-nothing. Nested calls use a savepoint: a failed inner
+   * transaction undoes only its own work, and the outer one continues if `fn` catches its error.
+   * Only a failure that makes SQLite undo everything (a write stopped by `interrupt` or a time
+   * limit, a full disk) fails the outer ones too. Use `begin()` to decide about commit or rollback
+   * yourself.
    */
   transaction<T, E>(fn: () => T throws E): T throws SqliteError | E {
+    const s = this.handle;
     const tx = this.begin();
-    const failures = this.handle.errorCount;
+    const failures = s.errorCount;
+    let inside = true;
+    let outermost = false;
+    s.enterTransaction();
     try {
       const result = fn();
-      if (this.handle.errorCount != failures) {
-        throw this.handle.last();
+      if (s.errorCount != failures) {
+        throw s.transactionLost ? s.lossOf() : s.last();
       }
+      inside = false;
+      outermost = s.leaveTransaction();
       tx.commit();
       return result;
     } catch (e) {
-      if (this.inTransaction) {
-        tx.rollback();
+      if (inside) {
+        outermost = s.leaveTransaction();
       }
-      this.handle.setErrorCount(failures);
+      // A nested one undoes its own work. If it can't, or SQLite undid everything already, all of
+      // it goes: the callbacks around this one fail as well, so the count of failures stays as it
+      // is for them, and the outermost one rolls back.
+      const onlyThis = !s.transactionLost && tx.nested && s.rollBackTo(SAVEPOINT);
+      if (!onlyThis) {
+        if (!outermost) {
+          throw e;
+        }
+        s.rollBack();
+      }
+      s.setErrorCount(failures);
       throw e;
+    }
+  }
+
+  /**
+   * Copies the whole database to the file `path`, as it is when the copying ends; what was in the
+   * file is replaced. The database stays usable meanwhile: other tasks get their turn on this
+   * connection after every `opts.pages` pages. While one of them has a transaction open that has
+   * written, the backup waits, as it does for another connection's lock: after the database's
+   * `timeout` it throws "SQLITE_BUSY". So don't call it in a transaction that has written. After an
+   * error the file is as it was before.
+   */
+  backup(path: string, opts: BackupOptions = {}) {
+    const e = backupOf(this.handle, path, opts);
+    if (e != null) {
+      throw e;
+    }
+  }
+
+  /**
+   * Makes `fn` a function SQL can call on this connection, in the place of one of the same name and
+   * number of arguments: `db.function("half", (x: f64) => x / 2)`. The types of its parameters say
+   * what SQL may pass: numbers, `bool` for 0 and 1, `string`, a string enum or literals, `u8[]`,
+   * `SqlValue`, and `T | null` for one that may be NULL; `(...xs: f64[])` takes any number of them.
+   * Its result may be the same, or nothing, which is NULL.
+   *
+   * `fn` runs in the middle of a statement: an error it throws ends that, and is thrown there. It
+   * can't use this connection ("SQLITE_MISUSE").
+   */
+  function<P extends any[], R>(
+    name: string,
+    fn: (...args: P) => R throws Error,
+    opts: FunctionOptions = {},
+  ) {
+    const e = defineFunction<P, R>(this.handle, name, fn, opts);
+    if (e != null) {
+      throw e;
+    }
+  }
+
+  /**
+   * Makes a function of SQL that is called for the rows of a group, as `sum` is; the types are those
+   * of `function`. It can't be used on a sliding window (`OVER (... ROWS ...)`).
+   */
+  aggregate<S, P extends any[], R>(
+    name: string,
+    of: Aggregate<S, P, R>,
+    opts: FunctionOptions = {},
+  ) {
+    const e = defineAggregate<S, P, R>(this.handle, name, of, opts);
+    if (e != null) {
+      throw e;
+    }
+  }
+
+  /**
+   * The whole database as the bytes of a file, which `deserialize` makes a database again; written to
+   * a file they are one that `open` takes. What an open transaction of this connection has written is
+   * in it.
+   */
+  serialize(): u8[] {
+    const bytes = serializeOf(this.handle);
+    if (bytes instanceof SqliteError) {
+      throw bytes;
+    }
+    return bytes;
+  }
+
+  /**
+   * Stops what another task runs on this connection: that call throws "SQLITE_INTERRUPT". Without
+   * anything running it does nothing. An iterator that is open counts as running, so its next row
+   * throws, and so does any other call until it has ended. A write that is stopped inside a
+   * transaction rolls the whole transaction back.
+   */
+  interrupt() {
+    if (!this.handle.interrupt()) {
+      throw this.handle.closedError();
     }
   }
 
@@ -125,4 +245,14 @@ export function open(path: string, opts: OpenOptions = {}): Database {
   return Database.open(path, opts);
 }
 
+/**
+ * A new in-memory database with the content of `bytes`, those of a database file or of
+ * `Database.serialize`; they are copied. Bytes that are no database throw "SQLITE_NOTADB".
+ */
+export function deserialize(bytes: readonly u8[], opts: DeserializeOptions = {}): Database {
+  return Database.deserialize(bytes, opts);
+}
+
+export { BackupOptions } from "./backup_options";
 export { OpenOptions } from "./open_options";
+export { PrepareOptions } from "./prepare_options";

@@ -1,17 +1,67 @@
 // redis (internal): `RedisMessage`, a message a subscriber received.
 
+import { asBytes, asText, Text } from "./text";
+
 /** A published message. */
 export class RedisMessage {
-  /** The channel it was published to. */
-  channel: string;
-  /** The payload. */
-  message: string;
+  #channel: Text;
+  #message: Text;
   /** The pattern that matched, for `psubscribe` subscribers; null for channel subscriptions. */
   pattern: string | null;
+  /**
+   * Whether the subscriber lost its connection before this message, the first one since: messages
+   * published in between may be missing.
+   */
+  afterGap: bool;
 
-  constructor(channel: string, message: string, pattern: string | null) {
-    this.channel = channel;
-    this.message = message;
+  /** `rawChannel` and `rawMessage` are the bytes of a name or payload that is not UTF-8. */
+  constructor(
+    channel: string,
+    message: string,
+    pattern: string | null,
+    rawChannel: u8[] | null = null,
+    rawMessage: u8[] | null = null,
+    afterGap: bool = false,
+  ) {
+    this.#channel = { text: channel, raw: rawChannel };
+    this.#message = { text: message, raw: rawMessage };
     this.pattern = pattern;
+    this.afterGap = afterGap;
+  }
+
+  /**
+   * The channel it was published to. One whose name is not UTF-8 text, which only a pattern can
+   * match, throws `RedisError` ("ENOTUTF8"): read it with `channelBytes()`.
+   */
+  get channel(): string {
+    return asText(this.#channel, "channelBytes()");
+  }
+
+  /**
+   * The payload. One that is not UTF-8 text throws `RedisError` ("ENOTUTF8"): read it with
+   * `messageBytes()`.
+   */
+  get message(): string {
+    return asText(this.#message, "messageBytes()");
+  }
+
+  /** The message as JSON: `channel` and `message` (which must be text), `pattern` and `afterGap`. */
+  toJSON(): { channel: string; message: string; pattern: string | null; afterGap: bool } {
+    return {
+      channel: this.channel,
+      message: this.message,
+      pattern: this.pattern,
+      afterGap: this.afterGap,
+    };
+  }
+
+  /** The bytes of the channel's name. */
+  channelBytes(): u8[] {
+    return asBytes(this.#channel);
+  }
+
+  /** The bytes of the payload. */
+  messageBytes(): u8[] {
+    return asBytes(this.#message);
   }
 }

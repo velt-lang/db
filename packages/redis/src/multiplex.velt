@@ -21,12 +21,22 @@
 import { TcpStream } from "velt/net";
 import { IoError } from "velt/io";
 import { Channel } from "velt/sync";
+import { AbortController } from "velt/task";
 import { open, reconnect } from "./connection";
 import { Endpoint } from "./endpoint";
 import { closedHandle, errorOf, RedisError } from "./errors";
 import { closedFailure, Failure, ioFailure } from "./failure";
-import { CLOSED, Client, Line, MAX_QUEUED, WAITS_AND_RECONNECTS, WAITS_AND_RELEASES } from "./line";
+import {
+  CLOSED,
+  Client,
+  Line,
+  MAX_QUEUED,
+  Submitted,
+  WAITS_AND_RECONNECTS,
+  WAITS_AND_RELEASES,
+} from "./line";
 import { Outcome } from "./outcome";
+import { Payload } from "./payload";
 import { RawReply } from "./raw_reply";
 import { Reader } from "./reader";
 import { emptyReply } from "./resp";
@@ -47,12 +57,17 @@ export async function openClient(ep: Endpoint): Promise<Client> throws RedisErro
   return client;
 }
 
-/** Sends `payload` and waits for its reply; a failure throws, `EBADF` for a closed client. */
+/**
+ * Sends `payload` and waits for its reply; a failure throws, `EBADF` for a closed client. `within`
+ * is how long that may take, in milliseconds (0: as long as it does); if left out, the client's
+ * `commandTimeout`.
+ */
 export async function send(
   client: Client,
-  payload: string,
+  payload: Payload,
   want: i64,
   kind: u8,
+  within: i64 = -1,
 ): Promise<RawReply> throws RedisError {
   const submitted = client.with((l) => l.submit(payload, want, kind));
   const r = submitted.status;
@@ -66,14 +81,18 @@ export async function send(
   } else if (r == WAITS_AND_RELEASES) {
     // A task of its own: this one may be cancelled, and others wait for the write too.
     spawn(releasing(client));
-  } else if (submitted.crowded != null) {
-    // A failure is the reader's to report.
-    try {
-      await submitted.crowded.drained(MAX_QUEUED as number);
-    } catch (e) {}
   }
-  const o = await done.receive();
-  client.with((l) => l.giveBack(done));
+  const limit = within < 0 ? submitted.limit : within;
+  let o: Outcome | null;
+  if (limit == 0) {
+    if (submitted.crowded != null) {
+      await room(submitted.crowded);
+    }
+    o = await done.receive();
+    client.with((l) => l.giveBack(done));
+  } else {
+    o = await outcomeWithin(client, submitted, limit);
+  }
   if (o == null) {
     throw errorOf(closedFailure());
   }
@@ -84,11 +103,67 @@ export async function send(
   return o.reply;
 }
 
+// The outcome of a request, or `ETIMEDOUT` after `ms`. The channel is closed then, not given back: a reply that
+// comes later finds it closed and is thrown away, and a request that was not sent yet never is.
+async function outcomeWithin(
+  client: Client,
+  submitted: Submitted,
+  ms: i64,
+): Promise<Outcome | null> {
+  const { done, crowded, reads } = submitted;
+  const over = new AbortController();
+  spawn(expire(done, ms, over));
+  if (crowded != null) {
+    await Promise.race([room(crowded), over.signal.whenAborted()]);
+  }
+  const o = await done.receive();
+  over.abort();
+  done.close();
+  // (A connect that timed out says the same: then there is no connection to give up.)
+  if (o?.failure?.code == "ETIMEDOUT") {
+    client.with((l) => l.timedOut(reads))?.abort();
+  }
+  return o;
+}
+
+// Fails `done` after `ms`, unless `over` is aborted before.
+async function expire(done: Channel<Outcome>, ms: i64, over: AbortController) {
+  // timing: the limit the caller asked for
+  await Promise.race([sleep(ms), over.signal.whenAborted()]);
+  if (!over.signal.aborted) {
+    const message = `the Redis command took longer than ${ms} ms`;
+    failTo(done, { code: "ETIMEDOUT", message: message, server: false });
+    over.abort();
+  }
+}
+
+// Waits until the peer has read enough of what is queued.
+async function room(s: TcpStream) {
+  try {
+    await s.drained(MAX_QUEUED as number);
+  } catch (e) {
+    // The reader reports it.
+  }
+}
+
 /** `client.close()`: closing twice does nothing. */
 export function closeClient(client: Client) {
   const s = client.with((l) => l.close());
   if (s != null) {
     s.abort();
+  }
+  // What waits on the server may do so for ever: it doesn't get to finish.
+  for (const c of client.with((l) => l.letGo())) {
+    abortClient(c);
+  }
+}
+
+/** Closes `client` at once: the commands in flight fail. */
+export function abortClient(client: Client) {
+  const { stream, waiting } = client.with((l) => l.abandon());
+  stream?.abort();
+  for (const w of waiting) {
+    failTo(w.done, closedFailure());
   }
 }
 

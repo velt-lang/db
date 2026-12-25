@@ -8,6 +8,12 @@ export struct OpenOptions {
   fileMustExist?: bool;
   /** Milliseconds to wait for another connection's lock before "SQLITE_BUSY" (default 5000). */
   timeout?: i64;
+  /**
+   * Milliseconds one call may take: `exec`, `pragma`, a statement's `run`, `get` or `all`, or one
+   * row of `iterate`; then it throws "SQLITE_INTERRUPT" (default: no limit). Waiting for another
+   * connection's lock is `timeout`'s and is not cut short.
+   */
+  statementTimeout?: number;
   /** Switch to write-ahead logging (`PRAGMA journal_mode = WAL`; default false). */
   wal?: bool;
 }

@@ -14,8 +14,21 @@
 // `BOOLEAN` goes into `bool`, any other 0/1 value (an expression) needs an integer field. It has no
 // JSON either: a column declared `JSON` goes into an object or array field, parsed.
 
-export { Database, open, OpenOptions } from "./database";
+export { Aggregate } from "./aggregate";
+export { Column } from "./column";
+export { DeserializeOptions } from "./deserialize_options";
+export {
+  BackupOptions,
+  Database,
+  deserialize,
+  open,
+  OpenOptions,
+  PrepareOptions,
+} from "./database";
 export { SqliteError } from "./errors";
+export { FunctionOptions } from "./function_options";
+export { RowIterator } from "./row_iterator";
 export { RunResult } from "./run_result";
+export { SqlValue } from "./rows/sql_value";
 export { Statement } from "./statement";
 export { Transaction } from "./transaction";

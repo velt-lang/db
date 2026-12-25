@@ -1,138 +1,247 @@
 // redis (internal): `RedisSubscriber`, a connection in subscribed mode, and `subscribe` /
 // `psubscribe`, which open one.
 //
-// A subscriber owns its own connection in subscribed mode. A reader task parses what the server
-// pushes: `message` / `pmessage` go to a queue that `next()` drains, or `for await (const m of sub)`
-// (nothing stores callbacks); (un)subscribe confirmations go to a queue that `subscribe()` and
-// `unsubscribe()` wait on, so those return once the server has applied them (a message published
-// afterwards is guaranteed to arrive). `close()` (from any task) makes pending and later `next()`
-// calls return null, which ends a `for await` loop.
+// A subscriber owns its own connection in subscribed mode. One task (`run`) parses what the server
+// pushes: `message` / `pmessage` go to the `next()` that waits longest, or are kept for a later one
+// or for `for await (const m of sub)` (nothing stores callbacks); (un)subscribe confirmations
+// complete the calls of `subscribe()` and `unsubscribe()` in order (subscription.velt), so those
+// return once the server has applied them (a message published afterwards is guaranteed to arrive).
+// `close()` (from any task) makes pending and later `next()` calls return null, which ends a
+// `for await` loop.
+//
+// When the connection ends, the same task opens another as `Backoff` says and subscribes to every
+// name again. Redis keeps nothing for a subscriber that is away, so the next message says that some
+// may be missing (`afterGap`). When it gives up, `next()` throws why, and the one after that starts
+// over.
 
 import { TcpStream } from "velt/net";
 import { IoError } from "velt/io";
-import { Channel, channel } from "velt/sync";
+import { channel } from "velt/sync";
+import { AbortController, AbortSignal } from "velt/task";
+import { Backoff } from "./backoff";
 import { open } from "./connection";
-import { Endpoint } from "./endpoint";
+import { Endpoint, endpointTo, waitOf } from "./endpoint";
 import { closedHandle, errorOf, RedisError } from "./errors";
 import { closedFailure, Failure, ioFailure, protocolFailure, serverFailure } from "./failure";
+import { GAVE_UP, MESSAGE, Taker, TIME_UP } from "./inbox";
 import { RedisMessage } from "./message";
 import { RedisClient } from "./client";
-import { RawReply } from "./raw_reply";
+import { RawReply, ReplyNode } from "./raw_reply";
 import { ReadBuffer } from "./read_buffer";
-import { ARRAY, encodeCommand, ERROR, Parser } from "./resp";
+import { ARRAY, ERROR, Parser } from "./resp";
+import { Ack, Change, CLOSED, FAILED, READY, STARTS, Subscription } from "./subscription";
 import { RedisConnectOptions } from "./types";
-import { parseUrl } from "./url";
+import { WaitingNext } from "./waiting_next";
 
-// A message on its way to `next()`, or (`failure`) why there will be no more.
-struct Event {
-  failure: Failure | null;
-  message: RedisMessage | null;
+// Copies of a subscriber share its state.
+type Handle = shared<Mutex<Subscription>>;
+
+// Why reading a connection ended; `final` if another one would not help.
+struct Ended {
+  why: Failure;
+  final: bool;
 }
 
-// One (un)subscribed name confirmed, or what went wrong (`failure`).
-struct Ack {
-  failure: Failure | null;
-}
-
-// The channels and socket of a subscriber: copies share them.
-struct Handle {
-  stream: TcpStream;
-  events: Channel<Event>;
-  acks: Channel<Ack>;
-  // Holds one token while no (un)subscribe is running: they take turns.
-  turn: Channel<bool>;
-  // Closed by `close()`, which is how every copy knows.
-  stopped: Channel<bool>;
-}
-
-function commandName(patterns: bool, subscribe: bool): string {
-  if (patterns) {
-    return subscribe ? "PSUBSCRIBE" : "PUNSUBSCRIBE";
-  }
-  return subscribe ? "SUBSCRIBE" : "UNSUBSCRIBE";
-}
-
-/** Routes one push to `events` or `acks`; anything unexpected is ignored. */
-export function dispatch(r: RawReply, events: Channel<Event>, acks: Channel<Ack>) {
-  if (r.tags[0] == ERROR) {
-    acks.trySend({ failure: serverFailure(r.strs[0]) });
-    return;
-  }
-  if (r.tags[0] != ARRAY || r.nums[0] == 0) {
-    return;
-  }
-  const kind = r.strs[1].toLowerCase();
-  const at = (i: usize): string => (i < r.strs.length ? r.strs[i] : "");
-  if (kind == "message") {
-    events.trySend({ failure: null, message: new RedisMessage(at(2), at(3), null) });
-  } else if (kind == "pmessage") {
-    events.trySend({ failure: null, message: new RedisMessage(at(3), at(4), at(2)) });
-  } else if (
-    kind == "subscribe" || kind == "psubscribe" || kind == "unsubscribe" || kind == "punsubscribe"
-  ) {
-    acks.trySend({ failure: null });
+function answer(changes: Change[], failure: Failure | null) {
+  for (const c of changes) {
+    c.done?.trySend({ failure: failure });
   }
 }
 
-// Reads pushes until the stream ends or fails, then tells whoever waits.
-async function readLoop(h: Handle) {
-  let why = closedFailure();
-  try {
-    const parser = new Parser();
-    const input = new ReadBuffer();
-    let reading = true;
-    while (reading && (await input.fill(h.stream))) {
-      while (reading) {
-        const used = parser.step(input.bytes, input.pos, input.end);
-        if (used < 0) {
-          why = protocolFailure(parser.error);
-          reading = false;
-        } else if (used == 0) {
+// Reads a subscriber's connections, one after another.
+class Pushes {
+  private h: Handle;
+  private backoff: Backoff | null = null;
+  // Messages may be missing before the next one.
+  private gap: bool = false;
+
+  // Aborted by `close()`.
+  private stop: AbortSignal;
+
+  constructor(h: Handle) {
+    this.h = h;
+    this.stop = h.with((l) => l.stop.signal);
+  }
+
+  // Reads `first`, and every connection after it, until the subscriber is closed or no other can be
+  // opened. Without `first`, it starts with opening one.
+  async run(first: TcpStream | null): Promise<void> {
+    const h = this.h;
+    if (first == null) {
+      // An earlier task lost the connection and gave up.
+      this.gap = h.with((l) => l.listens);
+    }
+    let stream = first;
+    let why = closedFailure();
+    while (true) {
+      if (stream != null) {
+        const ended = await this.read(stream);
+        why = ended.why;
+        const lost = h.with((l) => l.lost());
+        stream.abort();
+        stream.close();
+        this.gap = this.gap || lost.gap;
+        answer(lost.changes, why);
+        if (ended.final) {
           break;
-        } else {
-          input.pos += used;
-          if (parser.complete) {
-            dispatch(parser.take(), h.events, h.acks);
-          }
+        }
+      }
+      const backoff = this.backoff ?? new Backoff();
+      this.backoff = backoff;
+      const ms = backoff.next();
+      if (ms == null) {
+        break;
+      }
+      // timing: the backoff between attempts to reach a server that is down
+      await Promise.race([sleep(ms), this.stop.whenAborted()]);
+      if (h.with((l) => l.isClosed)) {
+        return;
+      }
+      const opened = await open(h.with((l) => l.ep));
+      stream = opened.stream;
+      if (stream == null) {
+        why = opened.failure ?? closedFailure();
+        if (why.server) {
+          break;
+        }
+      } else {
+        const s = stream;
+        const installed = h.with((l) => l.install(s));
+        if (installed == CLOSED) {
+          s.abort();
+          s.close();
+          return;
+        }
+        if (installed == READY) {
+          this.backoff = null;
         }
       }
     }
-  } catch (e) {
-    if (e instanceof IoError) {
-      why = ioFailure(e.code, e.message);
+    const reason = why;
+    const left = h.with((l) => l.gaveUp(reason));
+    answer(left.changes, why);
+    for (const taker of left.takers) {
+      taker.hand.trySend({ message: null, mark: GAVE_UP });
     }
   }
-  h.acks.trySend({ failure: why });
-  h.acks.close();
-  h.events.trySend({ failure: why, message: null });
-  h.events.close();
+
+  private async read(s: TcpStream): Promise<Ended> {
+    try {
+      const parser = new Parser();
+      const input = new ReadBuffer();
+      while (await input.fill(s)) {
+        while (true) {
+          const used = parser.step(input.bytes, input.pos, input.end);
+          if (used < 0) {
+            return { why: protocolFailure(parser.error), final: false };
+          }
+          if (used == 0) {
+            break;
+          }
+          input.pos += used;
+          if (parser.complete) {
+            const refused = this.push(parser.take());
+            if (refused != null) {
+              return { why: refused, final: true };
+            }
+          }
+        }
+      }
+    } catch (e) {
+      if (e instanceof IoError) {
+        return { why: ioFailure(e.code, e.message), final: false };
+      }
+    }
+    return { why: closedFailure(), final: false };
+  }
+
+  // Routes one push; anything unexpected is ignored. Not null when the server refused to subscribe
+  // to the names of before the reconnect.
+  private push(r: RawReply): Failure | null {
+    const h = this.h;
+    if (r.nodes[0].tag == ERROR) {
+      const why = serverFailure(r.nodes[0].text);
+      const c = h.with((l) => l.refused());
+      if (c != null && c.done == null) {
+        return why;
+      }
+      c?.done?.trySend({ failure: why });
+      return null;
+    }
+    if (r.nodes[0].tag != ARRAY || r.nodes[0].num == 0) {
+      return null;
+    }
+    const kind = r.nodes[1].text;
+    if (kind == "message" && r.nodes.length == 4) {
+      this.message(r.nodes[2], r.nodes[3], null);
+    } else if (kind == "pmessage" && r.nodes.length == 5) {
+      this.message(r.nodes[3], r.nodes[4], r.nodes[2].text);
+    } else if (
+      kind == "subscribe" || kind == "psubscribe" || kind == "unsubscribe" || kind == "punsubscribe"
+    ) {
+      const confirmed = h.with((l) => l.confirmed());
+      confirmed.change?.done?.trySend({ failure: null });
+      if (confirmed.restored) {
+        this.backoff = null;
+        h.with((l) => l.back).trySend(true);
+      }
+    }
+    return null;
+  }
+
+  private message(channel: ReplyNode, message: ReplyNode, pattern: string | null) {
+    const m = new RedisMessage(
+      channel.text,
+      message.text,
+      pattern,
+      channel.raw,
+      message.raw,
+      this.gap,
+    );
+    this.gap = false;
+    // Asked for first, and sent from here: a message is copied on its way through the lock.
+    const taker = this.h.with((l) => l.taker());
+    if (taker != null) {
+      taker.hand.trySend({ message: m, mark: MESSAGE });
+      return;
+    }
+    this.h.with((l) => l.keep(m));
+  }
+}
+
+// Ends the wait of a `next()` after `ms`, unless `handed` is aborted before. It takes it out of line
+// first: if it is no longer there, a message is on its way to it.
+async function expire(h: Handle, place: Taker, ms: i64, handed: AbortSignal) {
+  // timing: the limit the caller asked for
+  await Promise.race([sleep(ms), handed.whenAborted()]);
+  if (h.with((l) => l.withdraw(place.id))) {
+    place.hand.trySend({ message: null, mark: TIME_UP });
+  }
 }
 
 // Sends one (un)subscribe command and waits until the server confirmed every name.
 async function change(
   h: Handle,
-  command: string,
   names: string[],
+  patterns: bool,
+  subscribe: bool,
 ): Promise<void> throws RedisError {
   if (names.length == 0) {
+    if (h.with((l) => l.isClosed)) {
+      throw closedHandle();
+    }
     return;
   }
-  if ((await h.turn.receive()) == null) {
+  const done = channel<Ack>(1);
+  const c: Change = { subscribe: subscribe, patterns: patterns, names: names, done: done };
+  const requested = h.with((l) => l.request(c));
+  if (requested.closed) {
     throw closedHandle();
   }
-  const out = new StringBuilder();
-  encodeCommand(out, [command, ...names], 0, names.length + 1);
-  let failed: Failure | null = null;
-  try {
-    await h.stream.write(out.toString());
-  } catch (e) {
-    failed = e instanceof IoError ? ioFailure(e.code, e.message) : closedFailure();
+  if (requested.starts) {
+    spawn(new Pushes(h).run(null));
   }
-  for (let i: usize = 0; i < names.length && failed == null; i++) {
-    const ack = await h.acks.receive();
-    failed = ack == null ? closedFailure() : ack.failure;
-  }
-  h.turn.trySend(true);
+  const failed = (await done.receive())?.failure;
   if (failed != null) {
     throw errorOf(failed);
   }
@@ -142,31 +251,18 @@ async function change(
 export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError> {
   private handle: Handle;
 
-  /** The package's own: subscribes on a new connection to `url`. */
-  static async open(
-    url: string,
-    ca: string,
-    names: string[],
-    patterns: bool,
-  ): Promise<RedisSubscriber> {
-    const ep: Endpoint = { url: url, ca: ca, target: parseUrl(url) };
+  /** The package's own: subscribes on a new connection to `ep`. */
+  static async open(ep: Endpoint, names: string[], patterns: bool): Promise<RedisSubscriber> {
     const opened = await open(ep);
     const stream = opened.stream;
     if (stream == null) {
       throw errorOf(opened.failure ?? closedFailure());
     }
-    const h: Handle = {
-      stream: stream,
-      events: channel<Event>(),
-      acks: channel<Ack>(),
-      turn: channel<bool>(1),
-      stopped: channel<bool>(1),
-    };
-    h.turn.trySend(true);
-    spawn(readLoop(h));
+    const h: Handle = shared(new Mutex<Subscription>(new Subscription(ep, stream.clone())));
+    spawn(new Pushes(h).run(stream));
     const sub: RedisSubscriber = { handle: h };
     try {
-      await change(h, commandName(patterns, true), names);
+      await change(h, names, patterns, true);
     } catch (e) {
       sub.close();
       throw e;
@@ -175,26 +271,67 @@ export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError>
   }
 
   /**
-   * The next message; null once `close()` was called. Throws `RedisError` ("ECONNRESET") if
-   * the server closes the connection.
+   * The next message; null once `close()` was called. After a lost connection it waits while the
+   * subscriber reconnects and subscribes again; the first message since then has `afterGap` set.
+   * Throws `RedisError` when that failed for 10 s ("ECONNREFUSED"), or when the server refuses the
+   * password or the names: every call that waits throws it, and one after that tries again. Tasks
+   * may share a subscriber: each message goes to one of them.
+   *
+   * With `ms`, it throws "ENOMSG" if none came in that many milliseconds. Use this rather than
+   * `timeout(sub.next(), ms)`: that leaves the call running, and it takes the next message with it.
+   * A call whose task is dropped (a request whose client left) leaves the line and takes none.
    */
-  async next(): Promise<RedisMessage | null> {
+  async next(ms: i64 | null = null): Promise<RedisMessage | null> {
     const h = this.handle;
-    if (h.stopped.closed) {
+    const taken = h.with((l) => l.next());
+    if (taken.message != null) {
+      return taken.message;
+    }
+    const place = taken.place;
+    if (place == null) {
+      if (taken.status == FAILED) {
+        throw errorOf(h.with((l) => l.why));
+      }
       return null;
     }
-    const e = await h.events.receive();
-    if (h.stopped.closed) {
+    if (taken.status == STARTS) {
+      spawn(new Pushes(h).run(null));
+    }
+    const waiting = new WaitingNext(h, place);
+    if (ms != null) {
+      const timer = new AbortController();
+      waiting.timer = timer;
+      spawn(expire(h, place, waitOf(ms as f64), timer.signal));
+    }
+    const got = await place.hand.receive();
+    waiting.released = true;
+    if (ms == null) {
+      h.with((l) => l.giveBack(place.hand));
+    } else {
+      // The channel can't be used again: its timer may still look at it.
+      waiting.timer?.abort();
+    }
+    if (got == null) {
       return null;
     }
-    if (e == null) {
-      throw errorOf(closedFailure());
+    if (got.mark == GAVE_UP) {
+      throw errorOf(h.with((l) => l.why));
     }
-    const f = e.failure;
-    if (f != null) {
-      throw errorOf(f);
+    if (got.mark == TIME_UP) {
+      throw new RedisError("ENOMSG", `no message came in ${ms} ms`);
     }
-    return e.message;
+    return got.message;
+  }
+
+  /**
+   * Resolves to true once the subscriber is back after a lost connection, or was since the last
+   * call: messages published in between may be missing. False once `close()` was called. For a
+   * program that must act on it before the next message comes (`afterGap`), in a task of its own.
+   */
+  async resubscribed(): Promise<bool> {
+    const h = this.handle;
+    const back = await h.with((l) => l.back).receive();
+    return back != null && !h.with((l) => l.isClosed);
   }
 
   /**
@@ -211,31 +348,28 @@ export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError>
     }
   }
 
-  private async changeNames(names: string[], patterns: bool, subscribe: bool): Promise<void> {
-    if (this.handle.stopped.closed) {
-      throw closedHandle();
-    }
-    await change(this.handle, commandName(patterns, subscribe), names);
-  }
-
-  /** Also listens to `channels`; resolves once the server confirmed them. */
+  /**
+   * Also listens to `channels`; resolves once the server confirmed them. While the connection is
+   * lost it waits for the next one. Throws "ECONNRESET" if the connection was lost before the server
+   * confirmed: the subscriber doesn't listen to them.
+   */
   async subscribe(channels: string[]): Promise<void> {
-    await this.changeNames(channels, false, true);
+    await change(this.handle, channels, false, true);
   }
 
   /** Stops listening to `channels` (an empty list does nothing; use `close()` to stop entirely). */
   async unsubscribe(channels: string[]): Promise<void> {
-    await this.changeNames(channels, false, false);
+    await change(this.handle, channels, false, false);
   }
 
   /** Also listens to channels matching the glob `patterns`. */
   async psubscribe(patterns: string[]): Promise<void> {
-    await this.changeNames(patterns, true, true);
+    await change(this.handle, patterns, true, true);
   }
 
   /** Stops listening to `patterns`. */
   async punsubscribe(patterns: string[]): Promise<void> {
-    await this.changeNames(patterns, true, false);
+    await change(this.handle, patterns, true, false);
   }
 
   /**
@@ -244,14 +378,16 @@ export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError>
    */
   close() {
     const h = this.handle;
-    if (h.stopped.closed) {
+    if (h.with((l) => l.isClosed)) {
       return;
     }
-    h.stopped.close();
-    h.turn.close();
-    h.turn.tryReceive();
-    h.stream.abort();
-    h.stream.close();
+    const { left, stream } = h.with((l) => l.close());
+    stream?.abort();
+    const closed = closedHandle();
+    answer(left.changes, { code: closed.code, message: closed.message, server: false });
+    for (const taker of left.takers) {
+      taker.hand.close();
+    }
   }
 }
 
@@ -265,7 +401,7 @@ export async function subscribe(
   opts: RedisConnectOptions = {},
 ): Promise<RedisSubscriber> {
   if (typeof target === "string") {
-    return await RedisSubscriber.open(target, opts.ca ?? "", channels, false);
+    return await RedisSubscriber.open(endpointTo(target, opts), channels, false);
   }
   return await target.newSubscriber(channels);
 }
@@ -277,7 +413,7 @@ export async function psubscribe(
   opts: RedisConnectOptions = {},
 ): Promise<RedisSubscriber> {
   if (typeof target === "string") {
-    return await RedisSubscriber.open(target, opts.ca ?? "", patterns, true);
+    return await RedisSubscriber.open(endpointTo(target, opts), patterns, true);
   }
   return await target.newSubscriber(patterns, true);
 }

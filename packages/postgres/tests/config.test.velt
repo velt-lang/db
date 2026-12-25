@@ -46,6 +46,19 @@ export function test_keywords() {
   assertEq(c.ports, [7]);
 }
 
+export function test_statement_timeout() {
+  assertEq(parseConfig("postgres://u@h/d?statement_timeout=1500").statementTimeoutMs, 1500);
+  assertEq(parseConfig("host=h statement_timeout=0").statementTimeoutMs, 0);
+  assertEq(parseConfig("host=h").statementTimeoutMs, null);
+}
+
+export function test_max_reply_size() {
+  assertEq(parseConfig("postgres://u@h/d?max_reply_size=1500").maxReplySize, 1500);
+  const none = parseConfig("host=h").maxReplySize;
+  assert(none > 1 << 60, "no limit");
+  assertEq(parseConfig("host=h max_reply_size=0").maxReplySize, none);
+}
+
 export function test_ssl_modes() {
   assertEq(parseConfig("postgres://u@h/d?sslmode=disable").sslMode, SSL_DISABLE);
   assertEq(parseConfig("postgres://u@h/d?sslmode=require").sslMode, SSL_REQUIRE);
@@ -57,6 +70,10 @@ export function test_bad_strings() {
   for (const bad of [
     "postgres://u@h/d?sslmode=sometimes",
     "nonsense=1",
+    "host=h statement_timeout=5s",
+    "host=h max_reply_size=1MB",
+    "host=h max_reply_size=-1",
+    "host=h statement_timeout=2147483648",
     "postgres://[bad",
     "postgres://h:port/d",
     "postgres://h/d?flag",

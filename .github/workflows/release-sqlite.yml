@@ -26,6 +26,9 @@ on:
 permissions:
   contents: read
 
+env:
+  REGISTRY: https://registry.veltpm.com
+
 concurrency:
   group: release-sqlite
   cancel-in-progress: false
@@ -39,6 +42,7 @@ jobs:
       actions: read
     outputs:
       tag: ${{ steps.names.outputs.tag }}
+      package: ${{ steps.names.outputs.package }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -50,6 +54,7 @@ jobs:
         run: |
           "$VELT" manifest --json > "$RUNNER_TEMP/manifest.json"
           version=$(jq -er .version "$RUNNER_TEMP/manifest.json")
+          echo "package=$(jq -er .name "$RUNNER_TEMP/manifest.json")" | tee -a "$GITHUB_OUTPUT"
           url=$(jq -er .native.prebuilt.url "$RUNNER_TEMP/manifest.json")
           here="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/"
           case "$url" in
@@ -71,6 +76,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.names.outputs.tag }}
         run: scripts/release-check.sh "$TAG" "$GITHUB_SHA"
+      # CI tests a commit's changed packages, so a green commit may not have tested this one.
+      - name: the package's tests
+        run: scripts/check.sh --release sqlite
       - name: build the libraries
         working-directory: packages/sqlite
         run: '"$VELT" native build --archive dist'
@@ -114,6 +122,7 @@ jobs:
     permissions:
       contents: write
       actions: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -122,13 +131,12 @@ jobs:
         with:
           name: bundles
           path: dist
-      # Before anything is public: without it the job `registry` could only fail. Whether it is set, not
-      # the token.
-      - name: is the registry's token there?
+      # Before anything is public: if the registry refuses this workflow, the job `registry` could only
+      # fail. The token itself is thrown away.
+      - name: may this workflow publish to the registry?
         env:
-          SET: ${{ secrets.VELT_REGISTRY_TOKEN != '' }}
-        run: |
-          [ "$SET" = true ] || { echo "error: the environment release has no secret VELT_REGISTRY_TOKEN (README.md, Releasing sqlite)" >&2; exit 1; }
+          PACKAGE: ${{ needs.build.outputs.package }}
+        run: scripts/registry-token.sh "$PACKAGE" "$REGISTRY" > /dev/null
       # Again: the build took a while, and somebody may have had to approve this job.
       - name: create the release
         env:
@@ -147,6 +155,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: release
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -171,7 +182,9 @@ jobs:
       - name: velt publish
         working-directory: packages/sqlite
         env:
-          # The token is sent only to the registry this variable names.
-          VELT_REGISTRY: https://registry.veltpm.com
-          VELT_REGISTRY_TOKEN: ${{ secrets.VELT_REGISTRY_TOKEN }}
-        run: '"$VELT" publish --native-artifacts target/velt-native'
+          PACKAGE: ${{ needs.build.outputs.package }}
+        run: |
+          # Asked for here, as it lasts 15 minutes. It is sent only to the registry VELT_REGISTRY names.
+          VELT_REGISTRY_TOKEN=$(../../scripts/registry-token.sh "$PACKAGE" "$REGISTRY")
+          export VELT_REGISTRY_TOKEN VELT_REGISTRY="$REGISTRY"
+          "$VELT" publish --native-artifacts target/velt-native

@@ -1,0 +1,96 @@
+// redis (internal): `Encoder`, the RESP bytes of one or more commands whose values may be bytes.
+//
+// Commands are nearly always text, and text goes from one string to the socket without another copy.
+// So an encoder builds a string, and changes to a `u8[]` only when a value that is bytes comes.
+
+import { utf8Encode } from "velt/encoding";
+import { Payload, textPayload } from "./payload";
+import { encodeArg } from "./resp";
+
+/** Encodes commands one after another: `command(n)`, then its `n` arguments. */
+export class Encoder {
+  // What came after the last value that was bytes. It lacks the last line end until `ended`.
+  private text: StringBuilder = new StringBuilder(64);
+  private ended: bool = true;
+  // Everything before it: `bytes[0..used]`; empty while all is text.
+  private bytes: u8[] | null = null;
+  private used: usize = 0;
+
+  /** Starts a command of `args` arguments, its name included. */
+  command(args: usize) {
+    this.text.append(this.ended ? "*" : "\r\n*");
+    this.text.appendInt(args as i64);
+    this.ended = false;
+  }
+
+  /** An argument that is text. */
+  arg(s: string) {
+    encodeArg(this.text, s);
+  }
+
+  /** An argument that is text or bytes (copied now). */
+  value<V extends (string | u8[])>(v: V) {
+    // A bound is not narrowed by `typeof`, hence the casts.
+    if (typeof v === "string") {
+      encodeArg(this.text, v as string);
+    } else {
+      this.binary(v as u8[]);
+    }
+  }
+
+  private binary(v: u8[]) {
+    this.text.append("\r\n$");
+    this.text.appendInt(v.length as i64);
+    this.text.append("\r\n");
+    this.moveText(v.length);
+    this.add(v, v.length);
+  }
+
+  /** A whole command: `args[0]` is its name. */
+  all<V extends (string | u8[])>(args: readonly V[]) {
+    this.command(args.length);
+    for (const a of args) {
+      this.value(a);
+    }
+  }
+
+  /** What was encoded so far. */
+  payload(): Payload {
+    if (!this.ended) {
+      this.text.append("\r\n");
+      this.ended = true;
+    }
+    if (this.bytes == null) {
+      return textPayload(this.text.toString());
+    }
+    this.moveText(0);
+    return { text: "", bytes: (this.bytes ?? []).slice(0, this.used as i64) };
+  }
+
+  // Moves the text to the end of the bytes, and makes room for `more` after it. The buffer doubles,
+  // so many values cost linear time.
+  private moveText(more: usize) {
+    const text = utf8Encode(this.text.take());
+    const need = this.used + text.length + more;
+    const old = this.bytes;
+    if (old == null || need > old.length) {
+      const used = this.used;
+      this.bytes = Buffer.alloc(need * 2);
+      this.used = 0;
+      if (old != null) {
+        this.add(old, used);
+      }
+    }
+    this.add(text, text.length);
+  }
+
+  // Appends the first `n` bytes of `v`, for which `moveText` made room.
+  private add(v: u8[], n: usize) {
+    try {
+      v.copy(this.bytes ?? [], this.used as number, 0, n as number);
+    } catch (e) {
+      panic("no room for the bytes of a Redis command");
+    }
+    this.used += n;
+  }
+}

@@ -5,6 +5,7 @@
 # then have 30 seconds to end: `velt test` can't tell, since it ends its process itself).
 #
 #   scripts/check.sh [--release] [package ...]     (default: every package)
+#   scripts/check.sh --format                      (only the formatting)
 #
 # VELT names the compiler (default: velt on PATH). The tests of postgres and redis need servers:
 # `scripts/services.sh start` runs them. Without them this script fails, unless
@@ -24,12 +25,17 @@ root="$PWD"
 velt="${VELT:-velt}"
 release=()
 packages=()
+format_only=
 for arg in "$@"; do
     case "$arg" in
         --release) release=(--release) ;;
+        --format) format_only=1 ;;
         *) packages+=("$arg") ;;
     esac
 done
+if [ -n "$format_only" ]; then
+    exec "$velt" fmt --check packages bench
+fi
 if [ ${#packages[@]} = 0 ]; then
     for p in packages/*/; do
         packages+=("$(basename "$p")")

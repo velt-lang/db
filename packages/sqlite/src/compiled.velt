@@ -188,4 +188,18 @@ export class Compiled {
     // SAFETY: the pointer and length describe the current cell, valid until the next step.
     return p === null ? [] : unsafe { readBytes(p, n as usize) };
   }
+
+  /** Cell `i`, of kind `k` and not NULL, as the value SQLite holds (`SqlValue`). */
+  value(i: i64, k: u8): i64 | f64 | string | u8[] {
+    if (k == K_INTEGER || k == K_BOOL) {
+      return this.int(i);
+    }
+    if (k == K_REAL) {
+      return this.float(i);
+    }
+    if (k == K_BLOB) {
+      return this.blob(i);
+    }
+    return this.text(i);
+  }
 }

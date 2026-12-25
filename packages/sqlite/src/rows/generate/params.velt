@@ -5,7 +5,7 @@
 // isn't handed over: the function returns false, having done nothing.
 
 import { InstanceRequest, Model, Output, Type } from "velt/generate";
-import { isBytes, isFloat, isHidden, isScalar, member, wordsOf } from "./fields";
+import { isBytes, isFloat, isHidden, isScalar, isSqlValue, member, wordsOf } from "./fields";
 
 /** The generator of `bindValues<P>(to: Binder, params: P): bool`. */
 export function bindValues(req: InstanceRequest, out: Output): void {
@@ -19,7 +19,7 @@ export function bindValues(req: InstanceRequest, out: Output): void {
   out.line(`return true;`);
 }
 
-class Binding {
+export class Binding {
   out: Output;
   model: Model;
   to: string;
@@ -37,6 +37,14 @@ class Binding {
       return (!missing || optional) && this.isValue(this.model.type(t.args[0]), false);
     }
     return isScalar(t) || isBytes(this.model, t) || wordsOf(this.out, this.model, t).length > 0;
+  }
+
+  /** Is `t` what an SQL function may return? */
+  gives(t: Type): bool {
+    if (t.kind == "option") {
+      return this.gives(this.model.type(t.args[0]));
+    }
+    return isSqlValue(this.model, t) || this.isValue(t, false);
   }
 
   /** Are parameters of type `t` handed over value by value? */
@@ -112,8 +120,8 @@ class Binding {
     out.line(`}`);
   }
 
-  // The code that hands over the value `v`.
-  private value(t: Type, v: string): void {
+  /** Writes the code that hands over the value `v`. */
+  value(t: Type, v: string): void {
     const out = this.out;
     const to = this.to;
     if (t.kind == "option") {
@@ -122,6 +130,10 @@ class Binding {
       out.line(`if (${x} == null) { ${to}.null(); } else {`);
       this.value(this.model.type(t.args[0]), x);
       out.line(`}`);
+    } else if (isSqlValue(this.model, t)) {
+      out.line(`if (typeof ${v} === "string") { ${to}.text(${v}); }`);
+      out.line(`else if (typeof ${v} === "number") { ${to}.number(${v}); }`);
+      out.line(`else { ${to}.blob(${v}); }`);
     } else if (isBytes(this.model, t)) {
       out.line(`${to}.blob(${v});`);
     } else if (t.kind == "boolean") {

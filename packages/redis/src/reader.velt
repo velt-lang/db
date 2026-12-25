@@ -76,8 +76,8 @@ export class Reader {
       if (slot.kind == ONE) {
         const r = this.parser.take();
         slot.done.trySend(
-          r.tags[0] == ERROR
-            ? { failure: serverFailure(r.strs[0]), reply: emptyReply() }
+          r.nodes[0].tag == ERROR
+            ? { failure: serverFailure(r.nodes[0].text), reply: emptyReply() }
             : { failure: null, reply: r },
         );
         this.finished = popped.last;
@@ -89,9 +89,7 @@ export class Reader {
       if (slot.kind == BATCH) {
         // The array the replies go in, around the first of them.
         const r = this.parser.reply;
-        r.tags.unshift(ARRAY);
-        r.nums.unshift(slot.want);
-        r.strs.unshift("");
+        r.nodes.unshift({ tag: ARRAY, num: slot.want, text: "", raw: null });
       }
     }
     this.got++;
@@ -103,8 +101,8 @@ export class Reader {
     } else {
       const r = this.parser.take();
       if (this.got < slot.want) {
-        if (r.tags[0] == ERROR && this.rejected == null) {
-          this.rejected = r.strs[0];
+        if (r.nodes[0].tag == ERROR && this.rejected == null) {
+          this.rejected = r.nodes[0].text;
         }
         return true;
       }
@@ -119,9 +117,9 @@ export class Reader {
 // `EXEC`'s reply as the result of a transaction; an aborted one fails, naming the first command
 // that was rejected.
 export function transaction(exec: RawReply, rejected: string | null): Outcome {
-  const tag = exec.tags[0];
+  const tag = exec.nodes[0].tag;
   if (tag == ERROR) {
-    const text = rejected == null ? exec.strs[0] : `${exec.strs[0]} (${rejected})`;
+    const text = rejected == null ? exec.nodes[0].text : `${exec.nodes[0].text} (${rejected})`;
     return { failure: serverFailure(text), reply: emptyReply() };
   }
   if (tag == NIL) {

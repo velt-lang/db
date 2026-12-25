@@ -38,6 +38,11 @@ export function protocol(message: string): Failure {
   return failure("UNKNOWN", `error parsing response from server: ${message}`);
 }
 
+/** More bytes than `max_reply_size` allows: the connection ends. */
+export function tooLarge(cap: i64): Failure {
+  return failure("EMSGSIZE", `the server's reply is over max_reply_size (${cap} bytes)`);
+}
+
 /** The server's password exchange could not go on. */
 export function authentication(message: string): Failure {
   return failure("UNKNOWN", `authentication error: ${message}`);

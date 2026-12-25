@@ -4,21 +4,12 @@
 import { connect as tcpConnect, connectTls, TcpStream } from "velt/net";
 import { IoError } from "velt/io";
 import { timeout, TimeoutError } from "velt/task";
+import { Backoff } from "./backoff";
 import { Endpoint } from "./endpoint";
 import { RedisError } from "./errors";
 import { closedFailure, Failure, ioFailure, protocolFailure, serverFailure } from "./failure";
 import { encodeCommand, ERROR, Parser } from "./resp";
 import { Target } from "./url";
-
-// Connecting (TCP + TLS + handshake) fails with `ETIMEDOUT` after this long.
-const CONNECT_TIMEOUT_MS: i64 = 10000;
-
-// How long `reconnect` keeps trying (like ioredis' default of about 20 retries).
-const RECONNECT_WINDOW_MS: f64 = 10000;
-
-// First retry delay of `reconnect`, doubled per attempt up to `MAX_BACKOFF_MS`.
-const FIRST_BACKOFF_MS: i64 = 50;
-const MAX_BACKOFF_MS: i64 = 2000;
 
 /** An opened connection, or why it could not be opened. */
 export struct Opened {
@@ -58,9 +49,9 @@ async function socket(ep: Endpoint): Promise<TcpStream> {
 export async function open(ep: Endpoint): Promise<Opened> {
   const t = ep.target;
   let stream: TcpStream;
-  const deadline = performance.now() + (CONNECT_TIMEOUT_MS as f64);
+  const deadline = performance.now() + (ep.connectTimeout as f64);
   try {
-    stream = await timeout(socket(ep), CONNECT_TIMEOUT_MS);
+    stream = await timeout(socket(ep), ep.connectTimeout);
   } catch (e) {
     return { stream: null, failure: failureOf(e, t) };
   }
@@ -74,25 +65,23 @@ export async function open(ep: Endpoint): Promise<Opened> {
 }
 
 /**
- * Opens a replacement for a lost connection: retries with exponential backoff for up to
- * `RECONNECT_WINDOW_MS`, then fails with the last error. An error reply to the handshake (bad
- * password, unknown database) is final.
+ * Opens a replacement for a lost connection: tries again as `Backoff` says, then fails with the last
+ * error. An error reply to the handshake (bad password, unknown database) is final.
  */
 export async function reconnect(ep: Endpoint): Promise<Opened> {
-  const start = performance.now();
-  let delay = FIRST_BACKOFF_MS;
+  const backoff = new Backoff();
   while (true) {
     const opened = await open(ep);
     const f = opened.failure;
     if (f == null || f.server) {
       return opened;
     }
-    if (performance.now() - start + (delay as f64) >= RECONNECT_WINDOW_MS) {
+    const ms = backoff.next();
+    if (ms == null) {
       return opened;
     }
     // timing: the backoff between attempts to reach a server that is down
-    await sleep(delay);
-    delay = delay * 2 > MAX_BACKOFF_MS ? MAX_BACKOFF_MS : delay * 2;
+    await sleep(ms);
   }
 }
 
@@ -104,12 +93,12 @@ async function handshake(s: TcpStream, t: Target, deadline: f64): Promise<Failur
   if (password != null) {
     const user = t.user;
     const auth = user == null ? ["AUTH", password] : ["AUTH", user, password];
-    encodeCommand(out, auth, 0, auth.length);
+    encodeCommand(out, auth);
     commands++;
   }
   if (t.db != 0) {
     const select = ["SELECT", `${t.db}`];
-    encodeCommand(out, select, 0, select.length);
+    encodeCommand(out, select);
     commands++;
   }
   if (commands == 0) {
@@ -139,7 +128,7 @@ async function handshakeReplies(
   while (got < n) {
     const left = deadline - performance.now();
     if (left <= 0 || !(await s.readableWithin(left))) {
-      throw new TimeoutError(CONNECT_TIMEOUT_MS);
+      throw new TimeoutError(0);
     }
     const chunk = await s.read();
     if (chunk.length == 0) {
@@ -158,8 +147,8 @@ async function handshakeReplies(
       pos += used;
       if (parser.complete) {
         const r = parser.take();
-        if (r.tags[0] == ERROR && rejected == null) {
-          rejected = serverFailure(r.strs[0]);
+        if (r.nodes[0].tag == ERROR && rejected == null) {
+          rejected = serverFailure(r.nodes[0].text);
         }
         got++;
       }

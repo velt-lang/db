@@ -1,0 +1,9 @@
+// sqlite (internal): `SqlValue`, a cell of any type.
+
+/**
+ * What a cell holds, as SQLite keeps it: NULL, INTEGER, REAL, TEXT or BLOB. For rows of statements
+ * the program doesn't know the columns of: `all<SqlValue[]>()` or `all<Record<string, SqlValue>>()`,
+ * and `Statement.columns()` for their names. Nothing is converted: a column declared `BOOLEAN`
+ * gives 0 or 1, one declared `JSON` its text.
+ */
+export type SqlValue = null | i64 | f64 | string | u8[];
