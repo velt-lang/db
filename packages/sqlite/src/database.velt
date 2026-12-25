@@ -17,7 +17,7 @@ import {
 } from "./connection";
 import { SqliteError } from "./errors";
 import { Statement } from "./statement";
-import { Transaction } from "./transaction";
+import { SAVEPOINT, Transaction } from "./transaction";
 import { OpenOptions } from "./open_options";
 import { PrepareOptions } from "./prepare_options";
 import { limitOf } from "./time_limit";
@@ -90,18 +90,20 @@ export struct Database {
   }
 
   /**
-   * Runs `fn` in a transaction and commits it. If `fn` throws, or any operation on this
-   * connection failed meanwhile (even one `fn` caught), everything `fn` did is rolled back and
-   * the error is thrown here: the transaction is all-or-nothing. Nested calls use a savepoint:
-   * a failed inner transaction undoes only its own work, and the outer one continues if `fn`
-   * catches its error. Only a failure that makes SQLite undo everything (a write stopped by
-   * `interrupt` or a time limit, a full disk) fails the outer ones too. Use `begin()` to decide about commit or rollback yourself.
+   * Runs `fn` in a transaction and commits it. If `fn` throws, or any operation on this connection
+   * failed meanwhile (even one `fn` caught), everything `fn` did is rolled back and the error is
+   * thrown here: the transaction is all-or-nothing. Nested calls use a savepoint: a failed inner
+   * transaction undoes only its own work, and the outer one continues if `fn` catches its error.
+   * Only a failure that makes SQLite undo everything (a write stopped by `interrupt` or a time
+   * limit, a full disk) fails the outer ones too. Use `begin()` to decide about commit or rollback
+   * yourself.
    */
   transaction<T, E>(fn: () => T throws E): T throws SqliteError | E {
     const s = this.handle;
     const tx = this.begin();
     const failures = s.errorCount;
     let inside = true;
+    let outermost = false;
     s.enterTransaction();
     try {
       const result = fn();
@@ -109,20 +111,22 @@ export struct Database {
         throw s.transactionLost ? s.lossOf() : s.last();
       }
       inside = false;
-      s.leaveTransaction();
+      outermost = s.leaveTransaction();
       tx.commit();
       return result;
     } catch (e) {
-      const outermost = inside && s.leaveTransaction();
-      if (s.transactionLost) {
-        // SQLite undid all of it, so the callbacks around this one fail as well: the count of
-        // failures stays as it is for them.
+      if (inside) {
+        outermost = s.leaveTransaction();
+      }
+      // A nested one undoes its own work. If it can't, or SQLite undid everything already, all of
+      // it goes: the callbacks around this one fail as well, so the count of failures stays as it
+      // is for them, and the outermost one rolls back.
+      const onlyThis = !s.transactionLost && tx.nested && s.rollBackTo(SAVEPOINT);
+      if (!onlyThis) {
         if (!outermost) {
           throw e;
         }
-        s.dropLost();
-      } else if (this.inTransaction) {
-        tx.rollback();
+        s.rollBack();
       }
       s.setErrorCount(failures);
       throw e;

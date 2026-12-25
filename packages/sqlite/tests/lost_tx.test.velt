@@ -1,7 +1,10 @@
 // Failures after which SQLite has rolled back the whole transaction by itself: a write that was
 // stopped, or `OR ROLLBACK`. `transaction()` still throws the failure itself, keeps nothing that was
 // written after it, and leaves a connection that works.
-import { open, Database, SqliteError, Statement } from "../src/lib";
+import { open, Database, RowIterator, SqliteError, Statement } from "../src/lib";
+import { existsSync, removeSync } from "velt/fs";
+import { tmpdir } from "velt/os";
+import { uuidv4 } from "velt/random/uuid";
 
 struct N {
   n: i64;
@@ -199,4 +202,269 @@ export function test_begin() {
   );
   assert(codeOf(() => outer.commit()).startsWith("SQLITE_ERROR"), "nothing to commit");
   works(db);
+}
+
+// A loop over rows with a transaction for each, and an interrupt meanwhile: the iterator is open
+// outside the transaction and keeps the interrupt in effect, so COMMIT and ROLLBACK are stopped too.
+
+const THREE: string = "SELECT 1 AS n UNION ALL SELECT 2 UNION ALL SELECT 3";
+
+function openRows(db: Database): RowIterator<N> {
+  const it = db.prepare(THREE).iterate<N>();
+  it.next();
+  return it;
+}
+
+function endByError(it: RowIterator<N>): string {
+  return codeOf(() => {
+    it.next();
+  });
+}
+
+// What a later transaction writes is in the file: it was no part of one that never ended.
+function keepsWrites(db: Database, path: string) {
+  assert(!db.inTransaction, "no transaction is open");
+  assertEq(rows(db), [] as i64[]);
+  db.transaction(() => {
+    db.exec("INSERT INTO t VALUES (7)");
+    return 0;
+  });
+  db.exec("INSERT INTO t VALUES (8)");
+  db.close();
+  const again = open(path);
+  assertEq(rows(again), [7, 8]);
+  again.close();
+  for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+    if (existsSync(`${path}${suffix}`)) {
+      removeSync(`${path}${suffix}`);
+    }
+  }
+}
+
+function inFile(): [Database, string] {
+  const path = `${tmpdir()}/velt-sqlite-${uuidv4()}.db`;
+  const db = open(path);
+  db.exec("CREATE TABLE t (n INTEGER PRIMARY KEY)");
+  return [db, path];
+}
+
+export function test_a_stopped_commit_with_an_iterator_open_outside() {
+  const [db, path] = inFile();
+  const it = openRows(db);
+  const got = codeOf(() => {
+    db.transaction(() => {
+      db.exec("INSERT INTO t VALUES (1)");
+      db.interrupt();
+      return 0;
+    });
+  });
+  assert(got.startsWith("SQLITE_INTERRUPT"), got);
+  // The interrupt is in effect until the iterator has ended: nothing runs, and nothing is lost.
+  assert(
+    codeOf(() => db.exec("INSERT INTO t VALUES (5)")).startsWith("SQLITE_INTERRUPT"),
+    "stopped",
+  );
+  assert(!db.inTransaction, "the transaction is over for the program");
+  assert(endByError(it).startsWith("SQLITE_INTERRUPT"), "the iterator is stopped too");
+  keepsWrites(db, path);
+}
+
+// The rollback happens as the iterator ends, not with the next call: until then the file is locked.
+export function test_another_connection_can_write_once_the_iterator_ended() {
+  const [db, path] = inFile();
+  const other = open(path, { timeout: 0 });
+  const it = openRows(db);
+  codeOf(() => {
+    db.transaction(() => {
+      db.exec("INSERT INTO t VALUES (1)");
+      db.interrupt();
+      return 0;
+    });
+  });
+  assert(codeOf(() => other.exec("INSERT INTO t VALUES (9)")).startsWith("SQLITE_BUSY"), "locked");
+  it.close();
+  assertEq(codeOf(() => other.exec("INSERT INTO t VALUES (9)")), "ok");
+  other.exec("DELETE FROM t");
+  other.close();
+  keepsWrites(db, path);
+}
+
+export function test_a_stopped_read_with_two_iterators_open_outside() {
+  const [db, path] = inFile();
+  const first = openRows(db);
+  const second = openRows(db);
+  const got = codeOf(() => {
+    db.transaction(() => {
+      db.exec("INSERT INTO t VALUES (1)");
+      db.interrupt();
+      db.prepare(THREE).all<N>();
+      return 0;
+    });
+  });
+  assertEq(got, "SQLITE_INTERRUPT: interrupted");
+  endByError(first);
+  assert(
+    codeOf(() => {
+      db.transaction(() => 0);
+    }).startsWith("SQLITE_INTERRUPT"),
+    "the second one keeps it in effect",
+  );
+  // Ended by the program this time.
+  second.close();
+  keepsWrites(db, path);
+}
+
+// The nested one can't undo its own work, so all of it is undone, though the outer one caught it.
+export function test_a_stopped_nested_rollback() {
+  const [db, path] = inFile();
+  const it = openRows(db);
+  const got = codeOf(() => {
+    db.transaction(() => {
+      db.exec("INSERT INTO t VALUES (1)");
+      codeOf(() => {
+        db.transaction(() => {
+          db.exec("INSERT INTO t VALUES (2)");
+          db.interrupt();
+          return 0;
+        });
+      });
+      it.close();
+      db.exec("INSERT INTO t VALUES (3)");
+      return 0;
+    });
+  });
+  assert(got.startsWith("SQLITE_INTERRUPT"), got);
+  keepsWrites(db, path);
+}
+
+// The callback's own error, not SQLite's: the rollback is stopped all the same.
+class Mine extends Error {}
+
+export function test_a_stopped_nested_rollback_after_an_error_of_the_program() {
+  const [db, path] = inFile();
+  const it = openRows(db);
+  let mine = false;
+  const got = codeOf(() => {
+    db.transaction(() => {
+      db.exec("INSERT INTO t VALUES (1)");
+      try {
+        db.transaction(() => {
+          db.exec("INSERT INTO t VALUES (2)");
+          db.interrupt();
+          throw new Mine("mine");
+        });
+      } catch (e) {
+        mine = e instanceof Mine;
+      }
+      it.close();
+      return 0;
+    });
+  });
+  assert(mine, "the nested one throws the program's error");
+  assert(got.startsWith("SQLITE_INTERRUPT"), got);
+  keepsWrites(db, path);
+}
+
+// SQLite undid the transaction itself, another was begun in its place, and the rollback of that one
+// is stopped by a second interrupt.
+export function test_a_stopped_rollback_of_a_lost_transaction() {
+  const [db, path] = inFile();
+  let it: RowIterator<N> | null = null;
+  const got = codeOf(() => {
+    db.transaction(() => {
+      db.exec("INSERT INTO t VALUES (1)");
+      codeOf(() => db.exec("INSERT OR ROLLBACK INTO t VALUES (1)"));
+      db.exec("INSERT INTO t VALUES (2)");
+      it = openRows(db);
+      db.interrupt();
+      return 0;
+    });
+  });
+  assert(got.startsWith("SQLITE_CONSTRAINT_PRIMARYKEY"), got);
+  it?.close();
+  keepsWrites(db, path);
+}
+
+// In a transaction of `begin()` a stopped nested one takes all of it with it, and `commit()` says so.
+export function test_a_stopped_nested_rollback_inside_begin() {
+  const [db, path] = inFile();
+  const it = openRows(db);
+  const tx = db.begin();
+  db.exec("INSERT INTO t VALUES (1)");
+  codeOf(() => {
+    db.transaction(() => {
+      db.exec("INSERT INTO t VALUES (2)");
+      db.interrupt();
+      return 0;
+    });
+  });
+  it.close();
+  assert(codeOf(() => tx.commit()).startsWith("SQLITE_ERROR"), "nothing to commit");
+  keepsWrites(db, path);
+}
+
+// With `begin()` the program sees that its rollback was stopped, and repeats it.
+export function test_a_stopped_rollback_after_begin_is_repeated() {
+  const [db, path] = inFile();
+  const it = openRows(db);
+  const tx = db.begin();
+  db.exec("INSERT INTO t VALUES (1)");
+  db.interrupt();
+  assert(codeOf(() => tx.rollback()).startsWith("SQLITE_INTERRUPT"), "stopped");
+  assert(db.inTransaction, "still open");
+  it.close();
+  assertEq(codeOf(() => tx.rollback()), "ok");
+  keepsWrites(db, path);
+}
+
+async function interruptsUntil(db: Database, done: shared<Atomic<bool>>) {
+  while (!done.load("acquire")) {
+    db.interrupt();
+    await yieldNow();
+  }
+}
+
+// Interrupts at any moment, from another task, while rows are read and each has its transaction:
+// a transaction that returned is in the table, one that threw is not.
+export async function test_interrupts_at_any_moment() {
+  const [db, path] = inFile();
+  const done = shared(new Atomic<bool>(false));
+  const other = spawn(interruptsUntil(db, done));
+  const kept: i64[] = [];
+  for (let i: i64 = 0; i < 400; i++) {
+    let it: RowIterator<N> | null = null;
+    if (i % 2 == 0) {
+      codeOf(() => {
+        it = db.prepare(THREE).iterate<N>();
+        it?.next();
+      });
+    }
+    if (
+      codeOf(() => {
+        db.transaction(() => {
+          db.exec(`INSERT INTO t VALUES (${100 + i})`);
+          codeOf(() => {
+            db.transaction(() => {
+              db.exec(`INSERT INTO t VALUES (${1000 + i})`);
+              return 0;
+            });
+          });
+          return 0;
+        });
+      }) ==
+      "ok"
+    ) {
+      kept.push(100 + i);
+    }
+    it?.close();
+  }
+  done.store(true, "release");
+  await other;
+  assert(!db.inTransaction, "no transaction is open");
+  const all = rows(db);
+  assertEq(all.filter((n) => n < 1000), kept);
+  // A nested one may have been undone alone, but is never there without the one around it.
+  assert(all.filter((n) => n >= 1000).every((n) => kept.includes(n - 900)), "none on its own");
+  db.exec("DELETE FROM t");
+  keepsWrites(db, path);
 }

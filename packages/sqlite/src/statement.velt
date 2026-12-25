@@ -46,10 +46,12 @@ export class Statement {
     }
     const s = this.#state;
     s.enter();
-    if (!s.open) {
-      const e = s.closedError();
-      s.leave();
-      return e;
+    if (!s.open || s.owes) {
+      const e = s.notReady();
+      if (e != null) {
+        s.leave();
+        return e;
+      }
     }
     return null;
   }
