@@ -4,6 +4,8 @@
 // `close()`; then every copy throws "SQLITE_MISUSE" (closing again does nothing). Closing the
 // database while statements exist is safe: they then throw "SQLITE_MISUSE".
 
+import { backup as backupOf } from "./backup";
+import { BackupOptions } from "./backup_options";
 import {
   close as closeState,
   exec as execOn,
@@ -108,6 +110,21 @@ export struct Database {
     }
   }
 
+  /**
+   * Copies the whole database to the file `path`, as it is when the copying ends; what was in the
+   * file is replaced. The database stays usable meanwhile: other tasks get their turn on this
+   * connection after every `opts.pages` pages. While one of them has a transaction open that has
+   * written, the backup waits, as it does for another connection's lock: after the database's
+   * `timeout` it throws "SQLITE_BUSY". So don't call it in a transaction that has written. After an
+   * error the file is as it was before.
+   */
+  backup(path: string, opts: BackupOptions = {}) {
+    const e = backupOf(this.handle, path, opts);
+    if (e != null) {
+      throw e;
+    }
+  }
+
   /** Closes the connection and releases the handle (later calls throw "SQLITE_MISUSE"). */
   close() {
     const e = closeState(this.handle);
@@ -125,4 +142,5 @@ export function open(path: string, opts: OpenOptions = {}): Database {
   return Database.open(path, opts);
 }
 
+export { BackupOptions } from "./backup_options";
 export { OpenOptions } from "./open_options";

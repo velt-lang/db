@@ -161,8 +161,8 @@ export class State {
   }
 }
 
-// `s` for a C function; a NUL in it is an error, as C would stop there.
-function cString(s: string): CString | SqliteError {
+/** `s` for a C function; a NUL in it is an error, as C would stop there. */
+export function cString(s: string): CString | SqliteError {
   try {
     return new CString(s);
   } catch (e) {
@@ -178,8 +178,8 @@ function errorIn(db: Ptr<sqlite3>, sql: string): SqliteError {
   return offset >= 0 ? new SqliteError(e.code, `${e.message} in ${sql} at offset ${offset}`) : e;
 }
 
-// What the last call on `db` failed with.
-function errorOf(db: Ptr<sqlite3>): SqliteError {
+/** What the last call on `db` failed with. */
+export function errorOf(db: Ptr<sqlite3>): SqliteError {
   // SAFETY: `db` is open.
   const code = unsafe { sqlite3_extended_errcode(db) };
   // SAFETY: SQLite's message is NUL-terminated and valid until the next call.

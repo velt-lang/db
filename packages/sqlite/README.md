@@ -43,7 +43,7 @@ pool and back would cost. Run a long query inside `spawn(...)`.
 - `Database` is a handle, so you can pass it around and capture it in handlers and tasks.
   Methods: `exec(sql)` (a script, no parameters), `prepare(sql): Statement`,
   `pragma(source): string` (first value, for example `"wal"`), `inTransaction`,
-  `transaction(fn)`, `begin(): Transaction` and `close()`.
+  `transaction(fn)`, `begin(): Transaction`, `backup(path, opts = {})` and `close()`.
 - `Statement`: `run(): RunResult { changes, lastInsertRowid }`, `get<T>(): T | null`,
   `all<T>(): T[]`, plus `runWith(params)`, `getWith<T>(params)` and `allWith<T>(params)`, and
   `close()`. `T` is usually inferred from the annotation (`const u: User | null = s.getWith(…)`).
@@ -74,6 +74,13 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   `fn` caught), it rolls back and throws that error: the transaction is all-or-nothing. Nested
   calls use savepoints: a failed inner transaction undoes only its own work.
   `begin()` returns a `Transaction` with `commit()` and `rollback()` for explicit control.
+- `backup(path, opts = {})` copies the whole database, in memory or in a file, to the file `path`,
+  replacing what it holds. Tasks go on using the database meanwhile: they get their turn after every
+  `pages` pages (default 1000; 0 copies all at once), and what they write is in the copy too.
+  `progress: (copied, total) => void` is called after each such step. The backup waits for locks up
+  to the database's `timeout`, then throws `SQLITE_BUSY`; a transaction open on this connection that
+  has written is such a lock, so don't call it inside one. A write of another connection makes the
+  copying start over. After an error the file is as it was before.
 - `SqliteError { code, message }`: `code` is SQLite's name, for example `"SQLITE_ERROR"`,
   `"SQLITE_CONSTRAINT_UNIQUE"`, `"SQLITE_BUSY"`, `"SQLITE_RANGE"` (parameters) or
   `"SQLITE_MISUSE"` (closed handle, several statements passed to `prepare`).
@@ -125,10 +132,11 @@ can't be used there).
 ## Layout
 
 - `src/lib.velt`: the API (re-exports); `src/database.velt`, `statement.velt`, `transaction.velt`,
-  `row_iterator.velt`, `run_result.velt`, `errors.velt`: one type each; `src/sqlite3.velt`: SQLite's
-  C functions, the only `declare c`s, with `src/connection.velt` (the handle and its gate), `src/book.velt` (its statement cache),
-  `src/info.velt` (what the cache remembers of a statement), `src/compiled.velt` (a stepped statement
-  and its current row) and `src/binder.velt` (its parameters).
+  `row_iterator.velt`, `run_result.velt`, `open_options.velt`, `backup_options.velt`, `errors.velt`:
+  one type each; `src/backup.velt`: the copying; `src/sqlite3.velt`: SQLite's C functions, the only
+  `declare c`s, with `src/connection.velt` (the handle and its gate), `src/book.velt` (its statement
+  cache), `src/info.velt` (what the cache remembers of a statement), `src/compiled.velt` (a stepped
+  statement and its current row) and `src/binder.velt` (its parameters).
 - `src/rows/`: rows read into types and parameters bound from them, by code generated for each type
   at compile time (`src/rows/generate/`).
 - `native/`: SQLite's amalgamation, unchanged; to update it, replace both files with a release's,
