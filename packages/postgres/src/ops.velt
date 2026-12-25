@@ -68,9 +68,11 @@ function mismatch(message: string): Failure {
   return failure("EMISMATCH", `row does not match the requested type: ${message}`);
 }
 
-// Every row of the whole reply `input` holds: the first thing wrong, of a value that could not be
-// read and a row that does not fit, is what's thrown.
-function allRows<T>(conn: Conn, input: Input): T[] {
+/**
+ * Every row of the whole reply `input` holds: the first thing wrong, of a value that could not be
+ * read and a row that does not fit, is what's thrown.
+ */
+export function allRows<T>(conn: Conn, input: Input): T[] {
   let out: T[] = [];
   let wrong: string | null = null;
   try {

@@ -20,6 +20,7 @@ import {
   selectAll,
   selectFirst,
 } from "./ops";
+import { PAGE_ROWS, poolRows } from "./iterate";
 import { limitsOf } from "./pool_limits";
 import { PoolOptions } from "./pool_options";
 import {
@@ -173,6 +174,17 @@ export struct Pool {
       release(pool, conn);
       throw e;
     }
+  }
+
+  /**
+   * The rows of `sql` one at a time: `for await (const u of db.iterate<User, i64[]>(sql, [1]))`. It
+   * asks the server for `page` rows and for the next ones when those are used up, so a result of any
+   * size takes the memory of one page. It runs on a connection of its own, in a transaction that
+   * commits after the last row, and rolls back if the loop is left before that or an error ends it.
+   * What the loop runs on the pool goes on other connections: with `max` 1 it would wait for ever.
+   */
+  iterate<T, P>(sql: string, params: P, page: i64 = PAGE_ROWS): AsyncGenerator<T, PgError> {
+    return poolRows<T, P>(this.handle, sql, params, page);
   }
 
   async queryOne<T, P>(sql: string, params: P): Promise<T | null> {

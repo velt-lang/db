@@ -246,6 +246,22 @@ export function execute(o: Out) {
   o.len = at + 10;
 }
 
+/** `Execute` of the portal `name`, for its next `rows` rows. */
+export function executePortal(o: Out, name: string, rows: i64) {
+  const at = o.begin(69);
+  o.cstr(name);
+  o.i32(rows);
+  o.end(at);
+}
+
+/** `Close` of the portal `name`, which is no error if there is none. */
+export function closePortal(o: Out, name: string) {
+  const at = o.begin(67);
+  o.u8(80);
+  o.cstr(name);
+  o.end(at);
+}
+
 /** `Sync`: the end of a request. */
 export function sync(o: Out) {
   o.room(5);

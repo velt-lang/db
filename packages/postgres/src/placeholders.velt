@@ -108,27 +108,43 @@ function nameEnd(b: u8[], from: i64): i64 {
   return i;
 }
 
+// The rewritten SQL while it is made. (A class rather than a closure: `rewriteNamed` can be reached from
+// where a lock is held, as far as the compiler can tell, and no function value may be called there.)
+class Rewriting {
+  private b: u8[];
+  private out: StringBuilder = new StringBuilder();
+  private names: string[] = [];
+  private copied: i64 = 0;
+
+  constructor(b: u8[]) {
+    this.b = b;
+  }
+
+  // Puts `$n` for the placeholder `b[from..to]`, its sigil first.
+  placeholder(from: i64, to: i64) {
+    this.out.append(this.b.utf8Slice(this.copied, from));
+    const name = this.b.utf8Slice(from + 1, to);
+    let place = (this.names.indexOf(name) as i64) + 1;
+    if (place == 0) {
+      this.names.push(name);
+      place = this.names.length as i64;
+    }
+    this.out.append(`$${place}`);
+    this.copied = to;
+  }
+
+  done(): Rewritten {
+    this.out.append(this.b.utf8Slice(this.copied, this.b.length as i64));
+    return { sql: this.out.toString(), names: this.names, problem: "" };
+  }
+}
+
 /** Rewrites `sql`'s named placeholders (see the module header). */
 export function rewriteNamed(sql: string): Rewritten {
   const b = utf8Encode(sql);
   const n = b.length as i64;
-  const out = new StringBuilder();
-  const names: string[] = [];
+  const out = new Rewriting(b);
   let pos: i64 = 0;
-  let copied: i64 = 0;
-  // Replaces the name `b[start..end]` (its sigil before it, at `pos`) with `$n`.
-  const placeholder = (start: i64, end: i64): void => {
-    out.append(b.utf8Slice(copied, pos));
-    const name = b.utf8Slice(start, end);
-    let place = (names.indexOf(name) as i64) + 1;
-    if (place == 0) {
-      names.push(name);
-      place = names.length as i64;
-    }
-    out.append(`$${place}`);
-    pos = end;
-    copied = end;
-  };
   while (pos < n) {
     const c = b[pos];
     const next = at(b, pos + 1);
@@ -160,14 +176,17 @@ export function rewriteNamed(sql: string): Rewritten {
         if (at(b, end) == 36) {
           pos = after(b, end + 1, b.slice(pos, end + 1));
         } else {
-          placeholder(pos + 1, end);
+          out.placeholder(pos, end);
+          pos = end;
         }
       }
     } else if (c == COLON) {
       if (next == 58) {
         pos += 2;
       } else if (identStart(next)) {
-        placeholder(pos + 1, nameEnd(b, pos + 1));
+        const end = nameEnd(b, pos + 1);
+        out.placeholder(pos, end);
+        pos = end;
       } else {
         pos++;
       }
@@ -180,6 +199,5 @@ export function rewriteNamed(sql: string): Rewritten {
       pos++;
     }
   }
-  out.append(b.utf8Slice(copied, n));
-  return { sql: out.toString(), names: names, problem: "" };
+  return out.done();
 }

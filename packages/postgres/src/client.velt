@@ -21,6 +21,7 @@ import {
   selectAll,
   selectFirst,
 } from "./ops";
+import { clientRows, PAGE_ROWS } from "./iterate";
 import { parseConfig } from "./config";
 import { openConnection } from "./startup";
 import { closeClient } from "./pool_state";
@@ -44,6 +45,17 @@ export struct Client {
   /** The first row, or null if there is none. */
   async queryOne<T, P>(sql: string, params: P): Promise<T | null> {
     return await queryFirst<T, P>(this.handle, this.generation, sql, params);
+  }
+
+  /**
+   * The rows of `sql` one at a time: `for await (const u of tx.iterate<User, i64[]>(sql, [1]))`. It
+   * asks the server for `page` rows and for the next ones when those are used up, so a result of any
+   * size takes the memory of one page. Needs an open transaction (`transaction`, `begin`), which the
+   * server keeps the rows for. The client is free in between: the loop may run other statements on it.
+   * It may be left at any time.
+   */
+  iterate<T, P>(sql: string, params: P, page: i64 = PAGE_ROWS): AsyncGenerator<T, PgError> {
+    return clientRows<T, P>(this.handle, this.generation, sql, params, page);
   }
 
   /** Runs `sql`; the number of rows it inserted, updated, deleted or returned. */

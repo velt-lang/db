@@ -37,6 +37,8 @@ The full guide: https://veltlang.com/docs/packages/postgres/.
     round trip (one message group with a single Sync, like pgx's `Batch`): the server runs
     them as one implicit transaction, so if one execution fails the whole batch throws that
     error and, outside a transaction, none of its writes are kept;
+  - `iterate<T, P>(sql, params, page = 500)`, for `for await`: the rows one at a time, for a result
+    too large for memory (below);
   - `cancel(): Promise<void>`, from another task, stops the statement that is running: it throws
     `"57014"` there and the client stays usable (below);
   - `begin(): Transaction`, `transaction(fn)`, `inTransaction`, and `close()`.
@@ -100,7 +102,7 @@ The full guide: https://veltlang.com/docs/packages/postgres/.
   for a connection while all `max` are busy before it throws `"ETIMEDOUT"`; a connection nobody
   used for `idleTimeout` is closed; one older than `maxLifetime` is closed once nobody uses it. A
   `Pool` has the same `query`/`queryOne`/`execute`/`select`/
-  `selectOne`/`run`/`batch`/`batchQuery`/`batchQueryOne`/`batchExecute` methods, each running on
+  `selectOne`/`run`/`batch`/`batchQuery`/`batchQueryOne`/`batchExecute`/`iterate` methods, each running on
   a free connection (waiting when all `max` are busy), plus `connect(): Client` (a dedicated
   connection; its `close()` returns it to the pool), `transaction(fn)` on a dedicated
   connection, `idleCount` and `end()`. Pools are safe to use from many spawned tasks.
@@ -249,6 +251,39 @@ statement is never sent twice: a session that ends after that check, or a reply 
 server ran the statement, fails the call with `"57P01"`, `"ECONNRESET"` or the like, and the server
 may have run and committed it.
 
+## Results of any size
+
+`query` holds every row at once. `iterate` asks the server for a page of rows, and for the next one
+when those are used up, so it holds at most one page:
+
+```ts
+import { createPool } from "postgres";
+
+struct Visit {
+  id: i64;
+  page: string;
+}
+
+async function main() {
+  const db = createPool({ url: "postgres://postgres:velt@127.0.0.1:5432/app" });
+  const sql = "SELECT id, page FROM visits WHERE id > $1 ORDER BY id";
+  for await (const v of db.iterate<Visit, i64[]>(sql, [1000])) {
+    console.log(`${v.id} ${v.page}`);
+  }
+  db.end();
+}
+```
+
+- **On a pool** it takes a connection of its own and runs the statement in a transaction, which
+  commits after the last row. Leaving the loop earlier, or an error, rolls back; that matters for an
+  `INSERT … RETURNING`. What the loop itself runs on the pool goes on other connections, so with
+  `max: 1` it would wait for ever.
+- **On a client** it needs an open transaction, which the server keeps the rows for
+  (`db.transaction`, `begin`); otherwise it throws `"EINVAL"`. Each page is a request of its own, so
+  other statements on the client go in between, also from inside the loop. Leaving the loop early
+  closes what the server kept.
+- Each page is a round trip. For a result that fits in memory `query` is quicker.
+
 ## LISTEN and NOTIFY
 
 ```ts
@@ -301,6 +336,7 @@ reads its own reply.
 ## Layout and tests
 
 - `src/lib.velt`: the API (re-exports); `client.velt`, `pool.velt`, `transaction.velt`, `copy_reader.velt`,
+  `iterate.velt` and `portal.velt` (rows a page at a time),
   `copy_writer.velt`, `errors.velt`: the public types.
 - The connection: `line.velt` (the state behind its lock) and `sent.velt`, `failure.velt`, `failure_log.velt`,
   `connection.velt` (requests), `ops.velt` (what `Client` and `Pool` share), `builder.velt`,
@@ -319,7 +355,7 @@ reads its own reply.
   `pg_type.velt`, `values.velt`, `temporal.velt`, `network.velt`, `array_json.velt`, `json_params.velt`.
 - `tests/`: `velt test` in this directory. `values`, `auth`, `config`, `placeholders`,
   `fake_server`, `negotiation`, `abandon`, `line`, `wire`, `encoder`, `statement_cache` and
-  `waiter_line`, `pool_limits`, `cancel` and `listener` need no server for most of what they test; the rest need one: set `VELT_TEST_PG_URL`
+  `waiter_line`, `pool_limits`, `cancel`, `iterate` and `listener` need no server for most of what they test; the rest need one: set `VELT_TEST_PG_URL`
   (`postgres://user:password@host/db`), without which they do nothing. `VELT_TEST_PG_MD5_URL`,
   `VELT_TEST_PG_SCRAM_URL`, `VELT_TEST_PG_PASSWORD_URL` (cleartext) and `VELT_TEST_PG_TLS_URL`
   add the password exchanges and TLS;

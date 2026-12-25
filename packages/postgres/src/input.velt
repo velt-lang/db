@@ -186,6 +186,11 @@ export class Input {
     return errorFields(this.buffer.bytes, p + 5, p + this.errorSize);
   }
 
+  /** Whether the execution stopped at the number of rows asked for, so there may be more. */
+  get suspended(): bool {
+    return this.completeAt >= 0 && this.buffer.bytes[this.completeAt] == PORTAL_SUSPENDED;
+  }
+
   /** The count in the reply's last `CommandComplete`. */
   affected(): i64 {
     const p = this.completeAt;
