@@ -32,6 +32,8 @@ export class PgConfig {
    * when it is set, else 30 seconds.
    */
   startupTimeoutMs: i64 = 30000;
+  /** `statement_timeout`, in milliseconds: after that the server stops a statement; 0 for never. */
+  statementTimeoutMs: i64 | null = null;
   sslMode: u8 = SSL_PREFER;
   /** The contents of the `sslrootcert` file, or "". */
   rootCert: string = "";
@@ -153,6 +155,14 @@ function option(c: PgConfig, key: string, value: string) {
       if (n > 0) {
         c.startupTimeoutMs = n * 1000;
       }
+      break;
+    }
+    case "statement_timeout": {
+      const n = decimal(value);
+      if (n < 0 || n > 2147483647) {
+        throw bad("invalid value for option `statement_timeout`");
+      }
+      c.statementTimeoutMs = n;
       break;
     }
     case "sslmode":

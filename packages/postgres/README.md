@@ -22,7 +22,8 @@ The full guide: https://veltlang.com/docs/packages/postgres/.
 
 - `connect(url): Promise<Client>`. `url` is `postgres://user:password@host:port/db?options` or
   a libpq string (`host=… user=… dbname=…`). Supported options include `connect_timeout`,
-  `application_name` and `sslmode`.
+  `application_name`, `sslmode` and `statement_timeout`: milliseconds after which the server stops
+  a statement, which then throws `"57014"` and leaves its connection usable.
 - `Client` is a handle, so you can pass it around and capture it in tasks. Concurrent
   queries on one client are pipelined on its connection. Methods:
   - `query<T, P>(sql, params): T[]`, `queryOne<T, P>(sql, params): T | null`,
@@ -36,6 +37,8 @@ The full guide: https://veltlang.com/docs/packages/postgres/.
     round trip (one message group with a single Sync, like pgx's `Batch`): the server runs
     them as one implicit transaction, so if one execution fails the whole batch throws that
     error and, outside a transaction, none of its writes are kept;
+  - `cancel(): Promise<void>`, from another task, stops the statement that is running: it throws
+    `"57014"` there and the client stays usable (below);
   - `begin(): Transaction`, `transaction(fn)`, `inTransaction`, and `close()`.
 - **Prepared statements** are cached per connection (256 per connection, least recently used
   evicted), so repeating a query costs one round trip.
@@ -197,6 +200,35 @@ runtime drop a task (nothing does today), its values are dropped and neither its
 pool may open another; a one-statement call's connection goes back once its reply is read; but a
 `Client` from `pool.connect()` is a Copy handle with nothing to drop, so its connection never goes
 back.
+
+So a statement that may take too long needs a limit on the server, or it keeps its connection busy
+although nobody waits for it any more: put `statement_timeout` in the URL for all of them, or call
+`cancel()` on the client:
+
+```ts
+import { connect } from "postgres";
+import { timeout, TimeoutError } from "velt/task";
+
+async function main() {
+  const db = await connect("postgres://app@localhost/app");
+  try {
+    await timeout(db.run("SELECT pg_sleep(60)"), 1000);
+  } catch (e) {
+    if (e instanceof TimeoutError) {
+      await db.cancel(); // the statement ends now, not in 59 s
+    }
+  }
+  db.close();
+}
+```
+
+`cancel()` opens a short connection of its own, as the protocol asks, encrypted like the client's, and
+resolves once the server has taken the request; with nothing running it does nothing. Of statements
+sent together it stops only the running one. The server gives no answer, so a statement that ends at
+that very moment isn't stopped, and one started right behind it may be instead: wait for the first
+one's outcome before the next. A pooled client closed while its `cancel()` is under way is dropped
+rather than reused. A proxy may pass on no key for it; then it throws `"ENOTSUP"`. (PgBouncer passes
+it on, but refuses `statement_timeout` unless it is among its `ignore_startup_parameters`.)
 
 A pool looks at an idle connection's socket before it hands it out (a read that doesn't wait), so
 one whose session the server ended while it was idle (its FATAL `"57P01"` has come, or the socket
