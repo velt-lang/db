@@ -43,11 +43,7 @@ Rust's.
 
 ## Releasing sqlite
 
-<<<<<<< HEAD
-`sqlite` is published with SQLite built for its six targets: the files of the release `sqlite-v<version>`,
-=======
 `velt/db/sqlite` is published with SQLite built for its six targets: the files of the release `sqlite-v<version>`,
->>>>>>> origin/claude/velt-db-names
 where `native.prebuilt` in its `package.velt` points. The workflow
 [release sqlite](.github/workflows/release-sqlite.yml) makes them, started by hand on `main`. As it is
 it only builds and lists the files. With `publish` it creates the tag and the release and then runs
