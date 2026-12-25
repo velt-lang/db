@@ -71,6 +71,16 @@ The full guide: https://veltlang.com/docs/packages/redis/.
     (members), `sscanBytes(key, opts)` (`u8[]`), `hscan(key, opts)` (`[field, value]`),
     `hscanBytes(key, opts)` (`[string, u8[]]`), `zscan(key, opts)` (`ZMember`), all with `opts:
     ScanOptions { match?, count?, type? } = {}` and for `for await`: below.
+  - Streams: `xadd(key, fields, opts: XAddOptions { id?, maxlen?, approximate?, nomkstream? } = {}):
+    string | null` (the id), `xrange(key, start, end, count?)`, `xrevrange(key, end, start, count?)`
+    (`StreamEntry<string>[]`), `xread(streams, opts: XReadOptions { count?, block? } = {}):
+    Map<string, StreamEntry<string>[]>`, `xlen(key)`, `xdel(key, ids)`, `xtrim(key, maxlen,
+    approximate?)` (`i64`). Groups: `xgroupCreate(key, group, start, mkstream?): bool`,
+    `xgroupDestroy(key, group): bool`, `xreadgroup(group, consumer, streams, opts: XReadGroupOptions
+    { count?, block?, noack? } = {})`, `xack(key, group, ids): i64`, `xpending(key, group):
+    PendingSummary { count, first, last, consumers }`, `xautoclaim(key, group, consumer, minIdleMs,
+    start, count?): Claimed<string> { next, entries, deleted }`. The calls that read have a `Bytes`
+    form (`StreamEntry<u8[]>`): below.
   - Lua scripts: `eval(script, keys, args): RedisReply`, `evalsha(sha, keys, args)`,
     `scriptLoad(script): string`, and `RedisScript` for one that is used again: below.
   - `call(args): RedisReply` runs any command (`args[0]` is its name); `args` is a `string[]`, or a
@@ -141,8 +151,9 @@ connection is reopened automatically: commands already sent on it throw `RedisEr
 (they may have run, so they are not resent); later commands wait while the client reconnects with
 exponential backoff (50 ms doubling to 2 s, for up to 10 s; then they throw the connect error and
 the next command tries again). Messages are pulled with `next()` or `for await`. The text of status
-and error replies is always a string (invalid bytes there read as U+FFFD). `getdel`, `getex`, `exat`
-and `pxat` need Redis 6.2; everything else works from 6.0 on. Not available on WebAssembly.
+and error replies is always a string (invalid bytes there read as U+FFFD). `getdel`, `getex`,
+`exat`, `pxat`, `nomkstream` and `xautoclaim` need Redis 6.2; everything else works from 6.0 on. Not
+available on WebAssembly.
 
 ## Waiting for an element of a list
 
@@ -176,6 +187,37 @@ then (`"ECONNRESET"`), no one has it. Work that must not be lost goes through a 
 To stop waiting, use `seconds`. A `timeout(redis.blpop(…), ms)` leaves the call running unseen, and
 it takes the next element with it. A call whose task is dropped, such as a request whose client
 left, ends: its connection is closed and the next element stays on the list.
+
+## Streams
+
+A stream keeps its entries, and a group shares them out among consumers: work that must not be lost.
+
+```ts
+import { connect } from "redis";
+
+async function main() {
+  const redis = await connect("redis://127.0.0.1:6379");
+  await redis.xgroupCreate("orders", "billing", "0", true); // false if it is there already
+  await redis.xadd("orders", new Map([["item", "book"]]));
+
+  const news = new Map([["orders", ">"]]); // what no consumer has got yet
+  const got = await redis.xreadgroup("billing", "worker-1", news, { count: 10, block: 5000 });
+  for (const entry of got.get("orders") ?? []) {
+    console.log(`${entry.id}: ${entry.fields?.get("item")}`);
+    await redis.xack("orders", "billing", [entry.id]);
+  }
+  redis.close();
+}
+```
+
+An entry stays pending for its consumer until `xack`. So one that got lost on the way is not gone:
+`xreadgroup` with the id `"0"` instead of `">"` gives a consumer what is pending for it, and
+`xautoclaim` takes over what a consumer that is gone left behind. With `block` (milliseconds, `0`
+for ever) a call waits on a connection of its own, as `blpop` does.
+
+`StreamEntry { id; fields }`: `fields` is null for an entry that was deleted while it was pending.
+Redis allows a field name twice in one entry; the `Map` keeps the last value of it. `call(["XRANGE",
+…])` gives them all.
 
 ## Going through a large collection
 
@@ -283,9 +325,10 @@ throws `"ECONNRESET"` and changed nothing.
   be UTF-8; `src/connection.velt`: TCP or TLS, the handshake and reconnecting;
   `src/read_buffer.velt`: what has arrived; `src/multiplex.velt`, `line.velt`, `reader.velt`,
   `slot.velt`, `waiting.velt`, `outcome.velt`, `failure.velt`: one connection shared by every task;
-  `src/run.velt`: one command; `src/blocking.velt`: commands that wait; `src/scan.velt`: the scan
-  loops; `src/subscription.velt`: a subscriber's names and the changes to them; `src/inbox.velt`:
-  its messages; `src/waiting_next.velt`: a call that waits for one; `src/backoff.velt`: the waits
+  `src/run.velt`: one command; `src/blocking.velt`: commands that wait; `src/stream_types.velt`,
+  `stream_args.velt`, `stream_reply.velt`: streams; `src/scan.velt`: the scan loops;
+  `src/subscription.velt`: a subscriber's names and the changes to them; `src/inbox.velt`: its
+  messages; `src/waiting_next.velt`: a call that waits for one; `src/backoff.velt`: the waits
   between attempts.
 - `tests/`: `velt test` in this directory. `bytes.test.velt` has the values that are bytes,
   `resubscribe.test.velt` lost subscribers. Most need a server: set `VELT_TEST_REDIS_URL`

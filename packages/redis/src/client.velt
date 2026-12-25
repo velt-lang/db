@@ -40,7 +40,24 @@ import {
   SetOptions,
   ZMember,
 } from "./types";
-import { runBlocking } from "./blocking";
+import { runBlocking, runMaybeBlocking } from "./blocking";
+import { claimArgs, rangeArgs, xaddPayload, xreadArgs, xreadgroupArgs } from "./stream_args";
+import {
+  byteValues,
+  replyClaimed,
+  replyEntries,
+  replyPending,
+  replyStreams,
+  textValues,
+} from "./stream_reply";
+import {
+  Claimed,
+  PendingSummary,
+  StreamEntry,
+  XAddOptions,
+  XReadGroupOptions,
+  XReadOptions,
+} from "./stream_types";
 import { getExArgs, scoreRangeArgs, setPayload } from "./args";
 import { run, runPairs, runWith } from "./run";
 import { scanBytes, scanBytesPairs, scanMembers, scanPairs, scanTexts } from "./scan";
@@ -524,6 +541,197 @@ export struct RedisClient {
   /** Every member of a sorted set with its score, a page at a time (as `scan`), in no order. */
   zscan(key: string, opts: ScanOptions = {}): AsyncGenerator<ZMember, RedisError> {
     return scanMembers(this.handle, key, opts);
+  }
+
+  // --- Streams ---
+
+  /** Adds an entry with these fields; its id. Null only with `nomkstream`, without a stream. */
+  async xadd<V extends (string | u8[])>(
+    key: string,
+    fields: Map<string, V>,
+    opts: XAddOptions = {},
+  ): Promise<string | null> {
+    return replyText(await send(this.handle, xaddPayload(key, fields, opts), 1, ONE), "call");
+  }
+
+  /** Entries from id `start` to `end`, oldest first ("-" and "+": the first and the last). */
+  async xrange(
+    key: string,
+    start: string,
+    end: string,
+    count: i64 | null = null,
+  ): Promise<StreamEntry<string>[]> {
+    const r = await run(this.handle, rangeArgs("XRANGE", key, start, end, count));
+    return replyEntries(r, textValues("xrangeBytes"));
+  }
+
+  /** `xrange` with the values as the bytes that are stored. */
+  async xrangeBytes(
+    key: string,
+    start: string,
+    end: string,
+    count: i64 | null = null,
+  ): Promise<StreamEntry<u8[]>[]> {
+    const r = await run(this.handle, rangeArgs("XRANGE", key, start, end, count));
+    return replyEntries(r, byteValues);
+  }
+
+  /** `xrange` from the other end, newest first: `xrevrange(key, "+", "-", 1)` is the last entry. */
+  async xrevrange(
+    key: string,
+    end: string,
+    start: string,
+    count: i64 | null = null,
+  ): Promise<StreamEntry<string>[]> {
+    const r = await run(this.handle, rangeArgs("XREVRANGE", key, end, start, count));
+    return replyEntries(r, textValues("xrevrangeBytes"));
+  }
+
+  /** `xrevrange` with the values as the bytes that are stored. */
+  async xrevrangeBytes(
+    key: string,
+    end: string,
+    start: string,
+    count: i64 | null = null,
+  ): Promise<StreamEntry<u8[]>[]> {
+    const r = await run(this.handle, rangeArgs("XREVRANGE", key, end, start, count));
+    return replyEntries(r, byteValues);
+  }
+
+  async xlen(key: string): Promise<i64> {
+    return replyInt(await run(this.handle, ["XLEN", key]));
+  }
+
+  /** Deletes entries; the number that were there. */
+  async xdel(key: string, ids: string[]): Promise<i64> {
+    return replyInt(await run(this.handle, ["XDEL", key, ...ids]));
+  }
+
+  /** Keeps the newest `maxlen` entries, or about as many with `approximate`; the number deleted. */
+  async xtrim(key: string, maxlen: i64, approximate: bool = false): Promise<i64> {
+    const limit = approximate ? ["MAXLEN", "~", `${maxlen}`] : ["MAXLEN", `${maxlen}`];
+    return replyInt(await run(this.handle, ["XTRIM", key, ...limit]));
+  }
+
+  /**
+   * Entries after the given id of each stream (`"0"`: all, `"$"`: only ones added from now on), by
+   * key; a stream without any is left out. With `block` it waits for one, on a connection of its own
+   * as `blpop` does.
+   */
+  async xread(
+    streams: Map<string, string>,
+    opts: XReadOptions = {},
+  ): Promise<Map<string, StreamEntry<string>[]>> {
+    const r = await runMaybeBlocking(this.handle, xreadArgs(streams, opts), opts.block ?? null);
+    return replyStreams(r, textValues("xreadBytes"));
+  }
+
+  /** `xread` with the values as the bytes that are stored. */
+  async xreadBytes(
+    streams: Map<string, string>,
+    opts: XReadOptions = {},
+  ): Promise<Map<string, StreamEntry<u8[]>[]>> {
+    const r = await runMaybeBlocking(this.handle, xreadArgs(streams, opts), opts.block ?? null);
+    return replyStreams(r, byteValues);
+  }
+
+  /**
+   * `xread` for one `consumer` of a `group`: with the id `">"`, entries that no consumer has got yet.
+   * Each stays pending for this consumer until `xack`; so one that is lost on the way (a connection
+   * that broke, a value that is not text) is not gone: read it again with the id `"0"`, which gives
+   * what is pending for the consumer, or let `xautoclaim` take it over.
+   */
+  async xreadgroup(
+    group: string,
+    consumer: string,
+    streams: Map<string, string>,
+    opts: XReadGroupOptions = {},
+  ): Promise<Map<string, StreamEntry<string>[]>> {
+    const args = xreadgroupArgs(group, consumer, streams, opts);
+    const r = await runMaybeBlocking(this.handle, args, opts.block ?? null);
+    return replyStreams(r, textValues("xreadgroupBytes"));
+  }
+
+  /** `xreadgroup` with the values as the bytes that are stored. */
+  async xreadgroupBytes(
+    group: string,
+    consumer: string,
+    streams: Map<string, string>,
+    opts: XReadGroupOptions = {},
+  ): Promise<Map<string, StreamEntry<u8[]>[]>> {
+    const args = xreadgroupArgs(group, consumer, streams, opts);
+    const r = await runMaybeBlocking(this.handle, args, opts.block ?? null);
+    return replyStreams(r, byteValues);
+  }
+
+  /** The group is done with these entries; the number that were pending. */
+  async xack(key: string, group: string, ids: string[]): Promise<i64> {
+    return replyInt(await run(this.handle, ["XACK", key, group, ...ids]));
+  }
+
+  /**
+   * Makes a group that starts after the id `start` (`"0"`: at the first entry, `"$"`: at the next one
+   * added); false if there is one of that name. `mkstream` makes the stream too if there is none.
+   */
+  async xgroupCreate(
+    key: string,
+    group: string,
+    start: string,
+    mkstream: bool = false,
+  ): Promise<bool> {
+    const args = ["XGROUP", "CREATE", key, group, start];
+    if (mkstream) {
+      args.push("MKSTREAM");
+    }
+    try {
+      await run(this.handle, args);
+      return true;
+    } catch (e) {
+      if (e.code == "BUSYGROUP") {
+        return false;
+      }
+      throw e;
+    }
+  }
+
+  /** Deletes a group and what is pending in it; whether there was one. */
+  async xgroupDestroy(key: string, group: string): Promise<bool> {
+    return replyInt(await run(this.handle, ["XGROUP", "DESTROY", key, group])) == 1;
+  }
+
+  /** What the group has handed out and nobody acknowledged. */
+  async xpending(key: string, group: string): Promise<PendingSummary> {
+    return replyPending(await run(this.handle, ["XPENDING", key, group]));
+  }
+
+  /**
+   * Takes over for `consumer` entries that have been pending for `minIdleMs` milliseconds or more,
+   * such as those of a consumer that is gone. It looks from the id `start` on (`"0"` first, then the
+   * `next` of the call before), at `count` entries or so (100 if left out).
+   */
+  async xautoclaim(
+    key: string,
+    group: string,
+    consumer: string,
+    minIdleMs: i64,
+    start: string,
+    count: i64 | null = null,
+  ): Promise<Claimed<string>> {
+    const r = await run(this.handle, claimArgs(key, group, consumer, minIdleMs, start, count));
+    return replyClaimed(r, textValues("xautoclaimBytes"));
+  }
+
+  /** `xautoclaim` with the values as the bytes that are stored. */
+  async xautoclaimBytes(
+    key: string,
+    group: string,
+    consumer: string,
+    minIdleMs: i64,
+    start: string,
+    count: i64 | null = null,
+  ): Promise<Claimed<u8[]>> {
+    const r = await run(this.handle, claimArgs(key, group, consumer, minIdleMs, start, count));
+    return replyClaimed(r, byteValues);
   }
 
   // --- Scripts ---

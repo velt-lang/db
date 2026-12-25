@@ -1,4 +1,4 @@
-// redis (internal): commands that wait on the server (`blpop`, `brpop`), on connections of their own.
+// redis (internal): commands that wait on the server (`blpop`, `xread` with `block`), on connections of their own.
 //
 // Redis answers one connection's commands in order, so one that waits holds up all that come after
 // it. Each such call therefore gets a connection to itself. The client keeps a few for later calls
@@ -60,6 +60,15 @@ export async function runBlocking(client: Client, args: string[]): Promise<RawRe
     // `close()` ended it.
     throw isClosed(client) ? closedHandle() : e;
   }
+}
+
+/** `runBlocking` if the command has a time to wait (`block`), else on the client's own connection. */
+export async function runMaybeBlocking(
+  client: Client,
+  args: string[],
+  block: i64 | null,
+): Promise<RawReply> {
+  return block == null ? await run(client, args) : await runBlocking(client, args);
 }
 
 /** An idle connection of `client` for commands that wait, or a new one. */

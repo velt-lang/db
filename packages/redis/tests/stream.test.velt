@@ -1,0 +1,271 @@
+// Streams and their groups, against a real server ($VELT_TEST_REDIS_URL; the tests that need it
+// return at once without it).
+import { connect, RedisClient, RedisError, StreamEntry } from "../src/lib";
+import { replyClaimed, replyStreams, textValues } from "../src/stream_reply";
+import { Parser } from "../src/resp";
+import { RawReply } from "../src/raw_reply";
+import { redisUrl, freshPrefix, cleanup } from "./support/redis";
+import { utf8Encode } from "velt/encoding";
+
+function one(field: string, value: string): Map<string, string> {
+  const m = new Map<string, string>();
+  m.set(field, value);
+  return m;
+}
+
+function shown(es: StreamEntry<string>[] | undefined): string {
+  return (es ?? [])
+    .map((e) => {
+      const fields = e.fields;
+      if (fields == null) {
+        return `${e.id} deleted`;
+      }
+      const parts: string[] = [];
+      for (const [k, v] of fields) {
+        parts.push(`${k}=${v}`);
+      }
+      return `${e.id} ${parts.join(",")}`;
+    })
+    .join("; ");
+}
+
+async function codeOf(p: Promise<i64, RedisError>): Promise<string> {
+  try {
+    return `${await p}`;
+  } catch (e) {
+    return e.code;
+  }
+}
+
+async function sizeOf(p: Promise<Map<string, StreamEntry<string>[]>, RedisError>): Promise<i64> {
+  return (await p).size as i64;
+}
+
+export async function test_adding_and_reading() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const s = `${p}s`;
+  assertEq(await c.xadd(s, one("a", "1"), { nomkstream: true }), null);
+  assertEq(await c.xadd(s, one("a", "1"), { id: "1-1" }), "1-1");
+  const two = one("b", "2");
+  two.set("c", "é");
+  assertEq(await c.xadd(s, two, { id: "2-0" }), "2-0");
+  const made = await c.xadd(s, one("d", "4")) ?? "";
+  assert(made.includes("-") && made != "2-0", made);
+  assertEq(await c.xlen(s), 3);
+  assertEq(shown(await c.xrange(s, "-", "2")), "1-1 a=1; 2-0 b=2,c=é");
+  assertEq(shown(await c.xrange(s, "-", "+", 1)), "1-1 a=1");
+  assertEq(shown(await c.xrevrange(s, "2", "-")), "2-0 b=2,c=é; 1-1 a=1");
+  assertEq(shown(await c.xrange(`${p}none`, "-", "+")), "");
+
+  const from = one(s, "1-1");
+  from.set(`${p}none`, "0");
+  const got = await c.xread(from, { count: 1 });
+  assertEq(got.size, 1);
+  assertEq(shown(got.get(s)), "2-0 b=2,c=é");
+  assertEq(await sizeOf(c.xread(one(s, "$"))), 0);
+  assertEq(await sizeOf(c.xread(one(s, "$"), { block: 20 })), 0);
+
+  // A field name twice in one entry: the map keeps the last value, `call` gives both.
+  const twice = `${p}twice`;
+  await c.call(["XADD", twice, "1-0", "f", "1", "f", "2"]);
+  assertEq(shown(await c.xrange(twice, "-", "+")), "1-0 f=2");
+  const all = (await c.call(["XRANGE", twice, "-", "+"])).items[0].items[1].asStrings();
+  assertEq(all, ["f", "1", "f", "2"]);
+  await c.del([twice]);
+
+  assertEq(await c.xdel(s, ["1-1", "9-9"]), 1);
+  await c.xadd(s, one("e", "5"), { maxlen: 2 });
+  assertEq(await c.xlen(s), 2);
+  await c.xadd(s, one("f", "6"), { maxlen: 1000, approximate: true });
+  assertEq(await c.xlen(s), 3);
+  assertEq(await c.xtrim(s, 1), 2);
+  assertEq(await c.xtrim(s, 1, true), 0);
+  assertEq(await cleanup(c, p), 1);
+  c.close();
+}
+
+export async function test_values_that_are_bytes() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const s = `${p}s`;
+  const fields = new Map<string, u8[]>();
+  fields.set("f", [255u8, 0u8]);
+  await c.xadd(s, fields, { id: "1-0" });
+  assertEq((await c.xrangeBytes(s, "-", "+"))[0].fields?.get("f"), [255, 0]);
+  assertEq((await c.xrevrangeBytes(s, "+", "-"))[0].fields?.get("f"), [255, 0]);
+  assertEq((await c.xreadBytes(one(s, "0"))).get(s)?.[0].fields?.get("f"), [255, 0]);
+  let error = "no error";
+  try {
+    await c.xrange(s, "-", "+");
+  } catch (e) {
+    error = `${e.code}: ${e.message}`;
+  }
+  assertEq(error, "ENOTUTF8: the value is not UTF-8 text: read it with xrangeBytes");
+
+  // An entry of a group that is not text is not lost: it is pending.
+  assertEq(await c.xgroupCreate(s, "g", "0"), true);
+  let code = "no error";
+  try {
+    await c.xreadgroup("g", "me", one(s, ">"));
+  } catch (e) {
+    code = e.code.clone();
+  }
+  assertEq(code, "ENOTUTF8");
+  const again = await c.xreadgroupBytes("g", "me", one(s, "0"));
+  assertEq(again.get(s)?.[0].fields?.get("f"), [255, 0]);
+  const claimed = await c.xautoclaimBytes(s, "g", "you", 0, "0");
+  assertEq(claimed.entries[0].fields?.get("f"), [255, 0]);
+  assertEq(await cleanup(c, p), 1);
+  c.close();
+}
+
+export async function test_a_group() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const s = `${p}s`;
+  assertEq(await codeOf(c.xack(s, "g", ["1-0"])), "0");
+  assertEq(await c.xgroupCreate(s, "g", "$", true), true);
+  assertEq(await c.xgroupCreate(s, "g", "$"), false);
+  const none = await c.xpending(s, "g");
+  assertEq(`${none.count} ${none.first} ${none.last} ${none.consumers.size}`, "0 null null 0");
+  for (let i = 1; i <= 4; i++) {
+    await c.xadd(s, one("n", `${i}`), { id: `${i}-0` });
+  }
+  assertEq(
+    shown((await c.xreadgroup("g", "a", one(s, ">"), { count: 2 })).get(s)),
+    "1-0 n=1; 2-0 n=2",
+  );
+  assertEq(shown((await c.xreadgroup("g", "b", one(s, ">"), { count: 1 })).get(s)), "3-0 n=3");
+  assertEq(shown((await c.xreadgroup("g", "b", one(s, ">"), { noack: true })).get(s)), "4-0 n=4");
+  assertEq(await sizeOf(c.xreadgroup("g", "b", one(s, ">"))), 0);
+  const some = await c.xpending(s, "g");
+  assertEq(`${some.count} ${some.first} ${some.last}`, "3 1-0 3-0");
+  assertEq(some.consumers.get("a"), 2);
+  assertEq(some.consumers.get("b"), 1);
+
+  assertEq(await c.xack(s, "g", ["1-0", "9-0"]), 1);
+  await c.xdel(s, ["2-0"]);
+  // Pending, but deleted.
+  assertEq(shown((await c.xreadgroup("g", "a", one(s, "0"))).get(s)), "2-0 deleted");
+  const claimed = await c.xautoclaim(s, "g", "c", 0, "0", 10);
+  assertEq(claimed.next, "0-0");
+  assertEq(shown(claimed.entries), "3-0 n=3");
+  assertEq(shown((await c.xreadgroup("g", "c", one(s, "0"))).get(s)?.slice(0, 1)), "3-0 n=3");
+  assertEq((await c.xautoclaim(s, "g", "d", 3600000, "0")).entries.length, 0);
+
+  assertEq(await c.xgroupDestroy(s, "g"), true);
+  assertEq(await c.xgroupDestroy(s, "g"), false);
+  let code = "no error";
+  try {
+    await c.xreadgroup("g", "a", one(s, ">"));
+  } catch (e) {
+    code = e.code.clone();
+  }
+  assertEq(code, "NOGROUP");
+  assertEq(await cleanup(c, p), 1);
+  c.close();
+}
+
+// A reader that waits holds up no other command, and wakes for what is added.
+export async function test_waiting_for_an_entry() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const s = `${p}s`;
+  await c.xadd(s, one("n", "0"), { id: "1-0" });
+  const reading = spawn(c.xread(one(s, "1-0"), { block: 0 }));
+  assertEq(await c.ping(), "PONG");
+  await c.xadd(s, one("n", "1"), { id: "2-0" });
+  assertEq(shown((await reading).get(s)), "2-0 n=1");
+  assertEq(await cleanup(c, p), 1);
+  c.close();
+}
+
+async function consumer(c: RedisClient, s: string, name: string): Promise<i64> {
+  let done: i64 = 0;
+  while (true) {
+    const got = (await c.xreadgroup("g", name, one(s, ">"), { count: 5, block: 200 })).get(s) ?? [];
+    if (got.length == 0) {
+      return done;
+    }
+    done += await c.xack(s, "g", got.map((e) => e.id));
+  }
+}
+
+export async function test_many_consumers_share_a_stream() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const s = `${p}s`;
+  await c.xgroupCreate(s, "g", "0", true);
+  const tasks: Promise<i64, RedisError>[] = [];
+  for (let i = 0; i < 10; i++) {
+    tasks.push(spawn(consumer(c, s, `c${i}`)));
+  }
+  for (let i = 0; i < 500; i++) {
+    await c.xadd(s, one("n", `${i}`));
+  }
+  let done: i64 = 0;
+  for (const n of await Promise.all(tasks)) {
+    done += n;
+  }
+  assertEq(done, 500);
+  assertEq((await c.xpending(s, "g")).count, 0);
+  assertEq(await cleanup(c, p), 1);
+  c.close();
+}
+
+function parsed(wire: string): RawReply {
+  const parser = new Parser();
+  const b = utf8Encode(wire);
+  let pos: i64 = 0;
+  while (!parser.complete) {
+    const used = parser.step(b, pos, b.length as i64);
+    assert(used > 0, parser.error);
+    pos += used;
+  }
+  return parser.take();
+}
+
+// The two forms of `XAUTOCLAIM`'s reply: Redis 6.2 has nil for an entry that was deleted, Redis 7
+// lists its id. And replies that are not what the command promises.
+export function test_replies_of_other_servers() {
+  const entry = "*2\r\n$3\r\n1-0\r\n*2\r\n$1\r\nf\r\n$1\r\nv\r\n";
+  const old = replyClaimed(parsed(`*2\r\n$3\r\n0-0\r\n*2\r\n*-1\r\n${entry}`), textValues("x"));
+  assertEq(shown(old.entries), "1-0 f=v");
+  assertEq(old.deleted.length, 0);
+  const now = replyClaimed(
+    parsed(`*3\r\n$3\r\n5-0\r\n*1\r\n${entry}*1\r\n$3\r\n2-0\r\n`),
+    textValues("x"),
+  );
+  assertEq(now.next, "5-0");
+  assertEq(now.deleted, ["2-0"]);
+  for (const wire of [":1\r\n", "*1\r\n:1\r\n", "*1\r\n*1\r\n$1\r\nk\r\n"]) {
+    let code = "no error";
+    try {
+      replyStreams(parsed(wire), textValues("x"));
+    } catch (e) {
+      code = e instanceof RedisError ? e.code.clone() : "another error";
+    }
+    assertEq(code, "EPROTO");
+  }
+}

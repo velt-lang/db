@@ -1,0 +1,58 @@
+// The types of the stream commands: entries, what is pending, and options.
+
+/**
+ * An entry of a stream. `fields` are its fields and values, as `string` or, from the `Bytes` calls,
+ * `u8[]` (of a field that is there twice, the last); null if the entry was deleted while it was
+ * pending, which `xreadgroup` of old entries can give.
+ */
+export struct StreamEntry<V> {
+  id: string;
+  fields: Map<string, V> | null;
+}
+
+/** What a group has handed out and nobody acknowledged: how much, from which id to which, whose. */
+export struct PendingSummary {
+  count: i64;
+  /** The lowest and the highest id; null if nothing is pending. */
+  first: string | null;
+  last: string | null;
+  /** How many entries each consumer has. */
+  consumers: Map<string, i64>;
+}
+
+/** What `xautoclaim` took over. */
+export struct Claimed<V> {
+  /** Where the next call goes on; "0-0" once it has been everywhere. */
+  next: string;
+  entries: StreamEntry<V>[];
+  /** Ids that were pending but are no longer in the stream (from Redis 7 on). */
+  deleted: string[];
+}
+
+/**
+ * `xadd` options: the entry's `id` (the server makes one if left out); keep only about (`approximate`,
+ * much cheaper) or exactly the newest `maxlen` entries; and don't make the stream if it does not
+ * exist (`nomkstream`).
+ */
+export struct XAddOptions {
+  id?: string;
+  maxlen?: i64;
+  approximate?: bool;
+  nomkstream?: bool;
+}
+
+/**
+ * `xread` options: at most `count` entries of each stream, and wait up to `block` milliseconds for one
+ * if there is none (0: for ever).
+ */
+export struct XReadOptions {
+  count?: i64;
+  block?: i64;
+}
+
+/** `xreadgroup` options: as `XReadOptions`, and entries that need no `xack` (`noack`). */
+export struct XReadGroupOptions {
+  count?: i64;
+  block?: i64;
+  noack?: bool;
+}
