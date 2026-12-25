@@ -96,7 +96,8 @@ The full guide: https://veltlang.com/docs/packages/redis/.
   `AsyncIterable<RedisMessage, RedisError>`: `for await (const m of sub)` receives messages until
   `close()`; leaving the loop early keeps the subscription. Tasks may share one: each message goes
   to one of them. To stop waiting use `next(ms)`: a `timeout(sub.next(), ms)` goes on waiting unseen
-  and takes the next message with it. What it does about a lost connection: below.
+  and takes the next message with it. A call whose task is dropped, such as a request whose client
+  left, takes none. What it does about a lost connection: below.
 - `RedisMessage { channel; message; pattern: string | null; afterGap: bool }` with `messageBytes():
   u8[]` and `channelBytes(): u8[]`; `message` and `channel` throw "ENOTUTF8" when they are not
   UTF-8.
@@ -253,7 +254,8 @@ throws `"ECONNRESET"` and changed nothing.
   `slot.velt`, `waiting.velt`, `outcome.velt`, `failure.velt`: one connection shared by every task;
   `src/run.velt`: one command; `src/blocking.velt`: commands that wait; `src/scan.velt`: the scan
   loops; `src/subscription.velt`: a subscriber's names and the changes to them; `src/inbox.velt`:
-  its messages; `src/backoff.velt`: the waits between attempts.
+  its messages; `src/waiting_next.velt`: a call that waits for one; `src/backoff.velt`: the waits
+  between attempts.
 - `tests/`: `velt test` in this directory. `bytes.test.velt` has the values that are bytes,
   `resubscribe.test.velt` lost subscribers. Most need a server: set `VELT_TEST_REDIS_URL`
   (`redis://host:6379`), and for TLS `VELT_TEST_REDISS_URL` and `VELT_TEST_REDISS_CA` (a PEM file);

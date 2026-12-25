@@ -2,9 +2,13 @@
 // a real one ($VELT_TEST_REDIS_URL): it reconnects, subscribes to everything again and says that
 // messages may be missing.
 import { connect, RedisError, RedisMessage, RedisSubscriber, subscribe } from "../src/lib";
-import { Inbox } from "../src/inbox";
+import { Failure } from "../src/failure";
+import { GAVE_UP, Inbox, MESSAGE, Taker } from "../src/inbox";
+import { FAILED, Subscription } from "../src/subscription";
+import { parseUrl } from "../src/url";
+import { WaitingNext } from "../src/waiting_next";
 import { redisUrl, freshPrefix } from "./support/redis";
-import { listen, TcpListener, TcpStream } from "velt/net";
+import { listen, streamPair, TcpListener, TcpStream } from "velt/net";
 import { Channel, channel } from "velt/sync";
 import { timeout, TimeoutError } from "velt/task";
 
@@ -535,4 +539,67 @@ export function test_a_call_that_comes_just_before_a_message_is_kept() {
     assertEq(inbox.take()?.message, `${i}`);
   }
   assert(inbox.take() == null, "all are taken");
+}
+
+type State = shared<Mutex<Subscription>>;
+
+function stateOf(s: TcpStream): State {
+  const to = "redis://127.0.0.1";
+  return shared(
+    new Mutex<Subscription>(new Subscription({ url: to, ca: "", target: parseUrl(to) }, s)),
+  );
+}
+
+function placeOf(state: State): Taker {
+  return state.with((l) => l.next()).place ?? panic("a place in line");
+}
+
+// Goes away the way a dropped task does: its value is dropped.
+function waitAndGo(state: State, place: Taker) {
+  const waiting = new WaitingNext(state, place);
+  assert(!waiting.released, "it's waiting");
+}
+
+// A task that goes away while its `next()` waits takes no message with it, at whichever moment.
+export async function test_a_next_whose_task_went_away_takes_no_message() {
+  const [a, b] = streamPair();
+  const state = stateOf(a);
+  const text = (): string | null => state.with((l) => l.next()).message?.message ?? null;
+
+  // Before a message came: it leaves the line.
+  waitAndGo(state, placeOf(state));
+  assert(state.with((l) => l.taker()) == null, "nobody is in line");
+
+  // Out of line, and the message on its way: it is passed on when it comes.
+  const second = placeOf(state);
+  assertEq(state.with((l) => l.taker())?.id, second.id);
+  waitAndGo(state, second);
+  second.hand.trySend({ message: new RedisMessage("a", "x", null), mark: MESSAGE });
+  const next = state.with((l) => l.next());
+  assertEq((next.message ?? (await next.place?.hand.receive())?.message)?.message, "x");
+
+  // With the message in hand: it comes before those that came later.
+  const third = placeOf(state);
+  state.with((l) => l.keep(new RedisMessage("a", "1", null)));
+  state.with((l) => l.keep(new RedisMessage("a", "2", null)));
+  waitAndGo(state, third);
+  assertEq([text(), text()], ["1", "2"]);
+
+  // The same with another call in line, which gets it.
+  const fourth = placeOf(state);
+  const fifth = placeOf(state);
+  state.with((l) => l.keep(new RedisMessage("a", "3", null)));
+  waitAndGo(state, fourth);
+  assertEq(fifth.hand.tryReceive()?.message?.message, "3");
+
+  // It was to throw why the subscriber gave up: the next call throws it.
+  const sixth = placeOf(state);
+  const why: Failure = { code: "ECONNREFUSED", message: "gone", server: false };
+  for (const t of state.with((l) => l.gaveUp(why)).takers) {
+    t.hand.trySend({ message: null, mark: GAVE_UP });
+  }
+  waitAndGo(state, sixth);
+  assertEq(state.with((l) => l.next()).status, FAILED);
+  a.close();
+  b.close();
 }
