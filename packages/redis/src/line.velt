@@ -310,18 +310,32 @@ export class Line {
 
   /** The command on the connection lent as `id` is done: the connection, if it is one too many. */
   takeBack(id: i64): Client | null {
-    const at = this.lent.findIndex((l) => l.id == id);
-    if (at < 0) {
+    const c = this.forget(id);
+    if (c == null) {
       // `letGo` took it.
       return null;
     }
-    const c = this.lent[at].client;
-    this.lent.splice(at, 1);
     if (this.idle.length >= MAX_IDLE) {
       return c;
     }
     this.idle.push(c);
     return null;
+  }
+
+  /** The connection lent as `id` won't come back. */
+  forget(id: i64): Client | null {
+    const at = this.lent.findIndex((l) => l.id == id);
+    if (at < 0) {
+      return null;
+    }
+    const c = this.lent[at].client;
+    this.lent.splice(at, 1);
+    return c;
+  }
+
+  /** How many connections for commands that wait are in use, and how many are kept for later ones. */
+  get blockingCounts(): { lent: usize; idle: usize } {
+    return { lent: this.lent.length, idle: this.idle.length };
   }
 
   /** `close()`: the connections to end with the client. */

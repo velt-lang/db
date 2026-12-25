@@ -343,8 +343,9 @@ export struct RedisClient {
    * `close()` ends it ("EBADF"). If the connection is lost, or nobody takes the result, the element
    * may be lost with it: work that must not be lost goes through a stream or `LMOVE`.
    *
-   * Limit the wait with `seconds`, not with `timeout(client.blpop(…), ms)`: a call given up from
-   * outside goes on waiting, and takes the next element with it.
+   * Limit the wait with `seconds`, not with `timeout(client.blpop(…), ms)`: that leaves the call
+   * running, and it takes the next element with it. A call whose task is dropped (a request whose
+   * client left) does end, and takes none.
    */
   async blpop(keys: string[], seconds: number): Promise<ListElement<string> | null> {
     return replyElement(

@@ -2,7 +2,11 @@
 // ($VELT_TEST_REDIS_URL; the tests that need it return at once without it) and fake ones.
 import { connect, ListElement, RedisClient, RedisError } from "../src/lib";
 import { redisUrl, freshPrefix, cleanup } from "./support/redis";
-import { Line, MAX_IDLE } from "../src/line";
+import { borrow, runBlocking } from "../src/blocking";
+import { Client, Line, MAX_IDLE } from "../src/line";
+import { closeClient, openClient } from "../src/multiplex";
+import { encodeCommand } from "../src/resp";
+import { run } from "../src/run";
 import { textPayload } from "../src/payload";
 import { ONE } from "../src/slot";
 import { parseUrl } from "../src/url";
@@ -220,6 +224,57 @@ export async function test_only_a_few_idle_connections_are_kept() {
   for (let i: i64 = 0; i < kept; i++) {
     await left.receive();
   }
+}
+
+// Sends a `BLPOP` that waits, and goes away the way a dropped task does: its value is dropped.
+async function waitAndGo(owner: Client, watcher: RedisClient, key: string) {
+  const borrowed = await borrow(owner);
+  const line = borrowed.client;
+  const id = (await run(line, ["CLIENT", "ID"])).nodes[0].num;
+  await run(line, ["CLIENT", "SETNAME", key]);
+  const args = new StringBuilder();
+  encodeCommand(args, ["BLPOP", key, "0"]);
+  line.with((l) => l.submit(textPayload(args.toString()), 1, ONE));
+  for (let i = 0; i < 10000; i++) {
+    const list = (await watcher.call(["CLIENT", "LIST", "ID", `${id}`])).asString() ?? "";
+    if (list.includes(" cmd=blpop")) {
+      break;
+    }
+    await sleep(1); // timing: a bounded poll for the server's state
+  }
+  assertEq(owner.with((l) => l.blockingCounts), { lent: 1, idle: 0 });
+  assert(!borrowed.released, "it's waiting");
+}
+
+// A task that goes away while its call waits: nothing is lent any more, no connection with a command
+// in flight is kept, and an element pushed later stays on the list.
+export async function test_a_call_whose_task_went_away_takes_nothing() {
+  const url = redisUrl();
+  if (url == null) {
+    return;
+  }
+  const p = freshPrefix();
+  const c = await connect(url);
+  const owner = await openClient({ url: url, ca: "", target: parseUrl(url) });
+  await waitAndGo(owner, c, `${p}q`);
+  assertEq(owner.with((l) => l.blockingCounts), { lent: 0, idle: 0 });
+  // The server sees the connection end a moment later.
+  for (let i = 0; i < 10000; i++) {
+    const found = (await c.call(["CLIENT", "LIST"])).asString() ?? "";
+    if (!found.includes(`name=${p}`)) {
+      break;
+    }
+    await sleep(1); // timing: a bounded poll for the server's state
+  }
+  await c.rpush(`${p}q`, ["kept"]);
+  assertEq(await c.lrange(`${p}q`, 0, -1), ["kept"]);
+  // The next call works, on a connection of its own, and leaves it for a later one.
+  const r = await runBlocking(owner, ["BLPOP", `${p}q`, "1"]);
+  assertEq(r.nodes[2].text, "kept");
+  assertEq(owner.with((l) => l.blockingCounts), { lent: 0, idle: 1 });
+  closeClient(owner);
+  assertEq(await cleanup(c, p), 0);
+  c.close();
 }
 
 async function worker(c: RedisClient, key: string): Promise<i64> {
