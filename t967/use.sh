@@ -15,10 +15,10 @@ echo "== publish with tests/errors in place"
 find "$w/registry" -name native-libraries.json -exec cat {} +
 mkdir -p "$w/app/src"; cd "$w/app"
 cat > package.velt <<'V'
-export const pkg: Package = { name: "app", version: "0.1.0", allowNative: ["sqlite"], dependencies: { sqlite: "0.2" } };
+export const pkg: Package = { name: "app", version: "0.1.0", allowNative: ["velt/db/sqlite"], dependencies: { "velt/db/sqlite": "0.2" } };
 V
 cat > src/main.velt <<'V'
-import { open } from "sqlite";
+import { open } from "velt/db/sqlite";
 class Row { id: i64; name: string; constructor(id: i64, name: string) { this.id = id; this.name = name; } }
 function main() {
   const db = open(":memory:");

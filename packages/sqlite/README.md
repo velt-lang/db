@@ -1,18 +1,18 @@
-# sqlite
+# velt/db/sqlite
 
-`import { open, Database, Statement, SqliteError } from "sqlite"`. SQLite itself,
+`import { open, Database, Statement, SqliteError } from "velt/db/sqlite"`. SQLite itself,
 called through `declare c` from plain Velt, with an API close to better-sqlite3.
 
 ```ts ignore
 // package.velt
 dependencies: {
   // From this repository (there is no public registry yet):
-  sqlite: {
+  "velt/db/sqlite": {
     git: "https://github.com/velt-lang/db",
     branch: "main",
     path: "packages/sqlite",
   },
-  // Or a checkout: sqlite: { path: "../db/packages/sqlite" },
+  // Or a checkout: "velt/db/sqlite": { path: "../db/packages/sqlite" },
 },
 ```
 
@@ -149,7 +149,7 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   or `"SQLITE_MISUSE"` (closed handle, several statements passed to `prepare`).
 
 ```ts
-import { Database, open } from "sqlite";
+import { Database, open } from "velt/db/sqlite";
 
 struct Total {
   n: i64;
@@ -171,7 +171,7 @@ function count(db: Database): i64 | null {
 ```
 
 ```ts
-import { Database, open, SqlValue } from "sqlite";
+import { Database, open, SqlValue } from "velt/db/sqlite";
 
 function text(v: SqlValue): string {
   if (v == null) {
@@ -200,7 +200,7 @@ function main() {
 ```
 
 ```ts
-import { open } from "sqlite";
+import { open } from "velt/db/sqlite";
 
 class Values {
   all: f64[] = [];
@@ -232,7 +232,7 @@ function main() {
 ```
 
 ```ts
-import { deserialize, open } from "sqlite";
+import { deserialize, open } from "velt/db/sqlite";
 import { readFileBytesSync, writeFileSync } from "velt/fs";
 
 // Saves an in-memory database as a file, and loads that into memory again.
@@ -248,7 +248,7 @@ function main() {
 ```
 
 ```ts
-import { open } from "sqlite";
+import { open } from "velt/db/sqlite";
 
 class User {
   id: i64;

@@ -14,8 +14,11 @@
 name: release sqlite
 
 on:
+<<<<<<< HEAD
   push:
     branches: [claude/t967-try]
+=======
+>>>>>>> origin/claude/velt-db-names
   workflow_dispatch:
     inputs:
       publish:
