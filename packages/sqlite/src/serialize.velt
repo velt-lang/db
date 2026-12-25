@@ -1,0 +1,101 @@
+// sqlite (internal): a database as bytes, the content of its file (`Database.serialize`), and an
+// in-memory database made of them (`deserialize`).
+
+import { Out, Ptr, readBytes } from "velt/ffi";
+import { cString, openState, pragma, State } from "./connection";
+import { codeName, SqliteError } from "./errors";
+import {
+  memmove,
+  SQLITE_DESERIALIZE_FREEONCLOSE,
+  SQLITE_DESERIALIZE_READONLY,
+  SQLITE_DESERIALIZE_RESIZEABLE,
+  SQLITE_NOMEM,
+  SQLITE_OK,
+  sqlite3_deserialize,
+  sqlite3_free,
+  sqlite3_malloc64,
+  sqlite3_serialize,
+} from "./sqlite3";
+
+// Where a file says which journal it is written and read with, 1 or 2 for WAL. A database in memory
+// has no WAL, and SQLite wouldn't open it.
+const WRITE_VERSION: usize = 18;
+const READ_VERSION: usize = 19;
+const HEADER: usize = 100;
+
+/** The bytes of the database. */
+export function serialize(s: shared<State>): u8[] | SqliteError {
+  s.enter();
+  const result = serializeInside(s);
+  s.leave();
+  return result;
+}
+
+function serializeInside(s: shared<State>): u8[] | SqliteError {
+  const notReady = s.notReady();
+  if (notReady != null) {
+    return notReady;
+  }
+  const main = cString("main");
+  if (main instanceof SqliteError) {
+    return main;
+  }
+  // SQLite sets the size also when it has no memory for the bytes, and -1 when it can't read them.
+  const size = new Out<i64>(-1);
+  // SAFETY: inside the gate of an open connection.
+  const p = unsafe { sqlite3_serialize(s.db, main, size, 0) };
+  if (p === null) {
+    return size.value == 0
+      ? []
+      : size.value > 0
+        ? s.note(new SqliteError(codeName(SQLITE_NOMEM), "out of memory"))
+        : s.failure();
+  }
+  // SAFETY: SQLite gave that many bytes, which are the caller's to free.
+  unsafe {
+    const bytes = readBytes(p, size.value as usize);
+    sqlite3_free(Ptr.cast<void>(p));
+    return bytes;
+  }
+}
+
+/** A connection to a new in-memory database with the content `bytes`; a failure throws. */
+export function deserialize(bytes: readonly u8[], readonly: bool, timeLimit: f64): State {
+  const state = openState(":memory:", false, true, 0, timeLimit);
+  const failed = fill(state, bytes, readonly);
+  if (failed != null) {
+    state.close();
+    throw failed;
+  }
+  return state;
+}
+
+function fill(s: State, bytes: readonly u8[], readonly: bool): SqliteError | null {
+  const main = cString("main");
+  if (main instanceof SqliteError) {
+    return main;
+  }
+  const n = bytes.length;
+  // SAFETY: SQLite's allocator; from the call on the memory is SQLite's to free, also if that fails.
+  unsafe {
+    // One byte at least: SQLite gives no memory for none.
+    const p = sqlite3_malloc64(n == 0 ? 1 : n as u64);
+    if (p === null) {
+      return new SqliteError(codeName(SQLITE_NOMEM), "out of memory");
+    }
+    memmove(p, bytes, n as usize);
+    const own = Ptr.cast<u8>(p);
+    if (n >= HEADER && Ptr.read(own, WRITE_VERSION) == 2 && Ptr.read(own, READ_VERSION) == 2) {
+      Ptr.write(own, WRITE_VERSION, 1);
+      Ptr.write(own, READ_VERSION, 1);
+    }
+    const flags =
+      SQLITE_DESERIALIZE_FREEONCLOSE |
+      (readonly ? SQLITE_DESERIALIZE_READONLY : SQLITE_DESERIALIZE_RESIZEABLE);
+    const rc = sqlite3_deserialize(s.db, main, own, n as i64, n as i64, flags);
+    if (rc != SQLITE_OK) {
+      return new SqliteError(codeName(rc), "the bytes could not be made a database");
+    }
+  }
+  return null;
+}

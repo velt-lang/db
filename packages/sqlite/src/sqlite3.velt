@@ -186,6 +186,23 @@ export declare c("sqlite3") function sqlite3_result_error_code(
 ): void;
 
 export declare c("c") function memcpy(dst: u8[], src: Ptr<u8>, n: usize): Ptr<u8>;
+// For the other way: one C function has one declaration.
+export declare c("c") function memmove(dst: Ptr<void>, src: readonly u8[], n: usize): Ptr<void>;
+
+export declare c("sqlite3") function sqlite3_serialize(
+  db: Ptr<sqlite3>,
+  schema: CString,
+  size: Out<i64>,
+  flags: u32,
+): Ptr<u8> | null;
+export declare c("sqlite3") function sqlite3_deserialize(
+  db: Ptr<sqlite3>,
+  schema: CString,
+  bytes: Ptr<u8>,
+  size: i64,
+  room: i64,
+  flags: u32,
+): i32;
 
 export declare c("sqlite3") function sqlite3_limit(db: Ptr<sqlite3>, id: i32, value: i32): i32;
 
@@ -198,6 +215,10 @@ export declare c const SQLITE_ROW: i32;
 export declare c const SQLITE_DONE: i32;
 export declare c const SQLITE_INTERRUPT: i32;
 export declare c const SQLITE_NOMEM: i32;
+
+export declare c const SQLITE_DESERIALIZE_FREEONCLOSE: u32;
+export declare c const SQLITE_DESERIALIZE_READONLY: u32;
+export declare c const SQLITE_DESERIALIZE_RESIZEABLE: u32;
 
 export declare c const SQLITE_MUTEX_RECURSIVE: i32;
 export declare c const SQLITE_UTF8: i32;
