@@ -1,0 +1,24 @@
+// A program that ends its pool ends, although the pool was to close its idle connection only in an
+// hour, and an operation could have waited that long. Against a fake server, so no PostgreSQL is
+// needed.
+import { createPool } from "../../src/lib";
+import { complete, fakeUrl, join, ready, serve } from "../support/fake";
+
+async function main() {
+  const port = await serve([
+    join([complete("UPDATE 1"), ready()]),
+    join([complete("UPDATE 1"), ready()]),
+  ]);
+  const hour: i64 = 3600000;
+  const pool = createPool({
+    url: fakeUrl(port),
+    max: 1,
+    waitTimeout: hour,
+    idleTimeout: hour,
+    maxLifetime: hour,
+  });
+  await Promise.all([pool.batch("a"), pool.batch("b")]);
+  assertEq(pool.idleCount, 1);
+  pool.end();
+  console.log("closed");
+}

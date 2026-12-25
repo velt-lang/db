@@ -1,6 +1,7 @@
 // postgres (internal): `WaitingForPool`, a task in a pool's line (pool.velt).
 
 import { Channel } from "velt/sync";
+import { AbortController } from "velt/task";
 import { Grant } from "./grant";
 import { connectionGone, PoolHandle, release } from "./pool_state";
 
@@ -9,6 +10,8 @@ export class WaitingForPool {
   private pool: PoolHandle;
   private ch: Channel<Grant>;
   released: bool = false;
+  /** Ends the task that keeps the time limit; null without one. */
+  timer: AbortController | null = null;
 
   constructor(pool: PoolHandle, ch: Channel<Grant>) {
     this.pool = pool;
@@ -20,6 +23,7 @@ export class WaitingForPool {
       return;
     }
     this.ch.close();
+    this.timer?.abort();
     const g = this.ch.tryReceive();
     if (g != null) {
       const conn = g.conn;

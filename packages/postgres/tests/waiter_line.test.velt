@@ -145,6 +145,6 @@ export function test_an_ended_line_hands_back_who_still_waits() {
   if (got != null) {
     assertEq(got.ch, 1);
   }
-  assertEq(line.takeAll().join(","), "0,2,3,4");
+  assertEq(line.takeAll().map((w) => w.ch).join(","), "0,2,3,4");
   assert(!line.anyone, "nobody waits");
 }

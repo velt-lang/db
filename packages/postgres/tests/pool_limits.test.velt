@@ -1,0 +1,305 @@
+// How long things in a pool may last: `waitTimeout`, `idleTimeout` and `maxLifetime`. Against a fake
+// server, so no PostgreSQL is needed.
+import { createPool, PgError, Pool } from "../src/lib";
+import { parseConfig } from "../src/config";
+import { Conn } from "../src/line";
+import { borrow } from "../src/pool";
+import { PoolLimits } from "../src/pool_limits";
+import { PoolHandle, PoolState, putBack, release, TAKE_OPEN, TAKE_WAIT } from "../src/pool_state";
+import { openConnection } from "../src/startup";
+import { listen, TcpListener, TcpStream } from "velt/net";
+import { be32, complete, fakeUrl, join, msg, ready } from "./support/fake";
+
+// Answers whatever comes on `s` with "UPDATE 1", until the client leaves.
+async function answer(s: TcpStream, open: shared<Mutex<Open>>) {
+  try {
+    await s.read();
+    await s.writeBytes(join([msg("R", be32(0)), ready()]));
+    while ((await s.read()).length > 0) {
+      await s.writeBytes(join([complete("UPDATE 1"), ready()]));
+    }
+  } catch (e) {
+    // The client left.
+  }
+  s.close();
+  open.with((o) => o.now--);
+}
+
+class Open {
+  now: i64 = 0;
+  ever: i64 = 0;
+}
+
+struct Server {
+  listener: TcpListener;
+  open: shared<Mutex<Open>>;
+}
+
+// A server for as many connections as come, until its listener is closed.
+async function server(): Promise<Server> {
+  const l = await listen("127.0.0.1:0");
+  const open = shared(new Mutex<Open>(new Open()));
+  spawn(async () => {
+    try {
+      while (true) {
+        const s = await l.accept();
+        open.with((o) => {
+          o.now++;
+          o.ever++;
+        });
+        spawn(answer(s, open));
+      }
+    } catch (e) {
+      // Closed: the test is over.
+    }
+  });
+  return { listener: l, open: open };
+}
+
+// Waits until the server has `n` connections open.
+async function openIs(s: Server, n: i64) {
+  for (let i = 0; i < 500; i++) {
+    if (s.open.with((o) => o.now) == n) {
+      return;
+    }
+    await sleep(10);
+  }
+  assertEq(s.open.with((o) => o.now), n);
+}
+
+async function codeOf(pool: Pool): Promise<string> {
+  try {
+    await pool.batch("x");
+    return "none";
+  } catch (e) {
+    return e instanceof PgError ? e.code : "other";
+  }
+}
+
+export async function test_an_operation_waits_no_longer_than_the_limit() {
+  const s = await server();
+  const pool = createPool({ url: fakeUrl(s.listener.port), max: 1, waitTimeout: 50 });
+  const held = await pool.connect();
+  const from = performance.now();
+  try {
+    await pool.batch("x");
+    assert(false, "it got a connection");
+  } catch (e) {
+    assert(e instanceof PgError, "a PgError");
+    assertEq(e.message, "all of the pool's connections were busy for 50 ms");
+  }
+  assert(performance.now() - from >= 49, "it waited");
+  held.close();
+  // The one that gave up is passed, and the pool goes on.
+  assertEq(await codeOf(pool), "none");
+  assertEq(s.open.with((o) => o.ever), 1);
+  pool.end();
+  s.listener.close();
+}
+
+export async function test_a_connection_that_comes_in_time_is_used() {
+  const s = await server();
+  const pool = createPool({ url: fakeUrl(s.listener.port), max: 1, waitTimeout: 20000 });
+  // Again and again: what one waited on, whose time limit is off, must not be another's.
+  for (let i = 0; i < 25; i++) {
+    const codes = await Promise.all([codeOf(pool), codeOf(pool), codeOf(pool), codeOf(pool)]);
+    assertEq(codes.join(","), "none,none,none,none");
+  }
+  assertEq(pool.idleCount, 1);
+  pool.end();
+  s.listener.close();
+}
+
+export async function test_end_is_not_reported_as_a_time_limit() {
+  const s = await server();
+  const pool = createPool({ url: fakeUrl(s.listener.port), max: 1, waitTimeout: 20000 });
+  const held = await pool.connect();
+  const waits = spawn(codeOf(pool));
+  await sleep(30);
+  pool.end();
+  assertEq(await waits, "ECLOSED");
+  held.close();
+  s.listener.close();
+}
+
+// Connections that come back just as the time runs out: each is used or idle, none is lost.
+export async function test_a_connection_is_not_lost_when_the_time_runs_out() {
+  const s = await server();
+  const pool = createPool({ url: fakeUrl(s.listener.port), max: 1, waitTimeout: 3 });
+  let served: i64 = 0;
+  for (let i = 0; i < 60; i++) {
+    const held = await pool.connect();
+    const waits = [spawn(codeOf(pool)), spawn(codeOf(pool))];
+    await sleep(3);
+    held.close();
+    for (const w of waits) {
+      const code = await w;
+      assert(code == "none" || code == "ETIMEDOUT", code);
+      served += code == "none" ? 1 : 0;
+    }
+    assertEq(pool.idleCount, 1);
+  }
+  assertEq(s.open.with((o) => o.ever), 1);
+  pool.end();
+  s.listener.close();
+}
+
+function limited(port: number, wait: i64): PoolHandle {
+  const limits: PoolLimits = { wait: wait, idle: 0, life: 0 };
+  return shared(new Mutex<PoolState>(new PoolState(parseConfig(fakeUrl(port)), 1, limits)));
+}
+
+async function givesUp(pool: PoolHandle): Promise<bool> {
+  try {
+    release(pool, await borrow(pool));
+    return false;
+  } catch (e) {
+    return true;
+  }
+}
+
+// While no connection comes back, those that gave up don't pile up; one that still waits stays.
+export async function test_waiters_that_gave_up_leave_the_line() {
+  const s = await server();
+  const pool = limited(s.listener.port, 1);
+  assertEq(pool.with((p) => p.take()).status, TAKE_OPEN);
+  const conn = await openConnection(parseConfig(fakeUrl(s.listener.port)));
+  const stays = pool.with((p) => p.take());
+  assertEq(stays.status, TAKE_WAIT);
+  for (let round = 0; round < 10; round++) {
+    const all: Promise<bool>[] = [];
+    for (let i = 0; i < 50; i++) {
+      all.push(spawn(givesUp(pool)));
+    }
+    for (const gone of await Promise.all(all)) {
+      assert(gone, "it gave up");
+    }
+  }
+  const left = pool.with((p) => p.waiting);
+  assert(left >= 1 && left <= 130, `${left} in line`);
+  putBack(pool, conn, true);
+  assert((stays.wait?.tryReceive() ?? null) != null, "the one that waits is served");
+  // When it comes back, those that gave up are passed, and it is idle.
+  putBack(pool, conn, true);
+  assertEq(pool.with((p) => p.waiting), 0);
+  assertEq(pool.with((p) => p.idleCount), 1);
+  pool.with((p) => p.end());
+  s.listener.close();
+}
+
+export async function test_an_idle_connection_is_closed() {
+  const s = await server();
+  const pool = createPool({
+    url: fakeUrl(s.listener.port),
+    max: 2,
+    waitTimeout: 5000,
+    idleTimeout: 60,
+  });
+  const a = await pool.connect();
+  const b = await pool.connect();
+  a.close();
+  b.close();
+  assertEq(pool.idleCount, 2);
+  await openIs(s, 0);
+  assertEq(pool.idleCount, 0);
+  // There is room for another again, which is closed in its turn: the task that does it starts again.
+  assertEq(await codeOf(pool), "none");
+  assertEq(s.open.with((o) => o.ever), 3);
+  await openIs(s, 0);
+  pool.end();
+  s.listener.close();
+}
+
+export async function test_a_connection_in_use_is_not_idle() {
+  const s = await server();
+  const pool = createPool({ url: fakeUrl(s.listener.port), max: 2, idleTimeout: 200 });
+  const held = await pool.connect();
+  for (let i = 0; i < 10; i++) {
+    assertEq(await codeOf(pool), "none");
+    await sleep(30);
+  }
+  // The other one was used every 30 ms, and this one all the time.
+  assertEq(s.open.with((o) => o.ever), 2);
+  await held.batch("x");
+  held.close();
+  pool.end();
+  s.listener.close();
+}
+
+export async function test_an_old_connection_is_replaced() {
+  const s = await server();
+  const pool = createPool({ url: fakeUrl(s.listener.port), max: 1, maxLifetime: 80 });
+  const held = await pool.connect();
+  await sleep(100);
+  // Old, but in use: it goes on, and is closed when it comes back.
+  await held.batch("x");
+  held.close();
+  assertEq(pool.idleCount, 0);
+  assertEq(await codeOf(pool), "none");
+  assertEq(s.open.with((o) => o.ever), 2);
+  // This one gets old while it is idle.
+  await openIs(s, 0);
+  assertEq(pool.idleCount, 0);
+  pool.end();
+  s.listener.close();
+}
+
+async function stateWith(s: Server, until: f64[]): Promise<PoolHandle> {
+  const limits: PoolLimits = { wait: 0, idle: 0, life: 3600000 };
+  const state = new PoolState(parseConfig(fakeUrl(s.listener.port)), 4, limits);
+  const pool = shared(new Mutex<PoolState>(state));
+  for (const at of until) {
+    assertEq(pool.with((p) => p.take()).status, TAKE_OPEN);
+  }
+  for (const at of until) {
+    const conn: Conn = await openConnection(parseConfig(fakeUrl(s.listener.port)));
+    conn.with((l) => {
+      l.expiresAt = at;
+    });
+    putBack(pool, conn, true);
+  }
+  return pool;
+}
+
+// A connection due before those that were idle already doesn't wait for them.
+export async function test_the_first_due_is_closed_first() {
+  const s = await server();
+  const now = performance.now();
+  const pool = await stateWith(s, [now + 3600000, now + 150]);
+  await openIs(s, 1);
+  assertEq(pool.with((p) => p.idleCount), 1);
+  pool.with((p) => p.end());
+  await openIs(s, 0);
+  s.listener.close();
+}
+
+// One whose time is up isn't handed out, even if the task that closes it hasn't come to it.
+export async function test_an_old_idle_connection_is_not_used() {
+  const s = await server();
+  const pool = await stateWith(s, [performance.now() - 1]);
+  const conn = await borrow(pool);
+  assertEq(s.open.with((o) => o.ever), 2);
+  release(pool, conn);
+  pool.with((p) => p.end());
+  await openIs(s, 0);
+  s.listener.close();
+}
+
+export function test_a_negative_limit_is_refused() {
+  const url = "postgres://u@localhost/db";
+  let messages = "";
+  for (let i = 0; i < 3; i++) {
+    try {
+      if (i == 0) {
+        createPool({ url: url, waitTimeout: -1 });
+      } else if (i == 1) {
+        createPool({ url: url, idleTimeout: -2 });
+      } else {
+        createPool({ url: url, maxLifetime: -3 });
+      }
+    } catch (e) {
+      messages += e.message.split(":")[0] + ";";
+    }
+  }
+  assertEq(messages, "waitTimeout is -1;idleTimeout is -2;maxLifetime is -3;");
+}

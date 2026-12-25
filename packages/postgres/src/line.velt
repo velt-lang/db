@@ -71,6 +71,8 @@ export class Line {
   cancelKey: CancelKey | null = null;
   // Requests to cancel under way: the server's signal may still come.
   private cancels: i64 = 0;
+  /** When its pool replaces the connection (`performance.now()`); 0 for never. */
+  expiresAt: f64 = 0;
   /** What failed on this client. */
   failures: FailureLog = new FailureLog();
   private stream: PgStream;
@@ -429,7 +431,7 @@ export class Line {
   /**
    * It can go back in a pool: unbroken, idle outside a transaction, and nothing in flight. A request
    * still in line may leave a transaction open, a `COPY` still open never lets the next one go, and
-   * a request to cancel might stop the next user's statement.
+   * a request to cancel might stop the next user's statement. Nor can one whose time is up.
    */
   get reusable(): bool {
     return (
@@ -438,7 +440,8 @@ export class Line {
       this.status == 73 &&
       this.head == this.slots.length &&
       !this.copyOpen &&
-      this.cancels == 0
+      this.cancels == 0 &&
+      (this.expiresAt == 0 || performance.now() < this.expiresAt)
     );
   }
 
