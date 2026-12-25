@@ -54,5 +54,10 @@ export const pkg: Package = {
       "x86_64-pc-windows-msvc",
       "aarch64-pc-windows-msvc",
     ],
+    // Made by .github/workflows/release-sqlite.yml, whose tag is the part after `download/`.
+    prebuilt: {
+      url:
+        "https://github.com/velt-lang/db/releases/download/sqlite-v{version}/sqlite-{triple}.bundle",
+    },
   },
 };
