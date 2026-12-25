@@ -5,6 +5,7 @@ import { CString, Out, Ptr, StrBytes } from "velt/ffi";
 
 export declare c type sqlite3;
 export declare c type sqlite3_stmt;
+export declare c type sqlite3_backup;
 
 export declare c("sqlite3") function sqlite3_open_v2(
   name: CString,
@@ -90,11 +91,25 @@ export declare c("sqlite3") function sqlite3_column_blob(
 ): Ptr<u8> | null;
 export declare c("sqlite3") function sqlite3_column_bytes(s: Ptr<sqlite3_stmt>, i: i32): i32;
 
+export declare c("sqlite3") function sqlite3_backup_init(
+  to: Ptr<sqlite3>,
+  toName: CString,
+  from: Ptr<sqlite3>,
+  fromName: CString,
+): Ptr<sqlite3_backup> | null;
+export declare c("sqlite3") function sqlite3_backup_step(b: Ptr<sqlite3_backup>, pages: i32): i32;
+export declare c("sqlite3") function sqlite3_backup_remaining(b: Ptr<sqlite3_backup>): i32;
+export declare c("sqlite3") function sqlite3_backup_pagecount(b: Ptr<sqlite3_backup>): i32;
+export declare c("sqlite3") function sqlite3_backup_finish(b: Ptr<sqlite3_backup>): i32;
+export declare c("sqlite3") function sqlite3_sleep(ms: i32): i32;
+
 export declare c("c") function memcpy(dst: u8[], src: Ptr<u8>, n: usize): Ptr<u8>;
 
 export declare c("sqlite3") function sqlite3_limit(db: Ptr<sqlite3>, id: i32, value: i32): i32;
 
 export declare c const SQLITE_OK: i32;
+export declare c const SQLITE_BUSY: i32;
+export declare c const SQLITE_LOCKED: i32;
 export declare c const SQLITE_CANTOPEN: i32;
 export declare c const SQLITE_LIMIT_LENGTH: i32;
 export declare c const SQLITE_ROW: i32;
