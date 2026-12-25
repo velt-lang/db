@@ -71,6 +71,8 @@ The full guide: https://veltlang.com/docs/packages/redis/.
     (members), `sscanBytes(key, opts)` (`u8[]`), `hscan(key, opts)` (`[field, value]`),
     `hscanBytes(key, opts)` (`[string, u8[]]`), `zscan(key, opts)` (`ZMember`), all with `opts:
     ScanOptions { match?, count?, type? } = {}` and for `for await`: below.
+  - Lua scripts: `eval(script, keys, args): RedisReply`, `evalsha(sha, keys, args)`,
+    `scriptLoad(script): string`, and `RedisScript` for one that is used again: below.
   - `call(args): RedisReply` runs any command (`args[0]` is its name); `args` is a `string[]`, or a
     `(string | u8[])[]`.
   - `publish(channel, message): i64` (number of receivers).
@@ -82,10 +84,10 @@ The full guide: https://veltlang.com/docs/packages/redis/.
   `asString()` and `asStrings()` throw "ENOTUTF8" for a string that is not UTF-8.
 - `RedisPipeline`: queue with `get set getdel mget del exists incr incrBy expire pexpire hget hset
   hmget hgetall hdel lpush rpush lpop rpop lrange ltrim sadd srem smembers zadd zrem zrange zscore
-  publish` or `call(args)` (all return nothing), then `exec(): Promise<RedisReply[]>`, one reply per
-  command. In a pipeline a rejected command is an `"error"` reply, not a throw; a `multi()`
-  transaction the server aborts throws `RedisError` "EXECABORT". `length` counts the queued
-  commands.
+  eval evalsha publish` or `call(args)` (all return nothing), then `exec(): Promise<RedisReply[]>`,
+  one reply per command. In a pipeline a rejected command is an `"error"` reply, not a throw; a
+  `multi()` transaction the server aborts throws `RedisError` "EXECABORT". `length` counts the
+  queued commands.
 - `subscribe(target: string | RedisClient, channels, opts = {}): Promise<RedisSubscriber>` and
   `psubscribe(target, patterns, opts = {})` (glob patterns) open a dedicated connection (to the
   URL, or to the server and database a client uses) and resolve once the server confirmed.
@@ -202,6 +204,35 @@ come twice; what is added or removed meanwhile may come or not. The next page is
 one before is used up, and leaving the loop early leaves nothing behind. An error comes out of the
 loop, `"ECONNRESET"` too if the connection is lost while a page is on its way.
 
+## Lua scripts
+
+A script runs atomically on the server. One that is used again is a `RedisScript`:
+
+```ts
+import { connect, RedisScript } from "redis";
+
+const TAKE = new RedisScript(`
+  local left = tonumber(redis.call("GET", KEYS[1]) or "0")
+  if left < tonumber(ARGV[1]) then return -1 end
+  return redis.call("DECRBY", KEYS[1], ARGV[1])
+`);
+
+async function main() {
+  const redis = await connect("redis://127.0.0.1:6379");
+  await redis.set("stock", "10");
+  const left = await TAKE.run(redis, ["stock"], ["3"]);
+  console.log(left.asInt()); // 7
+  redis.close();
+}
+```
+
+`run` sends only the script's hash, and its text just when the server answers that it doesn't have
+it (`"NOSCRIPT"`: the first time, or after a restart). Nothing ran then, so sending it again is
+safe. A script whose connection is lost throws `"ECONNRESET"` and is not sent again, since it may
+have run. Arguments are text or bytes, and so are the replies (`asBytes()`). In a pipeline `evalsha`
+of a script the server doesn't have is an `"error"` reply, and the other commands run all the same:
+load it before with `scriptLoad`.
+
 ## A subscriber whose connection is lost
 
 It opens another with the same backoff and subscribes to every channel and pattern again. `next()`
@@ -242,9 +273,9 @@ throws `"ECONNRESET"` and changed nothing.
 ## Layout and tests
 
 - `src/lib.velt`: the API (re-exports); `src/client.velt`, `subscriber.velt`, `pipeline.velt`,
-  `reply.velt`, `message.velt`, `errors.velt`, `redis_connect_options.velt`, `set_options.velt`,
-  `get_ex_options.velt`, `scan_options.velt`, `score_range.velt`, `list_element.velt`,
-  `z_member.velt`: one type each (`src/types.velt` re-exports the last seven).
+  `reply.velt`, `message.velt`, `script.velt`, `errors.velt`, `redis_connect_options.velt`,
+  `set_options.velt`, `get_ex_options.velt`, `scan_options.velt`, `score_range.velt`,
+  `list_element.velt`, `z_member.velt`: one type each (`src/types.velt` re-exports the last seven).
 - `src/resp.velt` and `raw_reply.velt`: the wire protocol; `src/url.velt` and `endpoint.velt`:
   connection URLs; `src/encoder.velt`: commands with values, text or bytes, as a `src/payload.velt`;
   `src/args.velt`: commands with options; `src/text.velt`: a string from the server, which may not
@@ -262,4 +293,5 @@ throws `"ECONNRESET"` and changed nothing.
   need none. `tests/ends/` are programs that must end once they have closed their client or
   subscribers; `scripts/check.sh` runs them.
 
-The package uses only public std APIs (velt/net, velt/sync, velt/encoding, velt/task, velt/io).
+The package uses only public std APIs (velt/net, velt/sync, velt/encoding, velt/crypto, velt/task,
+velt/io).
