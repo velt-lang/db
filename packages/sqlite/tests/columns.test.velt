@@ -1,0 +1,281 @@
+// What a statement's columns are, and rows read by position or without knowing the columns: tuples,
+// arrays, records and `SqlValue`.
+import { Column, Database, open, SqliteError, SqlValue } from "../src/lib";
+import { existsSync, removeSync } from "velt/fs";
+import { tmpdir } from "velt/os";
+import { uuidv4 } from "velt/random/uuid";
+
+type Untyped = { id: i64; v: SqlValue };
+type Held = i64 | f64 | string | u8[];
+type Level = "low" | "high";
+
+const TABLE = `
+  CREATE TABLE items (id INTEGER PRIMARY KEY, name VARCHAR(20), price REAL, data BLOB, ok BOOLEAN, more JSON, bare);
+  INSERT INTO items VALUES (9223372036854775807, 'a', 2.0, x'0102', 1, '{"n":1}', NULL);
+  INSERT INTO items VALUES (2, NULL, 1.5, x'', 0, '[]', 'b');
+`;
+
+function failure(body: () => void throws Error): string {
+  try {
+    body();
+  } catch (e) {
+    const code = e instanceof SqliteError ? e.code : "?";
+    return `${code}: ${e.message.replace("row does not match the requested type: ", "")}`;
+  }
+  return "no error";
+}
+
+function shown(c: Column): string {
+  return `${c.name}: ${c.database}.${c.table}.${c.column} ${c.type}`;
+}
+
+// The value with its kind, which JSON text doesn't tell for numbers and bytes.
+function told(v: SqlValue): string {
+  if (v == null) {
+    return "null";
+  }
+  if (typeof v === "string") {
+    return `text ${v}`;
+  }
+  if (typeof v === "number") {
+    return `number ${v}`;
+  }
+  return `bytes ${v.length}`;
+}
+
+export function test_columns_of_a_table() {
+  const db = open(":memory:");
+  db.exec(TABLE);
+  db.exec("ATTACH ':memory:' AS other; CREATE TABLE other.t (x TEXT)");
+  assertEq(db.prepare("SELECT i.id AS k, name, bare FROM items AS i").columns().map(shown), [
+    "k: main.items.id INTEGER",
+    "name: main.items.name VARCHAR(20)",
+    "bare: main.items.bare null",
+  ]);
+  assertEq(db.prepare("SELECT count(*), x FROM t").columns().map(shown), [
+    "count(*): null.null.null null",
+    "x: other.t.x TEXT",
+  ]);
+  db.close();
+}
+
+export function test_columns_of_statements_without_rows() {
+  const db = open(":memory:");
+  db.exec(TABLE);
+  assertEq(db.prepare("DELETE FROM items").columns().length, 0);
+  // It didn't run, and neither does one with RETURNING.
+  assertEq(db.prepare("DELETE FROM items RETURNING id AS gone").columns().map((c) => c.name), [
+    "gone",
+  ]);
+  assertEq(db.prepare("SELECT count(*) FROM items").get<[i64]>()?.[0], 2);
+  // Nor are its parameters needed.
+  assertEq(db.prepare("SELECT ? AS p").columns().length, 1);
+  db.close();
+}
+
+export function test_columns_follow_the_table() {
+  const db = open(":memory:");
+  db.exec("CREATE TABLE t (a INTEGER)");
+  const all = db.prepare("SELECT * FROM t");
+  assertEq(all.columns().map((c) => c.name), ["a"]);
+  db.exec("ALTER TABLE t ADD COLUMN b TEXT");
+  assertEq(all.columns().map((c) => c.name), ["a", "b"]);
+  db.exec("DROP TABLE t");
+  assertEq(
+    failure(() => {
+      all.columns();
+    }),
+    "SQLITE_ERROR: no such table: t",
+  );
+  // The connection goes on.
+  assertEq(db.prepare("SELECT 1").get<[i64]>()?.[0], 1);
+  db.close();
+}
+
+export function test_columns_while_the_statement_is_read() {
+  const db = open(":memory:");
+  const s = db.prepare("SELECT value AS n FROM json_each('[1,2,3]')");
+  const seen: i64[] = [];
+  for (const row of s.iterate<[i64]>()) {
+    seen.push(row[0]);
+    assertEq(s.columns().length, 1);
+  }
+  assertEq(seen, [1, 2, 3]);
+  db.close();
+}
+
+// SQLite keeps a closed connection's files open, and the `-wal` one there, while it has a statement.
+export function test_columns_leaves_no_statement_open() {
+  const path = `${tmpdir()}/sqlite-columns-${uuidv4()}.db`;
+  const db = open(path, { wal: true });
+  db.exec("CREATE TABLE t (a INTEGER)");
+  assertEq(db.prepare("SELECT a FROM t").columns().length, 1);
+  assert(existsSync(`${path}-wal`));
+  db.close();
+  assert(!existsSync(`${path}-wal`));
+  removeSync(path);
+}
+
+export function test_columns_of_what_is_closed() {
+  const db = open(":memory:");
+  const s = db.prepare("SELECT 1");
+  const other = db.prepare("SELECT 2");
+  s.close();
+  assertEq(
+    failure(() => {
+      s.columns();
+    }),
+    "SQLITE_MISUSE: The statement is not open",
+  );
+  db.close();
+  assert(
+    failure(() => {
+      other.columns();
+    }).startsWith("SQLITE_MISUSE"),
+  );
+}
+
+export function test_rows_as_tuples() {
+  const db = open(":memory:");
+  db.exec(TABLE);
+  const sql = "SELECT id, name, price, data, ok, more FROM items ORDER BY id DESC";
+  const rows = db
+    .prepare(sql)
+    .all<[i64, string | null, f64, u8[], bool, Record<string, i64> | i64[]]>();
+  assertEq(rows.map((r) => JSON.stringify(r)), [
+    '[9223372036854775807,"a",2,[1,2],true,{"n":1}]',
+    "[2,null,1.5,[],false,[]]",
+  ]);
+  // Two columns of one name are both there.
+  const both: [i64, string] | null = db.prepare("SELECT 1 AS a, 'x' AS a").get();
+  assertEq(both == null ? "none" : `${both[0]} ${both[1]}`, "1 x");
+  const level: [Level, { n: i64 }] | null = db
+    .prepare("SELECT 'high', more FROM items WHERE name = ?")
+    .getWith(["a"]);
+  assertEq(level == null ? "none" : `${level[0]} ${level[1].n}`, "high 1");
+  assertEq(db.prepare("SELECT 1, 2 WHERE 0").get<[i64, i64]>() == null, true);
+  db.close();
+}
+
+export function test_tuples_that_do_not_fit() {
+  const db = open(":memory:");
+  const two = db.prepare("SELECT 1 AS a, 'x' AS b UNION ALL SELECT 2, NULL");
+  assertEq(
+    failure(() => {
+      two.all<[i64, string]>();
+    }),
+    'SQLITE_MISMATCH: column "b": expected string (row 1)',
+  );
+  assertEq(
+    failure(() => {
+      two.get<[i64]>();
+    }),
+    "SQLITE_MISMATCH: expected 1 column(s), found 2",
+  );
+  assertEq(
+    failure(() => {
+      two.all<[i64, string | null, i64]>();
+    }),
+    "SQLITE_MISMATCH: expected 3 column(s), found 2 (row 0)",
+  );
+  assertEq(
+    failure(() => {
+      two.get<[u8[], string]>();
+    }),
+    'SQLITE_MISMATCH: column "a": expected bytes',
+  );
+  assertEq(two.all<[i64, string | null]>().length, 2);
+  db.close();
+}
+
+export function test_rows_as_arrays() {
+  const db = open(":memory:");
+  assertEq(db.prepare("SELECT 'a', 'b' UNION ALL SELECT 'c', 'd'").all<string[]>(), [
+    ["a", "b"],
+    ["c", "d"],
+  ]);
+  assertEq(
+    failure(() => {
+      db.prepare("SELECT 1 AS a, 2.5 AS b").all<i64[]>();
+    }),
+    'SQLITE_MISMATCH: column "b": expected i64 (row 0)',
+  );
+  assertEq(JSON.stringify(db.prepare("SELECT 1, NULL").get<(i64 | null)[]>()), "[1,null]");
+  const fixed = db.prepare("SELECT 1, 2").all<readonly i64[]>();
+  assertEq(fixed[0].join(), "1,2");
+  // A cell that is JSON is parsed, as into a field.
+  db.exec(TABLE);
+  const parsed = db.prepare("SELECT more FROM items ORDER BY id").all<JsonValue[]>();
+  assertEq(JSON.stringify(parsed), '[[[]],[{"n":1}]]');
+  db.close();
+}
+
+export function test_untyped_rows() {
+  const db = open(":memory:");
+  db.exec(TABLE);
+  const rows = db.prepare("SELECT * FROM items ORDER BY id DESC").all<SqlValue[]>();
+  assertEq(rows.map((r) => r.map(told).join("; ")), [
+    'number 9223372036854775807; text a; number 2; bytes 2; number 1; text {"n":1}; null',
+    "number 2; null; number 1.5; bytes 0; number 0; text []; text b",
+  ]);
+  const seen: string[] = [];
+  for (const r of db
+    .prepare("SELECT id, name, more FROM items ORDER BY id")
+    .iterate<Record<string, SqlValue>>()) {
+    seen.push(Object.keys(r).map((k) => `${k}=${told(r[k])}`).join("; "));
+  }
+  assertEq(seen, [
+    "id=number 2; name=null; more=text []",
+    'id=number 9223372036854775807; name=text a; more=text {"n":1}',
+  ]);
+  const field = db.prepare("SELECT 1 AS id, x'00' AS v").get<Untyped>();
+  assertEq(field == null ? "none" : told(field.v), "bytes 1");
+  assertEq(
+    failure(() => {
+      db.prepare("SELECT 1 AS a, NULL AS b").all<Held[]>();
+    }),
+    'SQLITE_MISMATCH: column "b": expected Held (row 0)',
+  );
+  db.close();
+}
+
+export function test_records_of_one_type() {
+  const db = open(":memory:");
+  const counts: Record<string, i64> | null = db.prepare("SELECT 1 AS a, 2.0 AS b, 3 AS a").get();
+  assertEq(JSON.stringify(counts), '{"a":3,"b":2}');
+  assertEq(
+    failure(() => {
+      db.prepare("SELECT 1 AS a, 'x' AS b").all<Record<string, i64>>();
+    }),
+    'SQLITE_MISMATCH: column "b": expected i64 (row 0)',
+  );
+  db.close();
+}
+
+// How many of 20 reads gave every row and the columns.
+async function readUntyped(db: Database): Promise<i64> {
+  let good: i64 = 0;
+  const s = db.prepare("SELECT id, name FROM t ORDER BY id");
+  for (let n = 0; n < 20; n++) {
+    const rows = s.all<SqlValue[]>();
+    const names = s.columns().map((c) => c.name).join();
+    if (rows.length == 50 && told(rows[49][1]) == "text n49" && names == "id,name") {
+      good++;
+    }
+  }
+  return good;
+}
+
+export async function test_untyped_rows_from_many_tasks() {
+  const db = open(":memory:");
+  db.exec("CREATE TABLE t (id INTEGER, name TEXT)");
+  for (let i: i64 = 0; i < 50; i++) {
+    db.prepare("INSERT INTO t VALUES (:id, :name)").runWith({ id: i, name: `n${i}` });
+  }
+  const tasks: Promise<i64>[] = [];
+  for (let t = 0; t < 16; t++) {
+    tasks.push(spawn(readUntyped(db)));
+  }
+  assertEq((await Promise.all(tasks)).reduce((a, b) => a + b, 0), 320);
+  db.close();
+}

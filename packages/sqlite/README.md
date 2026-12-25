@@ -47,9 +47,10 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   `transaction(fn)`, `begin(): Transaction`, `backup(path, opts = {})`,
   `interrupt()` and `close()`.
 - `Statement`: `run(): RunResult { changes, lastInsertRowid }`, `get<T>(): T | null`,
-  `all<T>(): T[]`, plus `runWith(params)`, `getWith<T>(params)` and `allWith<T>(params)`, and
-  `close()`. `T` is usually inferred from the annotation (`const u: User | null = s.getWith(…)`).
-  A statement releases itself when dropped, and preparing the same SQL again is a cache hit.
+  `all<T>(): T[]`, plus `runWith(params)`, `getWith<T>(params)` and `allWith<T>(params)`,
+  `columns()` and `close()`. `T` is usually inferred from the annotation
+  (`const u: User | null = s.getWith(…)`). A statement releases itself when dropped, and preparing
+  the same SQL again is a cache hit.
 - **Rows one at a time**: `iterate<T>()` and `iterateWith<T>(params)` return a `RowIterator<T>`,
   which reads each row when it is asked for, so a large result never has to fit in memory:
   `for (const u of s.iterate<User>()) { … }`, or
@@ -71,6 +72,17 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   object, an array, a `Record` or a `JsonValue`, parsed; into a `string` it goes as it is. A
   row that doesn't fit `T` throws `SQLITE_MISMATCH`, and the message names the column:
   `column "id": expected i64 (row 0)`.
+- **Rows by position**: into a tuple (`all<[i64, string]>()`) the columns go in order, each read as
+  a field of that type is; a row of more or fewer columns throws `SQLITE_MISMATCH`. Into an array
+  (`all<string[]>()`) every column goes as the one type.
+- **Rows of any statement**: a `SqlValue` is what a cell holds, `null | i64 | f64 | string | u8[]`,
+  not converted: a `BOOLEAN` is 0 or 1, and a column declared `JSON` its text.
+  `all<Record<string, SqlValue>>()` gives the values by name, `all<SqlValue[]>()` by position. When
+  two columns have one name, the record keeps only the last one's value; the array keeps both.
+- `columns(): Column[]` says what the columns of a statement are, without running it: `name`, and
+  `column`, `table`, `database` (where the values come from) and `type` (as declared), which are
+  `null` for an expression. It is empty for a statement that returns no rows. It shows the tables as
+  they are now; what another connection changed shows after the next call that runs something.
 - `transaction(fn)` (`fn: () => T throws E`) commits after `fn` returns and returns its result. If
   `fn` throws, or any operation on the connection failed in the meantime (even one `fn` caught), it
   rolls back and throws that error: the transaction is all-or-nothing. Nested calls use savepoints:
@@ -123,6 +135,35 @@ function count(db: Database): i64 | null {
 ```
 
 ```ts
+import { Database, open, SqlValue } from "sqlite";
+
+function text(v: SqlValue): string {
+  if (v == null) {
+    return "";
+  }
+  return typeof v === "string" ? v : JSON.stringify(v);
+}
+
+// Any query's result, a line per row, under the names of its columns.
+function report(db: Database, sql: string): string {
+  const query = db.prepare(sql);
+  const lines = [query.columns().map((c) => c.name).join("\t")];
+  for (const row of query.iterate<SqlValue[]>()) {
+    lines.push(row.map(text).join("\t"));
+  }
+  return lines.join("\n");
+}
+
+function main() {
+  const db = open(":memory:");
+  console.log(report(db, "SELECT 1 AS id, 'Ann' AS name"));
+  const pair: [i64, string] | null = db.prepare("SELECT 2, 'Bob'").get();
+  console.log(pair?.[1]); // Bob
+  db.close();
+}
+```
+
+```ts
 import { open } from "sqlite";
 
 class User {
@@ -170,11 +211,12 @@ can't be used there).
 
 - `src/lib.velt`: the API (re-exports); `src/database.velt`, `statement.velt`, `transaction.velt`,
   `row_iterator.velt`, `run_result.velt`, `open_options.velt`, `prepare_options.velt`,
-  `backup_options.velt`, `errors.velt`: one type each; `src/backup.velt`: the copying;
-  `src/time_limit.velt`: how long a call may take; `src/sqlite3.velt`: SQLite's C functions, the
-  only `declare c`s, with `src/connection.velt` (the handle and its gate), `src/book.velt` (its
-  statement cache), `src/info.velt` (what the cache remembers of a statement), `src/compiled.velt`
-  (a stepped statement and its current row) and `src/binder.velt` (its parameters).
+  `backup_options.velt`, `column.velt`, `errors.velt`: one type each; `src/backup.velt`: the
+  copying; `src/time_limit.velt`: how long a call may take; `src/sqlite3.velt`: SQLite's C
+  functions, the only `declare c`s, with `src/connection.velt` (the handle and its gate),
+  `src/book.velt` (its statement cache), `src/info.velt` (what the cache remembers of a statement),
+  `src/compiled.velt` (a stepped statement and its current row) and `src/binder.velt` (its
+  parameters).
 - `src/rows/`: rows read into types and parameters bound from them, by code generated for each type
   at compile time (`src/rows/generate/`).
 - `native/`: SQLite's amalgamation, unchanged; to update it, replace both files with a release's,

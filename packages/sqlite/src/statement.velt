@@ -5,8 +5,9 @@
 // throwing, so that the gate always opens again.
 
 import { Binder } from "./binder";
+import { Column, columnsOf } from "./column";
 import { Compiled } from "./compiled";
-import { compileOnce, State } from "./connection";
+import { compileOnce, finalize, State } from "./connection";
 import { codeName, SQLITE_MISMATCH, SQLITE_MISUSE, SQLITE_RANGE, SqliteError } from "./errors";
 import { Info } from "./info";
 import { bindJson } from "./json_params";
@@ -211,6 +212,28 @@ export class Statement {
       throw error;
     }
     return row;
+  }
+
+  /**
+   * The columns of the rows the statement gives, in order; none for a statement that gives no rows.
+   * It doesn't run the statement, but SQLite compiles it once more, for the columns as they are now:
+   * they change with the tables. What another connection changed shows once something ran on this one.
+   */
+  columns(): Column[] {
+    const closed = this.enter();
+    if (closed != null) {
+      throw closed;
+    }
+    const s = this.#state;
+    const info = compileOnce(s, this.#sql);
+    if (info instanceof SqliteError) {
+      s.leave();
+      throw info;
+    }
+    const columns = columnsOf(info.stmt);
+    finalize(info.stmt);
+    s.leave();
+    return columns;
   }
 
   /** Executes the statement (rows it returns are discarded). */
