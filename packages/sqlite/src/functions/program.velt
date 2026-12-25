@@ -1,0 +1,27 @@
+// sqlite (internal): the program's own functions as the callbacks keep them: in objects, which is
+// also how they get into generated code (functions/generated.velt). The compiler loses count of a
+// function, or of a small struct or tuple, that is passed to a generated function by itself.
+
+/** What `Database.function` was given. */
+export class Program<P extends any[], R> {
+  fn: (...args: P) => R throws Error;
+  constructor(fn: (...args: P) => R throws Error) {
+    this.fn = fn;
+  }
+}
+
+/** The step of an aggregate. */
+export class Step<P extends any[], S> {
+  fn: (state: S, ...args: P) => S throws Error;
+  constructor(fn: (state: S, ...args: P) => S throws Error) {
+    this.fn = fn;
+  }
+}
+
+/** The result of an aggregate. */
+export class Finish<S, R> {
+  fn: (state: S) => R throws Error;
+  constructor(fn: (state: S) => R throws Error) {
+    this.fn = fn;
+  }
+}

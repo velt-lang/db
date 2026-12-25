@@ -16,6 +16,9 @@ import {
   State,
 } from "./connection";
 import { SqliteError } from "./errors";
+import { Aggregate } from "./aggregate";
+import { defineAggregate, defineFunction } from "./functions/define";
+import { FunctionOptions } from "./function_options";
 import { Statement } from "./statement";
 import { SAVEPOINT, Transaction } from "./transaction";
 import { OpenOptions } from "./open_options";
@@ -143,6 +146,42 @@ export struct Database {
    */
   backup(path: string, opts: BackupOptions = {}) {
     const e = backupOf(this.handle, path, opts);
+    if (e != null) {
+      throw e;
+    }
+  }
+
+  /**
+   * Makes `fn` a function SQL can call on this connection, in the place of one of the same name and
+   * number of arguments: `db.function("half", (x: f64) => x / 2)`. The types of its parameters say
+   * what SQL may pass: numbers, `bool` for 0 and 1, `string`, a string enum or literals, `u8[]`,
+   * `SqlValue`, and `T | null` for one that may be NULL; `(...xs: f64[])` takes any number of them.
+   * Its result may be the same, or nothing, which is NULL.
+   *
+   * `fn` runs in the middle of a statement: an error it throws ends that, and is thrown there. It
+   * can't use this connection ("SQLITE_MISUSE").
+   */
+  function<P extends any[], R>(
+    name: string,
+    fn: (...args: P) => R throws Error,
+    opts: FunctionOptions = {},
+  ) {
+    const e = defineFunction<P, R>(this.handle, name, fn, opts);
+    if (e != null) {
+      throw e;
+    }
+  }
+
+  /**
+   * Makes a function of SQL that is called for the rows of a group, as `sum` is; the types are those
+   * of `function`. It can't be used on a sliding window (`OVER (... ROWS ...)`).
+   */
+  aggregate<S, P extends any[], R>(
+    name: string,
+    of: Aggregate<S, P, R>,
+    opts: FunctionOptions = {},
+  ) {
+    const e = defineAggregate<S, P, R>(this.handle, name, of, opts);
     if (e != null) {
       throw e;
     }

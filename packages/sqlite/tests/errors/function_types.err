@@ -1,0 +1,7 @@
+function_types.velt:8:3: error: a parameter of an SQL function cannot be `Date`
+function_types.velt:9:3: error: a parameter of an SQL function cannot be `Point`
+function_types.velt:10:3: error: a parameter of an SQL function cannot be `string[]`
+function_types.velt:11:3: error: the result of an SQL function cannot be `Point`
+function_types.velt:12:3: error: the result of an SQL function cannot be `i64[]`
+function_types.velt:13:3: error: a parameter of an SQL function cannot be `Date`
+function_types.velt:18:3: error: the result of an SQL function cannot be `i64[]`

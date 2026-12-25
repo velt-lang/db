@@ -50,6 +50,11 @@ export class RowIterator<T> implements IterableIterator<T, SqliteError> {
       s.leave();
       throw closed;
     }
+    const refused = s.blocked ? s.refused() : null;
+    if (refused != null) {
+      s.leave();
+      throw refused;
+    }
     let row: T | null = null;
     let decode: string | null = null;
     c.failed = 0;

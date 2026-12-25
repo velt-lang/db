@@ -1,0 +1,38 @@
+// sqlite (internal): the calls of the program's SQL functions, whose code is generated for each
+// function's types at compile time (functions/generate/calls.velt). It calls what is imported here,
+// under the names the generator of rows uses.
+
+import { SqliteError } from "../errors";
+import { exactInteger } from "../rows/cell";
+import { K_BLOB, K_BOOL, K_INTEGER, K_JSON, K_NULL, K_REAL, K_TEXT } from "../rows/kinds";
+import { Answer } from "./answer";
+import { Arguments, wrongArgument as wrongCell, wrongArguments as wrongCount } from "./arguments";
+import { Group } from "./groups";
+import { Finish, Program, Step } from "./program";
+
+/** How many arguments a function with the parameters `P` takes; -1 for any number. */
+export declare generated("./generate/calls") function arityOf<P>(): i32;
+
+/**
+ * Calls `program` with the arguments `src` and hands what it returns to `to`: NULL for nothing. Throws
+ * what it throws, or for an argument that doesn't fit its parameter.
+ */
+export declare generated("./generate/calls") function callInto<P extends any[], R>(
+  src: Arguments,
+  to: Answer,
+  program: Program<P, R>,
+): void throws Error;
+
+/** The next step of an aggregate: `group`'s state becomes the one `step` makes of it. */
+export declare generated("./generate/calls") function stepInto<P extends any[], S>(
+  src: Arguments,
+  group: Group<S>,
+  step: Step<P, S>,
+): void throws Error;
+
+/** The end of an aggregate: hands what `finish` makes of `group`'s state to `to`. */
+export declare generated("./generate/calls") function finishInto<S, R>(
+  to: Answer,
+  group: Group<S>,
+  finish: Finish<S, R>,
+): void throws Error;

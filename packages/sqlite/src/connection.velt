@@ -17,6 +17,8 @@ import { Backoff } from "velt/sync";
 import { codeName, SQLITE_MISMATCH, SQLITE_MISUSE, SqliteError } from "./errors";
 import { Book } from "./book";
 import { Info } from "./info";
+import { Callback } from "./functions/callback";
+import { Calling } from "./functions/calling";
 import { INSTRUCTIONS, newDeadline, progress, startDeadline, wasStopped } from "./time_limit";
 import {
   SQLITE_CANTOPEN,
@@ -48,6 +50,8 @@ import {
   sqlite3_extended_result_codes,
   sqlite3_finalize,
   sqlite3_limit,
+  sqlite3_next_stmt,
+  sqlite3_reset,
   sqlite3_get_autocommit,
   sqlite3_interrupt,
   sqlite3_open_v2,
@@ -64,6 +68,10 @@ const MAX_CELL: i32 = 1000000000;
 // How often the driver tries to undo something before it takes an interrupt to be there to stay.
 const UNDO_TRIES: number = 10;
 
+// The parts of `State.held`.
+const OWED: i64 = 1;
+const AGAIN: i64 = 2;
+
 // The longest busy timeout SQLite can take, in milliseconds.
 const LONGEST_WAIT: i64 = 2147483647;
 
@@ -79,8 +87,10 @@ export class State {
   private depth: Atomic<i64> = new Atomic<i64>(0);
   // Whether SQLite rolled back the transaction they run in.
   private lost: Atomic<bool> = new Atomic<bool>(false);
-  // Whether a transaction that is over for the program has yet to be rolled back (see `rollBack`).
-  private owed: Atomic<bool> = new Atomic<bool>(false);
+  // What keeps calls from running, 0 for nothing: `OWED` while a transaction that is over for the
+  // program has yet to be rolled back (see `rollBack`), and `AGAIN` for each time the thread inside
+  // the gate has entered once more, out of an SQL function.
+  private held: Atomic<i64> = new Atomic<i64>(0);
   /** Milliseconds a call may take if its statement doesn't say; 0 for no limit. */
   timeLimit: f64;
   // Its own shared value: one this object holds directly could not be read in place.
@@ -92,19 +102,62 @@ export class State {
     this.book = book;
   }
 
-  /** Shuts the gate behind this thread, waiting for whoever is inside. */
+  /**
+   * Shuts the gate behind this thread, waiting for whoever is inside. Out of an SQL function that is
+   * this thread itself: it gets in again, for the bookkeeping, but `notReady` lets nothing run.
+   */
   enter() {
     if (this.gate.exchange(true, "acquire")) {
-      const wait = Backoff.create();
-      while (this.gate.exchange(true, "acquire")) {
-        wait.snooze();
-      }
+      this.enterLater();
+    }
+  }
+
+  private enterLater() {
+    if (this.calling.here()) {
+      this.held.add(AGAIN, "acqrel");
+      return;
+    }
+    const wait = Backoff.create();
+    while (this.gate.exchange(true, "acquire")) {
+      wait.snooze();
     }
   }
 
   /** Opens the gate again. */
   leave() {
+    if (this.held.load("acquire") >= AGAIN) {
+      this.held.sub(AGAIN, "acqrel");
+      return;
+    }
     this.gate.store(false, "release");
+  }
+
+  /**
+   * The calls of the program's SQL functions; in the book, since every use of a handle costs more
+   * when this object has more to drop.
+   */
+  get calling(): shared<Calling> {
+    return this.book.with((b) => b.calling);
+  }
+
+  /** Keeps an SQL function alive, in the place of the one of the same `key`. */
+  keepFunction(key: string, callback: Callback) {
+    this.book.with((b) => {
+      const old = b.functions.get(key);
+      if (old != null) {
+        b.gone.push(old);
+      }
+      b.functions.set(key, callback);
+    });
+  }
+
+  /** Drops the functions nothing can call any more; outside the gate. */
+  dropFunctions() {
+    const gone = this.book.with((b) => {
+      const all = b.gone;
+      b.gone = [];
+      return all;
+    });
   }
 
   /** Whether the connection is open; ask inside the gate. */
@@ -126,7 +179,8 @@ export class State {
   }
 
   /** Counts a failure against the connection, and returns it. */
-  note(e: SqliteError): SqliteError {
+  note(failure: SqliteError): SqliteError {
+    const e = this.calling.own(failure);
     const code = e.code.clone();
     const message = e.message.clone();
     this.book.with((b) => {
@@ -217,22 +271,46 @@ export class State {
   rollBack() {
     this.enter();
     if (this.open) {
-      this.owed.store(true, "release");
+      if (!this.owes) {
+        this.held.add(OWED, "acqrel");
+      }
       this.settle();
     }
     this.leave();
     this.lost.store(false, "release");
   }
 
-  /** Whether a rollback is owed. */
-  get owes(): bool {
-    return this.owed.load("acquire");
+  // Whether a rollback is owed.
+  private get owes(): bool {
+    return (this.held.load("acquire") & OWED) != 0;
+  }
+
+  /** Whether something keeps calls from running, which `notReady` says or clears away. */
+  get blocked(): bool {
+    return this.held.load("acquire") != 0;
+  }
+
+  // Whether the thread is inside the gate twice, out of an SQL function.
+  private get again(): bool {
+    return this.held.load("acquire") >= AGAIN;
+  }
+
+  /** The error of a call out of an SQL function that the same connection is running, or null. */
+  refused(): SqliteError | null {
+    return this.again
+      ? this.note(
+        new SqliteError(
+          codeName(SQLITE_MISUSE),
+          "An SQL function can't use the connection that is calling it",
+        ),
+      )
+      : null;
   }
 
   /** Does the rollback that is owed if it can be done now; in the gate of an open connection. */
   settle(): bool {
     if (this.owes && this.undo("ROLLBACK")) {
-      this.owed.store(false, "release");
+      this.held.sub(OWED, "acqrel");
     }
     return !this.owes;
   }
@@ -242,7 +320,7 @@ export class State {
    * what that stopped is tried again.
    */
   afterIterator() {
-    if (this.open) {
+    if (this.open && !this.again) {
       this.settle();
       this.holdTransaction();
     }
@@ -252,6 +330,10 @@ export class State {
   notReady(): SqliteError | null {
     if (!this.open) {
       return this.closedError();
+    }
+    const refused = this.refused();
+    if (refused != null) {
+      return refused;
     }
     if (this.owes && !this.settle()) {
       return this.note(new SqliteError("SQLITE_INTERRUPT", "interrupted"));
@@ -330,6 +412,7 @@ export class State {
         unsafe {
           sqlite3_progress_handler(db, INSTRUCTIONS, progress, deadline);
         }
+        b.calling.timed(deadline);
       }
     });
   }
@@ -340,6 +423,7 @@ export class State {
     unsafe {
       sqlite3_progress_handler(this.db, 0, null, null);
     }
+    this.calling.timed(null);
   }
 
   /** `failure` of a call that `beginLimit` gave `ms`. */
@@ -387,6 +471,10 @@ export class State {
 
   /** Closes the connection, finalizing its statements; the caller is inside the gate. */
   close(): SqliteError | null {
+    const refused = this.refused();
+    if (refused != null) {
+      return refused;
+    }
     // Whoever interrupts is done, or finds the connection closed.
     this.enterOutside();
     const wasOpen = this.isOpen.exchange(false, "acqrel");
@@ -396,7 +484,27 @@ export class State {
     }
     this.book.with((b) => b.finalizeAll());
     this.book.with((b) => b.freeDeadline());
-    // SAFETY: every statement is finalized, and handles find the connection closed.
+    // An iterator still has its statement. Its run ends here, so that nothing calls a function of the
+    // program any more: the end of a run may be the end of an aggregate's group.
+    let left: Ptr<sqlite3_stmt> | null = null;
+    while (true) {
+      // SAFETY: the connection is not closed yet, and `left` is one of its statements.
+      left = unsafe { sqlite3_next_stmt(this.db, left) };
+      if (left === null) {
+        break;
+      }
+      // SAFETY: as above.
+      unsafe {
+        sqlite3_reset(left);
+      }
+    }
+    this.book.with((b) => {
+      for (const f of b.functions.values()) {
+        b.gone.push(f);
+      }
+      b.functions.clear();
+    });
+    // SAFETY: the connection's own statements are finalized, and handles find it closed.
     const rc = unsafe { sqlite3_close_v2(this.db) };
     return rc == SQLITE_OK ? null : new SqliteError(codeName(rc), "closing the database failed");
   }
@@ -594,8 +702,11 @@ export function finalize(stmt: Ptr<sqlite3_stmt>) {
 export function prepare(s: shared<State>, sql: string): shared<Info> | SqliteError {
   s.enter();
   let result: shared<Info> | SqliteError;
+  const refused = s.blocked ? s.refused() : null;
   if (!s.open) {
     result = s.closedError();
+  } else if (refused != null) {
+    result = refused;
   } else {
     const known = s.find(sql);
     if (known !== null) {
@@ -683,5 +794,6 @@ export function close(s: shared<State>): SqliteError | null {
   s.enter();
   const e = s.close();
   s.leave();
+  s.dropFunctions();
   return e;
 }
