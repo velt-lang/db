@@ -39,10 +39,16 @@ const COMPACT_FROM: usize = 32;
 // A sender with this many bytes still to go out waits for the peer to read them.
 export const MAX_QUEUED: i64 = 256 * 1024;
 
-// What `Line.submit` found, the channel the outcome comes on, and the socket to wait on when too
-// much is queued for a peer that doesn't read.
-struct Submitted {
+/**
+ * What `Line.submit` found, the channel the outcome comes on, and the socket to wait on when too
+ * much is queued for a peer that doesn't read.
+ */
+export struct Submitted {
   status: u8;
+  /** How long to wait for the outcome, in milliseconds; 0: as long as it takes. */
+  limit: i64;
+  /** `Line.reads` when it was sent, for `timedOut`. */
+  reads: i64;
   done: Channel<Outcome>;
   crowded: TcpStream | null;
 }
@@ -87,6 +93,8 @@ export class Line {
   // While `gathers` (`pop` sets it): the requests to go out in one write at `release`.
   private gathers: bool = false;
   private gathered: Waiting[] = [];
+  // How often bytes came, over all connections; a new connection counts too.
+  private reads: i64 = 0;
   // The requests answered by what the reader's last read brought.
   private answered: i64 = 0;
   // Channels no command is waiting on. Each carries one outcome per use, so reuse is safe; a
@@ -111,6 +119,8 @@ export class Line {
     const status = this.queue(payload, want, kind, done);
     return {
       status: status,
+      limit: this.ep.commandTimeout,
+      reads: this.reads,
       done: done,
       crowded: status == SENT && this.queued >= MAX_QUEUED ? this.stream : null,
     };
@@ -200,6 +210,7 @@ export class Line {
 
   /** The reader waits for more. */
   readerWaits() {
+    this.reads++;
     this.answered = 0;
   }
 
@@ -248,10 +259,15 @@ export class Line {
       s.abort();
     }
     this.stream = s;
+    this.reads++;
     this.reconnecting = false;
     const waiting = this.waiting;
     this.waiting = [];
     for (const w of waiting) {
+      if (w.done.closed) {
+        // Its time was up before there was a connection: it isn't sent any more.
+        continue;
+      }
       if (!this.write(s, w.payload, w.want, w.kind, w.done)) {
         this.waiting.push(w);
       }
@@ -264,6 +280,34 @@ export class Line {
     const waiting = this.waiting;
     this.waiting = [];
     return waiting;
+  }
+
+  // Whether someone still waits for a reply. A request whose time was up closed its channel.
+  private unanswered(): bool {
+    for (let i = this.head; i < this.slots.length; i++) {
+      if (!this.slots[i].done.closed) {
+        return true;
+      }
+    }
+    return this.gathered.length > 0 || this.waiting.some((w) => !w.done.closed);
+  }
+
+  /**
+   * The time of a request sent at `reads` was up: the socket to abort, if any. A closed client that
+   * waits for no other reply is done with it. And if not one byte came since, the other side is
+   * probably gone without a word, which TCP notices only after minutes: the connection counts as
+   * lost, and the next request opens another. A server that is busy but answers others keeps it.
+   */
+  timedOut(reads: i64): TcpStream | null {
+    if (this.stream != null && reads == this.reads) {
+      this.sendFailure = {
+        code: "ECONNRESET",
+        message: "the Redis connection was given up: nothing came in the time a command may take",
+        server: false,
+      };
+      return this.stream;
+    }
+    return this.closed && !this.unanswered() ? this.stream : null;
   }
 
   /**
@@ -288,7 +332,7 @@ export class Line {
       done.close();
     }
     this.free = [];
-    return this.head < this.slots.length || this.gathered.length > 0 ? null : this.stream;
+    return this.unanswered() ? null : this.stream;
   }
 
   /** A connection for a command that waits on the server; null if none is idle. */

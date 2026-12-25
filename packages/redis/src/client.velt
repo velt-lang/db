@@ -4,7 +4,7 @@
 // `close()` releases it: after that every copy fails with `EBADF`. Commands that take several keys or values take a `string[]`:
 // `del(["a", "b"])`.
 
-import { parseUrl } from "./url";
+import { endpointTo } from "./endpoint";
 import { closedHandle, RedisError } from "./errors";
 import { Client } from "./line";
 import { closeClient, endpointOf, isClosed, openClient, send } from "./multiplex";
@@ -68,8 +68,7 @@ export struct RedisClient {
 
   /** Connects to `url`: what `connect(url, opts)` does. */
   static async connect(url: string, opts: RedisConnectOptions = {}): Promise<RedisClient> {
-    const ca = opts.ca ?? "";
-    return { handle: await openClient({ url: url, ca: ca, target: parseUrl(url) }) };
+    return { handle: await openClient(endpointTo(url, opts)) };
   }
 
   /**
@@ -366,27 +365,31 @@ export struct RedisClient {
    */
   async blpop(keys: string[], seconds: number): Promise<ListElement<string> | null> {
     return replyElement(
-      await runBlocking(this.handle, ["BLPOP", ...keys, `${seconds}`]),
+      await runBlocking(this.handle, ["BLPOP", ...keys, `${seconds}`], seconds * 1000),
       "blpopBytes (this one is off the list now)",
     );
   }
 
   /** `blpop` with the element as the bytes that were stored. */
   async blpopBytes(keys: string[], seconds: number): Promise<ListElement<u8[]> | null> {
-    return replyElementBytes(await runBlocking(this.handle, ["BLPOP", ...keys, `${seconds}`]));
+    return replyElementBytes(
+      await runBlocking(this.handle, ["BLPOP", ...keys, `${seconds}`], seconds * 1000),
+    );
   }
 
   /** `blpop` of the last element. */
   async brpop(keys: string[], seconds: number): Promise<ListElement<string> | null> {
     return replyElement(
-      await runBlocking(this.handle, ["BRPOP", ...keys, `${seconds}`]),
+      await runBlocking(this.handle, ["BRPOP", ...keys, `${seconds}`], seconds * 1000),
       "brpopBytes (this one is off the list now)",
     );
   }
 
   /** `brpop` with the element as the bytes that were stored. */
   async brpopBytes(keys: string[], seconds: number): Promise<ListElement<u8[]> | null> {
-    return replyElementBytes(await runBlocking(this.handle, ["BRPOP", ...keys, `${seconds}`]));
+    return replyElementBytes(
+      await runBlocking(this.handle, ["BRPOP", ...keys, `${seconds}`], seconds * 1000),
+    );
   }
 
   /** Keeps elements `start..=stop` (as `lrange` counts them) and removes the others. */
@@ -786,8 +789,7 @@ export struct RedisClient {
    * patterns with `patterns` (what `subscribe(client, …)` and `psubscribe(client, …)` do).
    */
   async newSubscriber(names: string[], patterns: bool = false): Promise<RedisSubscriber> {
-    const ep = endpointOf(this.handle);
-    return await RedisSubscriber.open(ep.url, ep.ca, names, patterns);
+    return await RedisSubscriber.open(endpointOf(this.handle), names, patterns);
   }
 
   /** A new, separate connection to the same server (for blocking commands other than `blpop`). */

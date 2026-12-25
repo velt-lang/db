@@ -9,8 +9,8 @@ import { RawReply } from "./raw_reply";
 import { encodeCommand } from "./resp";
 import { ONE } from "./slot";
 
-/** Runs one command (`args[0]` is its name): its reply. */
-export async function run(handle: Client, args: string[]): Promise<RawReply> {
+/** Runs one command (`args[0]` is its name): its reply. `within`: as `send` has it. */
+export async function run(handle: Client, args: string[], within: i64 = -1): Promise<RawReply> {
   if (args.length == 0) {
     if (isClosed(handle)) {
       throw closedHandle();
@@ -19,7 +19,7 @@ export async function run(handle: Client, args: string[]): Promise<RawReply> {
   }
   const out = new StringBuilder(64);
   encodeCommand(out, args);
-  return await send(handle, textPayload(out.toString()), 1, ONE);
+  return await send(handle, textPayload(out.toString()), 1, ONE, within);
 }
 
 /** `run` for a command with values, which may be bytes: `head`, then `values`. */

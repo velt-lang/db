@@ -5,7 +5,7 @@ import { connect, RedisError, RedisMessage, RedisSubscriber, subscribe } from ".
 import { Failure } from "../src/failure";
 import { GAVE_UP, Inbox, MESSAGE, Taker } from "../src/inbox";
 import { FAILED, Subscription } from "../src/subscription";
-import { parseUrl } from "../src/url";
+import { endpointTo } from "../src/endpoint";
 import { WaitingNext } from "../src/waiting_next";
 import { redisUrl, freshPrefix } from "./support/redis";
 import { listen, streamPair, TcpListener, TcpStream } from "velt/net";
@@ -545,9 +545,7 @@ type State = shared<Mutex<Subscription>>;
 
 function stateOf(s: TcpStream): State {
   const to = "redis://127.0.0.1";
-  return shared(
-    new Mutex<Subscription>(new Subscription({ url: to, ca: "", target: parseUrl(to) }, s)),
-  );
+  return shared(new Mutex<Subscription>(new Subscription(endpointTo(to), s)));
 }
 
 function placeOf(state: State): Taker {
