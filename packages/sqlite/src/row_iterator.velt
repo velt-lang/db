@@ -33,9 +33,7 @@ export class RowIterator<T> implements IterableIterator<T, SqliteError> {
   private end() {
     this.#ended = true;
     finalize(this.#compiled.stmt);
-    if (this.#state.open) {
-      this.#state.holdTransaction();
-    }
+    this.#state.afterIterator();
   }
 
   /** The next row, or a `done` result after the last one. */

@@ -2,6 +2,9 @@
 
 import { Database } from "./database";
 
+/** The savepoint of a nested transaction. */
+export const SAVEPOINT: string = "velt_tx";
+
 /** A transaction from `Database.begin()`. */
 export struct Transaction {
   private db: Database;
@@ -11,22 +14,23 @@ export struct Transaction {
   /** Starts a transaction on `db`: what `db.begin()` does. */
   static begin(db: Database): Transaction {
     const nested = db.inTransaction;
-    db.exec(nested ? "SAVEPOINT velt_tx" : "BEGIN");
+    db.exec(nested ? `SAVEPOINT ${SAVEPOINT}` : "BEGIN");
     return { db: db, nested: nested };
   }
 
   commit() {
-    this.db.exec(this.nested ? "RELEASE velt_tx" : "COMMIT");
+    this.db.exec(this.nested ? `RELEASE ${SAVEPOINT}` : "COMMIT");
   }
 
   /**
    * Undoes everything since `begin()`. After a failure that made SQLite undo the whole transaction
-   * itself (a write that was stopped, for one) there is nothing left to do.
+   * itself (a write that was stopped, for one) there is nothing left to do. While an iterator is
+   * open, an interrupt stops this as well ("SQLITE_INTERRUPT"): repeat it once that has ended.
    */
   rollback() {
     if (!this.db.inTransaction) {
       return;
     }
-    this.db.exec(this.nested ? "ROLLBACK TO velt_tx; RELEASE velt_tx" : "ROLLBACK");
+    this.db.exec(this.nested ? `ROLLBACK TO ${SAVEPOINT}; RELEASE ${SAVEPOINT}` : "ROLLBACK");
   }
 }

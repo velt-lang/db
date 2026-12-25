@@ -1,12 +1,11 @@
 // sqlite (internal): `TimeLimit`, how long a call on a connection may take.
 //
-// SQLite calls back every so many instructions of its bytecode, on the thread that runs the statement,
-// and stops when it is told to. The callback is only set for a call that has a limit, so the others
-// cost nothing.
-
+// SQLite calls back every so many instructions of its bytecode, on the thread that runs the
+// statement, and stops when it is told to. The callback is only set for a call that has a limit, so
+// the others cost nothing.
 //
-// The deadline is in memory of C's: the callback is a plain C function, which gets a pointer to it. (A
-// closure, `NativeCallback`, would bring the scheduler's thread into programs that have none.)
+// The deadline is in memory of C's: the callback is a plain C function, which gets a pointer to it.
+// (A closure, `NativeCallback`, would bring the scheduler's thread into programs that have none.)
 
 import { Ptr } from "velt/ffi";
 import { codeName, SQLITE_MISUSE, SqliteError } from "./errors";

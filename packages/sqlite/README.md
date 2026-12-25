@@ -71,13 +71,15 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   object, an array, a `Record` or a `JsonValue`, parsed; into a `string` it goes as it is. A
   row that doesn't fit `T` throws `SQLITE_MISMATCH`, and the message names the column:
   `column "id": expected i64 (row 0)`.
-- `transaction(fn)` (`fn: () => T throws E`) commits after `fn` returns and returns its
-  result. If `fn` throws, or any operation on the connection failed in the meantime (even one
-  `fn` caught), it rolls back and throws that error: the transaction is all-or-nothing. Nested
-  calls use savepoints: a failed inner transaction undoes only its own work. Only a failure that
-  makes SQLite undo everything by itself (a write stopped by `interrupt()` or a time limit, a full
-  disk, `OR ROLLBACK`) fails the outer ones too, and what `fn` writes after it is undone as well.
-  `begin()` returns a `Transaction` with `commit()` and `rollback()` for explicit control.
+- `transaction(fn)` (`fn: () => T throws E`) commits after `fn` returns and returns its result. If
+  `fn` throws, or any operation on the connection failed in the meantime (even one `fn` caught), it
+  rolls back and throws that error: the transaction is all-or-nothing. Nested calls use savepoints:
+  a failed inner transaction undoes only its own work. Only a failure that makes SQLite undo
+  everything by itself (a write stopped by `interrupt()` or a time limit, a full disk, `OR
+  ROLLBACK`) fails the outer ones too, and what `fn` writes after it is undone as well. `begin()`
+  returns a `Transaction` with `commit()` and `rollback()` for explicit control. An interrupt stays
+  in effect while an iterator is open, and stops `rollback()` too (`SQLITE_INTERRUPT`): repeat it
+  once the iterator has ended. (`transaction()` sees to that by itself.)
 - `backup(path, opts = {})` copies the whole database, in memory or in a file, to the file `path`,
   replacing what it holds. Tasks go on using the database meanwhile: they get their turn after every
   `pages` pages (default 1000; 0 copies all at once), and what they write is in the copy too.
