@@ -1,8 +1,9 @@
 // sqlite (internal): `Book`, a connection's bookkeeping behind its `Mutex`: the statements it keeps
 // compiled, and its last failure.
 
+import { Ptr } from "velt/ffi";
 import { Info } from "./info";
-import { sqlite3_finalize } from "./sqlite3";
+import { sqlite3_finalize, sqlite3_free } from "./sqlite3";
 
 // The SQL texts a connection keeps compiled, beyond those a statement handle uses.
 const STATEMENT_CACHE: number = 256;
@@ -22,6 +23,11 @@ export class Book {
   kept: Map<string, Kept> = new Map<string, Kept>();
   lastCode: string = "";
   lastMessage: string = "";
+  // The failure that took a whole transaction with it (`State.holdTransaction`).
+  lostCode: string = "";
+  lostMessage: string = "";
+  // The deadline of calls with a time limit (time_limit.velt); made for the first one.
+  deadline: Ptr<void> | null = null;
 
   // The statement of `sql` if it is kept, with one handle more.
   find(sql: string): shared<Info> | null {
@@ -62,6 +68,15 @@ export class Book {
     if (k != null) {
       k.handles--;
     }
+  }
+
+  // Frees the deadline; the connection is closing, so no call uses it.
+  freeDeadline() {
+    // SAFETY: memory of `newDeadline`, or null, which frees nothing.
+    unsafe {
+      sqlite3_free(this.deadline);
+    }
+    this.deadline = null;
   }
 
   // Finalizes every statement; the caller is inside the gate.

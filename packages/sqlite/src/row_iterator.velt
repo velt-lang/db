@@ -17,12 +17,15 @@ import { readRow } from "./rows/read";
 export class RowIterator<T> implements IterableIterator<T, SqliteError> {
   #state: shared<State>;
   #compiled: Compiled;
+  // Milliseconds one `next()` may take; 0 for no limit.
+  #limit: f64;
   #ended: bool = false;
 
   /** Use `statement.iterate()`. */
-  constructor(state: shared<State>, compiled: Compiled) {
+  constructor(state: shared<State>, compiled: Compiled, limit: f64) {
     this.#state = state;
     this.#compiled = compiled;
+    this.#limit = limit;
   }
 
   // Ends the run; the caller is inside the gate. Also right on a closed connection: SQLite keeps
@@ -30,6 +33,9 @@ export class RowIterator<T> implements IterableIterator<T, SqliteError> {
   private end() {
     this.#ended = true;
     finalize(this.#compiled.stmt);
+    if (this.#state.open) {
+      this.#state.holdTransaction();
+    }
   }
 
   /** The next row, or a `done` result after the last one. */
@@ -49,15 +55,21 @@ export class RowIterator<T> implements IterableIterator<T, SqliteError> {
     let row: T | null = null;
     let decode: string | null = null;
     c.failed = 0;
+    if (this.#limit > 0) {
+      s.beginLimit(this.#limit);
+    }
     try {
       row = readRow<T>(c);
     } catch (e) {
       decode = e.message;
     }
+    if (this.#limit > 0) {
+      s.endLimit();
+    }
     // A failure SQLite met while stepping comes first, then one of decoding.
     let error: SqliteError | null = null;
     if (c.failed != 0) {
-      error = s.failure();
+      error = s.failureWithin(this.#limit);
     } else if (decode != null) {
       error = s.note(
         new SqliteError(

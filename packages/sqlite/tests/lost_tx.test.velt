@@ -1,0 +1,202 @@
+// Failures after which SQLite has rolled back the whole transaction by itself: a write that was
+// stopped, or `OR ROLLBACK`. `transaction()` still throws the failure itself, keeps nothing that was
+// written after it, and leaves a connection that works.
+import { open, Database, SqliteError, Statement } from "../src/lib";
+
+struct N {
+  n: i64;
+}
+
+const LATE: string = "SQLITE_INTERRUPT: interrupted: it took longer than 20 ms";
+
+function setup(): Database {
+  const db = open(":memory:");
+  db.exec("CREATE TABLE t (n INTEGER PRIMARY KEY)");
+  return db;
+}
+
+function endless(db: Database): Statement {
+  return db.prepare(
+    "WITH RECURSIVE c(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM c) INSERT INTO t SELECT i FROM c",
+    { statementTimeout: 20 },
+  );
+}
+
+function codeOf(fn: () => void throws SqliteError): string {
+  try {
+    fn();
+    return "ok";
+  } catch (e) {
+    return `${e.code}: ${e.message}`;
+  }
+}
+
+function rows(db: Database): i64[] {
+  return db.prepare("SELECT n FROM t ORDER BY n").all<N>().map((r) => r.n);
+}
+
+// The connection works, in and out of a transaction.
+function works(db: Database) {
+  assert(!db.inTransaction, "no transaction is open");
+  assertEq(rows(db), [] as i64[]);
+  db.transaction(() => {
+    db.exec("INSERT INTO t VALUES (7)");
+    return 0;
+  });
+  assertEq(rows(db), [7]);
+  db.close();
+}
+
+export function test_the_failure_itself_is_thrown() {
+  const db = setup();
+  const s = endless(db);
+  const got = codeOf(() => {
+    db.transaction(() => {
+      db.exec("INSERT INTO t VALUES (1)");
+      s.run();
+      return 0;
+    });
+  });
+  assertEq(got, LATE);
+  works(db);
+}
+
+// The callback catches the failure and writes on: that is not kept either, though the transaction it
+// belonged to was gone by then; and a later failure does not hide the first.
+export function test_nothing_written_after_it_is_kept() {
+  const db = setup();
+  const s = endless(db);
+  const inside: bool[] = [];
+  const got = codeOf(() => {
+    db.transaction(() => {
+      db.exec("INSERT INTO t VALUES (1)");
+      codeOf(() => {
+        s.run();
+      });
+      inside.push(db.inTransaction);
+      db.exec("INSERT INTO t VALUES (2)");
+      codeOf(() => db.exec("INSERT INTO t VALUES (2)"));
+      return 0;
+    });
+  });
+  assertEq(inside, [true]);
+  assertEq(got, LATE);
+  works(db);
+}
+
+// A nested transaction can't undo only its own work here: the outer one is gone too, and fails even
+// if its callback caught the error.
+export function test_nested() {
+  const db = setup();
+  const s = endless(db);
+  const seen: string[] = [];
+  const got = codeOf(() => {
+    db.transaction(() => {
+      db.exec("INSERT INTO t VALUES (1)");
+      db.transaction(() => {
+        db.exec("INSERT INTO t VALUES (2)");
+        seen.push(
+          codeOf(() => {
+            db.transaction(() => {
+              s.run();
+              return 0;
+            });
+          }),
+        );
+        db.exec("INSERT INTO t VALUES (3)");
+        return 0;
+      });
+      return 0;
+    });
+  });
+  assertEq(seen, [LATE]);
+  assertEq(got, LATE);
+  works(db);
+}
+
+export function test_nested_and_caught_all_the_way() {
+  const db = setup();
+  const s = endless(db);
+  const got = codeOf(() => {
+    db.transaction(() => {
+      codeOf(() => {
+        db.transaction(() => {
+          s.run();
+          return 0;
+        });
+      });
+      db.exec("INSERT INTO t VALUES (3)");
+      // One that starts after it is undone with the rest.
+      db.transaction(() => {
+        db.exec("INSERT INTO t VALUES (4)");
+        return 0;
+      });
+      return 0;
+    });
+  });
+  assertEq(got, LATE);
+  works(db);
+}
+
+export function test_or_rollback() {
+  const db = setup();
+  const got = codeOf(() => {
+    db.transaction(() => {
+      db.exec("INSERT INTO t VALUES (1)");
+      codeOf(() => db.exec("INSERT OR ROLLBACK INTO t VALUES (1)"));
+      db.exec("INSERT INTO t VALUES (2)");
+      return 0;
+    });
+  });
+  assert(got.startsWith("SQLITE_CONSTRAINT_PRIMARYKEY"), got);
+  works(db);
+}
+
+// While an iterator is open, SQLite keeps stopping whatever comes after an interrupt.
+export function test_an_interrupt_with_an_iterator_open() {
+  const db = setup();
+  const got = codeOf(() => {
+    db.transaction(() => {
+      db.exec("INSERT INTO t VALUES (1)");
+      const open = db.prepare("SELECT 1 AS n UNION ALL SELECT 2").iterate<N>();
+      open.next();
+      db.interrupt();
+      codeOf(() => db.exec("INSERT INTO t VALUES (2)"));
+      open.close();
+      db.exec("INSERT INTO t VALUES (3)");
+      return 0;
+    });
+  });
+  assert(got.startsWith("SQLITE_INTERRUPT"), got);
+  works(db);
+}
+
+// With `begin()` the program decides: `rollback()` after such a failure has nothing left to do, and
+// `commit()` says that there is no transaction.
+export function test_begin() {
+  const db = setup();
+  const s = endless(db);
+  const tx = db.begin();
+  db.exec("INSERT INTO t VALUES (1)");
+  assertEq(
+    codeOf(() => {
+      s.run();
+    }),
+    LATE,
+  );
+  assertEq(codeOf(() => tx.rollback()), "ok");
+  assertEq(rows(db), [] as i64[]);
+
+  const outer = db.begin();
+  assertEq(
+    codeOf(() => {
+      db.transaction(() => {
+        s.run();
+        return 0;
+      });
+    }),
+    LATE,
+  );
+  assert(codeOf(() => outer.commit()).startsWith("SQLITE_ERROR"), "nothing to commit");
+  works(db);
+}

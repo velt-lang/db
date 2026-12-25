@@ -39,11 +39,13 @@ pool and back would cost. Run a long query inside `spawn(...)`.
 
 - `open(path, opts = {}): Database`. `path` can be a file, `":memory:"` or a `file:` URI.
   Options: `readonly`, `fileMustExist` (throws `SQLITE_CANTOPEN` instead of creating the file),
-  `timeout` (busy timeout in ms, default 5000) and `wal` (`journal_mode = WAL`).
+  `timeout` (busy timeout in ms, default 5000), `statementTimeout` (below) and `wal`
+  (`journal_mode = WAL`).
 - `Database` is a handle, so you can pass it around and capture it in handlers and tasks.
-  Methods: `exec(sql)` (a script, no parameters), `prepare(sql): Statement`,
+  Methods: `exec(sql)` (a script, no parameters), `prepare(sql, opts = {}): Statement`,
   `pragma(source): string` (first value, for example `"wal"`), `inTransaction`,
-  `transaction(fn)`, `begin(): Transaction`, `backup(path, opts = {})` and `close()`.
+  `transaction(fn)`, `begin(): Transaction`, `backup(path, opts = {})`,
+  `interrupt()` and `close()`.
 - `Statement`: `run(): RunResult { changes, lastInsertRowid }`, `get<T>(): T | null`,
   `all<T>(): T[]`, plus `runWith(params)`, `getWith<T>(params)` and `allWith<T>(params)`, and
   `close()`. `T` is usually inferred from the annotation (`const u: User | null = s.getWith(…)`).
@@ -72,7 +74,9 @@ pool and back would cost. Run a long query inside `spawn(...)`.
 - `transaction(fn)` (`fn: () => T throws E`) commits after `fn` returns and returns its
   result. If `fn` throws, or any operation on the connection failed in the meantime (even one
   `fn` caught), it rolls back and throws that error: the transaction is all-or-nothing. Nested
-  calls use savepoints: a failed inner transaction undoes only its own work.
+  calls use savepoints: a failed inner transaction undoes only its own work. Only a failure that
+  makes SQLite undo everything by itself (a write stopped by `interrupt()` or a time limit, a full
+  disk, `OR ROLLBACK`) fails the outer ones too, and what `fn` writes after it is undone as well.
   `begin()` returns a `Transaction` with `commit()` and `rollback()` for explicit control.
 - `backup(path, opts = {})` copies the whole database, in memory or in a file, to the file `path`,
   replacing what it holds. Tasks go on using the database meanwhile: they get their turn after every
@@ -81,9 +85,40 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   to the database's `timeout`, then throws `SQLITE_BUSY`; a transaction open on this connection that
   has written is such a lock, so don't call it inside one. A write of another connection makes the
   copying start over. After an error the file is as it was before.
+- **Stopping a call**: `statementTimeout` in milliseconds, for every call of a connection
+  (`open(path, { statementTimeout: 500 })`) or of one statement (`prepare(sql, { statementTimeout:
+  5000 })`, which goes before it; `Infinity` is no limit). It is for one `run`, `get`, `all`, `exec`
+  or `pragma`, or for each row of `iterate`: what the program does between two rows doesn't count.
+  `db.interrupt()`, from another task, stops what runs on the connection, or does nothing if nothing
+  does; an open iterator counts as running, so its next row throws, and other calls do until it has
+  ended. Either way the call throws `SQLITE_INTERRUPT`; for a time limit the message says so.
+  Neither cuts short a wait for another connection's lock (that is `timeout`'s), nor one long step
+  inside SQLite.
 - `SqliteError { code, message }`: `code` is SQLite's name, for example `"SQLITE_ERROR"`,
-  `"SQLITE_CONSTRAINT_UNIQUE"`, `"SQLITE_BUSY"`, `"SQLITE_RANGE"` (parameters) or
-  `"SQLITE_MISUSE"` (closed handle, several statements passed to `prepare`).
+  `"SQLITE_CONSTRAINT_UNIQUE"`, `"SQLITE_BUSY"`, `"SQLITE_INTERRUPT"`, `"SQLITE_RANGE"` (parameters)
+  or `"SQLITE_MISUSE"` (closed handle, several statements passed to `prepare`).
+
+```ts
+import { Database, open } from "sqlite";
+
+struct Total {
+  n: i64;
+}
+
+// Counting takes as long as it takes, but no longer than two seconds, or until `db.interrupt()`.
+function count(db: Database): i64 | null {
+  try {
+    const s = db.prepare("SELECT count(*) AS n FROM events", { statementTimeout: 2000 });
+    const total: Total | null = s.get();
+    return total?.n ?? null;
+  } catch (e) {
+    if (e.code == "SQLITE_INTERRUPT") {
+      return null;
+    }
+    throw e;
+  }
+}
+```
 
 ```ts
 import { open } from "sqlite";
@@ -132,11 +167,12 @@ can't be used there).
 ## Layout
 
 - `src/lib.velt`: the API (re-exports); `src/database.velt`, `statement.velt`, `transaction.velt`,
-  `row_iterator.velt`, `run_result.velt`, `open_options.velt`, `backup_options.velt`, `errors.velt`:
-  one type each; `src/backup.velt`: the copying; `src/sqlite3.velt`: SQLite's C functions, the only
-  `declare c`s, with `src/connection.velt` (the handle and its gate), `src/book.velt` (its statement
-  cache), `src/info.velt` (what the cache remembers of a statement), `src/compiled.velt` (a stepped
-  statement and its current row) and `src/binder.velt` (its parameters).
+  `row_iterator.velt`, `run_result.velt`, `open_options.velt`, `prepare_options.velt`,
+  `backup_options.velt`, `errors.velt`: one type each; `src/backup.velt`: the copying;
+  `src/time_limit.velt`: how long a call may take; `src/sqlite3.velt`: SQLite's C functions, the
+  only `declare c`s, with `src/connection.velt` (the handle and its gate), `src/book.velt` (its
+  statement cache), `src/info.velt` (what the cache remembers of a statement), `src/compiled.velt`
+  (a stepped statement and its current row) and `src/binder.velt` (its parameters).
 - `src/rows/`: rows read into types and parameters bound from them, by code generated for each type
   at compile time (`src/rows/generate/`).
 - `native/`: SQLite's amalgamation, unchanged; to update it, replace both files with a release's,
