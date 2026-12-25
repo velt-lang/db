@@ -1,0 +1,283 @@
+// postgres (internal): `Listening`, the state behind a listener's lock (listener.velt): the open
+// connection, the channels it listens to, and the changes to them that wait for the server's word.
+//
+// A change is one request of the simple protocol, written under the lock, and takes its place in line:
+// the server answers requests in order, each with one `ReadyForQuery`. It runs a request's statements
+// as one transaction, so a change takes effect whole or not at all. So tasks can change channels at
+// once, and one that gives up waiting leaves the others in order.
+
+import { Channel, channel } from "velt/sync";
+import { AbortController } from "velt/task";
+import { PgConfig } from "./config";
+import { closed, connectionClosed, Failure } from "./failure";
+import { Out, query, terminate } from "./frontend";
+import { GAVE_UP, Handed, Mailbox, Taker } from "./mailbox";
+import { PgNotification } from "./notification";
+import { PgStream } from "./transport";
+
+// What `Listening.install` did with a connection.
+export const CLOSED: u8 = 0;
+/** It works: there is nothing to listen to again. */
+export const READY: u8 = 1;
+/** Whether it does shows once the server has the channels of before. */
+export const RESTORING: u8 = 2;
+
+/** What became of a change: `failure` is null once the server made it. */
+export struct Outcome {
+  failure: Failure | null;
+}
+
+/** Channels to listen to, or to stop listening to. */
+export struct Change {
+  listen: bool;
+  names: string[];
+  /** Where the outcome goes; null for the channels listened to again after a lost connection. */
+  done: Channel<Outcome> | null;
+}
+
+/** What `Listening.request` found. */
+export struct Requested {
+  closed: bool;
+  /** Nothing is reading or connecting: the caller starts it. */
+  starts: bool;
+}
+
+/** What `Listening.next` found: a notification, or a place in line, or neither (see `status`). */
+export struct Next {
+  note: PgNotification | null;
+  place: Taker | null;
+  /** `WAITS`, `STARTS`, `FAILED` or `ENDED`. */
+  status: u8;
+}
+
+/** There is a notification, or a place in line for one. */
+export const WAITS: u8 = 0;
+/** The same, and nothing is reading or connecting: the caller starts it. */
+export const STARTS: u8 = 1;
+/** There is no connection, and nobody was told `why` yet. */
+export const FAILED: u8 = 2;
+/** The listener is closed. */
+export const ENDED: u8 = 3;
+
+// A channel's name as SQL has it, letter by letter.
+function quoted(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+function answer(changes: Change[], failure: Failure) {
+  for (const c of changes) {
+    c.done?.trySend({ failure: failure });
+  }
+}
+
+/** The state behind a listener's lock. */
+export class Listening {
+  config: PgConfig;
+  /** Holds a token once the listener is back after a lost connection; closed by `close()`. */
+  back: Channel<bool> = channel<bool>(1);
+  /** Aborted by `close()`: ends the wait between attempts. */
+  stop: AbortController = new AbortController();
+  // The open connection; null while there is none.
+  private stream: PgStream | null;
+  private closed: bool = false;
+  // Whether a task reads the connection or opens the next one.
+  private running: bool = true;
+  /** Why the last such task gave up. */
+  why: Failure = connectionClosed();
+  // Whether a `next()` has yet to throw it.
+  private untold: bool = false;
+  private mailbox: Mailbox = new Mailbox();
+  // What the server has: listened to again after a lost connection.
+  private channels: Set<string> = new Set<string>();
+  // Sent and not answered yet, in order.
+  private sent: Change[] = [];
+  // Changes that found no connection.
+  private waiting: Change[] = [];
+
+  constructor(config: PgConfig, stream: PgStream) {
+    this.config = config;
+    this.stream = stream;
+  }
+
+  /** Sends `c`, or keeps it for the next connection. */
+  request(c: Change): Requested {
+    if (this.closed) {
+      return { closed: true, starts: false };
+    }
+    const s = this.stream;
+    if (s != null && this.write(s, c)) {
+      return { closed: false, starts: false };
+    }
+    this.waiting.push(c);
+    return { closed: false, starts: this.start() };
+  }
+
+  // Queues `c` on the socket; false if that takes no more: it is aborted, so its reader ends, and the
+  // change goes to the next connection.
+  private write(s: PgStream, c: Change): bool {
+    const verb = c.listen ? "LISTEN" : "UNLISTEN";
+    const o = new Out(256);
+    query(o, c.names.map((n) => `${verb} ${quoted(n)}`).join("; "));
+    try {
+      s.writeBytesLater(o.bytes, 0, o.len as number);
+    } catch (e) {
+      s.abort();
+      return false;
+    }
+    this.sent.push(c);
+    return true;
+  }
+
+  // Whether the caller has to start a task, since none is running.
+  private start(): bool {
+    const starts = !this.running;
+    this.running = true;
+    this.untold = false;
+    return starts;
+  }
+
+  /**
+   * The server is done with the first change in line, which failed for the reason `why` unless that's
+   * null. True if it was the one that listens again after a lost connection.
+   */
+  settled(why: Failure | null): bool {
+    const c = this.sent.shift() ?? null;
+    if (c == null) {
+      return false;
+    }
+    const done = c.done;
+    if (done == null) {
+      if (why == null) {
+        this.back.trySend(true);
+      }
+      return true;
+    }
+    if (why == null) {
+      for (const name of c.names) {
+        if (c.listen) {
+          this.channels.add(name);
+        } else {
+          this.channels.delete(name);
+        }
+      }
+    }
+    done.trySend({ failure: why });
+    return false;
+  }
+
+  /**
+   * The connection ended, for the reason `why`, and the changes on their way with it. Whether
+   * notifications may be missed from now on: there are channels to listen to.
+   */
+  lost(why: Failure): bool {
+    answer(this.sent, why);
+    this.sent = [];
+    this.stream = null;
+    return this.listens;
+  }
+
+  /** Whether there are channels to listen to. */
+  get listens(): bool {
+    return this.channels.size > 0;
+  }
+
+  /** The next connection is open: listens to every channel again, before the changes that waited. */
+  install(s: PgStream): u8 {
+    if (this.closed) {
+      return CLOSED;
+    }
+    this.stream = s;
+    if (this.listens) {
+      this.write(s, { listen: true, names: Array.from(this.channels), done: null });
+    }
+    const waiting = this.waiting;
+    this.waiting = [];
+    for (const c of waiting) {
+      if (!this.write(s, c)) {
+        this.waiting.push(c);
+      }
+    }
+    return this.listens ? RESTORING : READY;
+  }
+
+  /** `next()`: the oldest notification, or what to do without one. */
+  next(): Next {
+    const note = this.mailbox.take();
+    if (note != null) {
+      return { note: note, place: null, status: WAITS };
+    }
+    if (this.closed) {
+      return { note: null, place: null, status: ENDED };
+    }
+    if (this.untold) {
+      this.untold = false;
+      return { note: null, place: null, status: FAILED };
+    }
+    return { note: null, place: this.mailbox.wait(), status: this.start() ? STARTS : WAITS };
+  }
+
+  /** A `next()` waited long enough, if it still waits. */
+  expire(id: i64) {
+    this.mailbox.expire(id);
+  }
+
+  /** The task of a `next()` is gone: what it was handed goes to another. */
+  leave(id: i64, hand: Channel<Handed>) {
+    if (this.mailbox.withdraw(id) != null) {
+      return;
+    }
+    const got = hand.tryReceive();
+    if (got == null || this.closed) {
+      return;
+    }
+    if (got.note != null) {
+      this.mailbox.deliverAgain(got.note);
+    } else if (got.mark == GAVE_UP && !this.running) {
+      this.untold = true;
+    }
+  }
+
+  /** A notification came. */
+  deliver(n: PgNotification) {
+    if (!this.closed) {
+      this.mailbox.deliver(n);
+    }
+  }
+
+  /**
+   * No more attempts, until someone asks for one. Every `next()` that waits is told why; without
+   * any, the next one is.
+   */
+  gaveUp(why: Failure) {
+    this.running = false;
+    this.why = why;
+    this.untold = !this.mailbox.giveUp();
+    answer(this.waiting, why);
+    this.waiting = [];
+  }
+
+  /** `close()`: whoever waits is told, and the reader ends with the connection. */
+  close() {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.back.close();
+    this.stop.abort();
+    answer(this.sent.concat(this.waiting), closed("listener"));
+    this.sent = [];
+    this.waiting = [];
+    this.mailbox.close();
+    const s = this.stream;
+    if (s != null) {
+      const o = new Out(8);
+      terminate(o);
+      s.tryWrite(o.bytes, 0, o.len as number);
+      s.abort();
+    }
+  }
+
+  get isClosed(): bool {
+    return this.closed;
+  }
+}

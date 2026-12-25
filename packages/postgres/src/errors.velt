@@ -6,7 +6,7 @@ import { Failure } from "./failure";
  * A failed PostgreSQL operation. `code` is the server's SQLSTATE ("23505" unique violation,
  * "42P01" undefined table, "42601" syntax error, "25P02" aborted transaction …) or, for
  * failures outside the server: "ECONNREFUSED" and the other std/io names, "ECONNRESET" (the
- * connection was lost), "ECLOSED" (closed client or ended pool), "EINVAL" (bad connection
+ * connection was lost), "ECLOSED" (closed client or ended pool), "ENOMSG" (no notification in time), "EINVAL" (bad connection
  * string or parameters), "ETLS" (TLS handshake or certificate), "ENOTSUP" (a column type
  * that cannot be decoded) or "EMISMATCH" (a row that does not fit the requested type).
  */

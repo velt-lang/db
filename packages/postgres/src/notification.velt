@@ -1,0 +1,15 @@
+// `PgNotification`: what a `NOTIFY` sent.
+
+/** A notification from a `Listener`. */
+export struct PgNotification {
+  channel: string;
+  /** What `NOTIFY` or `pg_notify` gave with it; "" for nothing. */
+  payload: string;
+  /** The process id of the server session that sent it. */
+  pid: i64;
+  /**
+   * The connection was lost before this one came and is open again: some may be missing in between,
+   * since the server keeps none for a listener that is away.
+   */
+  afterGap: bool;
+}
