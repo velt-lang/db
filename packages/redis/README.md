@@ -27,32 +27,43 @@ The full guide: https://veltlang.com/docs/packages/redis/.
   `rediss://` uses TLS, also trusting the PEM CAs in `ca`.
 - `RedisClient` (a handle, many tasks may use it at once; `close()` when done; closing
   again does nothing):
-  - Commands that take several keys or values take a `string[]`: `del(["a", "b"])`.
-  - Keys and strings: `get(key): string | null`, `set(key, value, opts: SetOptions { ex?, px?, nx?,
+  - Commands that take several keys or values take an array: `del(["a", "b"])`.
+  - Values are text or bytes: `set`, `mset`, `hset`, `hmset`, `lpush`, `rpush`, `sadd`, `srem`,
+    `sismember`, `publish` and `call` take a `string` or a `u8[]`. To read bytes, use the call
+    that ends in `Bytes` (below). A call that returns text throws `RedisError` "ENOTUTF8" for a
+    value that is not UTF-8, and names the one to use; the connection stays usable. (`lpop` and
+    `rpop` have taken the element off the list by then.) Keys, hash fields, channels and the
+    members of sorted sets are text; `call` takes bytes in any place.
+  - Keys and strings: `get(key): string | null`, `getBytes(key): u8[] | null`, `set(key, value, opts: SetOptions { ex?, px?, nx?,
     xx? } = {}): bool` (false when `nx`/`xx` prevented it), `del(keys): i64`,
     `exists(keys): i64`, `expire(key, seconds): bool`, `pexpire(key, ms): bool`, `ttl(key)`,
     `pttl(key)` (-1 no expiry, -2 missing), `persist(key): bool`, `incr`, `incrBy(key, n)`,
-    `decr`, `decrBy` (`i64`), `mget(keys): (string | null)[]`, `mset(entries: Map<string,
-    string>)`, `keys(pattern): string[]`, `ping(): string`.
-  - Hashes: `hget(key, field): string | null`, `hset(key, field, value): i64`,
+    `decr`, `decrBy` (`i64`), `mget(keys): (string | null)[]`, `mgetBytes(keys): (u8[] | null)[]`,
+    `mset(entries: Map<string, string>)` (or `Map<string, u8[]>`), `keys(pattern): string[]`, `ping(): string`.
+  - Hashes: `hget(key, field): string | null`, `hgetBytes(key, field): u8[] | null`, `hset(key, field, value): i64`,
     `hmset(key, fields: Map<string, string>): i64`, `hgetall(key): Map<string, string>`,
+    `hgetallBytes(key): Map<string, u8[]>`,
     `hdel(key, fields): i64`, `hincrBy(key, field, n): i64`, `hlen(key): i64`.
   - Lists: `lpush(key, values)`, `rpush(key, values)` (new length), `lpop(key)`, `rpop(key)`
-    (`string | null`), `lrange(key, start, stop): string[]` (negative indexes count from the
-    end), `llen(key)`.
+    (`string | null`), `lpopBytes(key)`, `rpopBytes(key)` (`u8[] | null`),
+    `lrange(key, start, stop): string[]` (negative indexes count from the end),
+    `lrangeBytes(key, start, stop): u8[][]`, `llen(key)`.
   - Sets: `sadd(key, members)`, `srem(key, members)` (`i64`), `smembers(key): string[]`,
+    `smembersBytes(key): u8[][]`,
     `sismember(key, member): bool`, `scard(key)`.
   - Sorted sets: `zadd(key, members: ZMember[]): i64` with `ZMember { member, score: f64 }`,
     `zrange(key, start, stop): string[]`, `zrangeWithScores(...): ZMember[]`,
     `zscore(key, member): f64 | null`, `zrem(key, members): i64`,
     `zincrby(key, increment, member): f64`, `zcard(key)`. Infinite scores map to `±inf`.
-  - `call(args: string[]): RedisReply` runs any command (`args[0]` is its name).
+  - `call(args): RedisReply` runs any command (`args[0]` is its name); `args` is a `string[]`, or a
+    `(string | u8[])[]`.
   - `publish(channel, message): i64` (number of receivers).
   - `pipeline()` / `multi(): RedisPipeline`; `duplicate(): Promise<RedisClient>` (a second
     connection, e.g. for blocking commands like `BLPOP`); `close()`.
 - `RedisReply { kind: "nil" | "status" | "error" | "int" | "string" | "array"; text; int;
-  items }` with `isNull()`, `isError()`, `asString(): string | null`, `asInt(): i64 | null`,
-  `asStrings(): string[]`.
+  items }` with `isNull()`, `isError()`, `asString(): string | null`, `asBytes(): u8[] | null`,
+  `asInt(): i64 | null`, `asStrings(): string[]`. It keeps the bytes that came: `text`,
+  `asString()` and `asStrings()` throw "ENOTUTF8" for a string that is not UTF-8.
 - `RedisPipeline`: queue with `get set del incr incrBy expire hget hset lpush rpush sadd zadd
   publish` or `call(args)` (all return nothing), then `exec(): Promise<RedisReply[]>`, one
   reply per command. In a pipeline a rejected command is an `"error"` reply, not a throw; a
@@ -66,10 +77,12 @@ The full guide: https://veltlang.com/docs/packages/redis/.
   `punsubscribe(patterns)`, `close()` (from any task; closing again does nothing). A
   subscriber is an `AsyncIterable<RedisMessage, RedisError>`: `for await (const m of sub)`
   receives messages until `close()`; leaving the loop early keeps the subscription.
-- `RedisMessage { channel; message; pattern: string | null }`.
+- `RedisMessage { channel; message; pattern: string | null }` with `messageBytes(): u8[]` and
+  `channelBytes(): u8[]`; `message` and `channel` throw "ENOTUTF8" when they are not UTF-8.
 - `RedisError { code, message }`: `code` is the server's error code for error replies
-  (`"WRONGTYPE"`, `"ERR"`, `"NOAUTH"`, `"WRONGPASS"`, `"EXECABORT"`, …) or an I/O code
-  (`"ECONNREFUSED"`, `"ECONNRESET"`, `"ETIMEDOUT"`, `"EINVAL"` for a bad URL or argument).
+  (`"WRONGTYPE"`, `"ERR"`, `"NOAUTH"`, `"WRONGPASS"`, `"EXECABORT"`, …), an I/O code
+  (`"ECONNREFUSED"`, `"ECONNRESET"`, `"ETIMEDOUT"`, `"EINVAL"` for a bad URL or argument), or
+  `"ENOTUTF8"` for bytes read as text.
 
 ```ts
 import { connect, subscribe } from "redis";
@@ -79,6 +92,9 @@ async function main() {
   await redis.set("greeting", "hello", { ex: 60 });
   console.log(await redis.get("greeting")); // hello
   console.log(await redis.incr("visits")); // 1, 2, …
+
+  await redis.set("icon", [137u8, 80u8, 78u8, 71u8]);
+  console.log((await redis.getBytes("icon"))?.length); // 4
 
   const p = redis.pipeline();
   p.hset("user:1", "name", "Ada");
@@ -101,8 +117,8 @@ connection is reopened automatically: commands already sent on it throw `RedisEr
 (they may have run, so they are not resent); later commands wait while the client reconnects with
 exponential backoff (50 ms doubling to 2 s, for up to 10 s; then they throw the connect error and
 the next command tries again). Subscribers do not reconnect. Messages are pulled with `next()` or
-`for await`. Values are UTF-8 strings (invalid bytes read back as U+FFFD). Not available on
-WebAssembly.
+`for await`. The text of status and error replies is always a string (invalid bytes there read as
+U+FFFD). Not available on WebAssembly.
 
 ## Layout and tests
 
@@ -110,14 +126,15 @@ WebAssembly.
   `reply.velt`, `message.velt`, `errors.velt`, `redis_connect_options.velt`, `set_options.velt`,
   `z_member.velt`: one type each (`src/types.velt` re-exports the last three).
 - `src/resp.velt` and `raw_reply.velt`: the wire protocol; `src/url.velt` and `endpoint.velt`:
-  connection URLs; `src/args.velt`: command arguments; `src/connection.velt`: TCP or TLS, the
-  handshake and reconnecting; `src/read_buffer.velt`: what has arrived; `src/multiplex.velt`,
-  `line.velt`, `reader.velt`, `slot.velt`, `waiting.velt`, `outcome.velt`, `failure.velt`: one
-  connection shared by every task.
-- `tests/`: `velt test` in this directory. Most need a server: set `VELT_TEST_REDIS_URL`
-  (`redis://host:6379`), and for TLS `VELT_TEST_REDISS_URL` and `VELT_TEST_REDISS_CA` (a PEM
-  file); without them those tests do nothing. The repository's `scripts/services.sh start`
-  starts both servers. `reconnect.test.velt`, `client_edges.test.velt`,
+  connection URLs; `src/encoder.velt`: commands with values, text or bytes; `src/args.velt`: `SET`
+  and its options; `src/text.velt`: a string from the server, which may not be UTF-8;
+  `src/connection.velt`: TCP or TLS, the handshake and reconnecting; `src/read_buffer.velt`: what
+  has arrived; `src/multiplex.velt`, `line.velt`, `reader.velt`, `slot.velt`, `waiting.velt`,
+  `outcome.velt`, `failure.velt`: one connection shared by every task.
+- `tests/`: `velt test` in this directory. `bytes.test.velt` has the values that are bytes. Most
+  need a server: set `VELT_TEST_REDIS_URL` (`redis://host:6379`), and for TLS `VELT_TEST_REDISS_URL`
+  and `VELT_TEST_REDISS_CA` (a PEM file); without them those tests do nothing. The repository's
+  `scripts/services.sh start` starts both servers. `reconnect.test.velt`, `client_edges.test.velt`,
   `resp.test.velt` and `url.test.velt` need none. `tests/ends/closed_client.velt` is a program that
   must end once it has closed its client; `scripts/check.sh` runs it.
 

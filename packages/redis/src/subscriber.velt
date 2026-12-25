@@ -21,6 +21,7 @@ import { RawReply } from "./raw_reply";
 import { ReadBuffer } from "./read_buffer";
 import { ARRAY, encodeCommand, ERROR, Parser } from "./resp";
 import { RedisConnectOptions } from "./types";
+import { Text, textAt } from "./text";
 import { parseUrl } from "./url";
 
 // A message on its way to `next()`, or (`failure`) why there will be no more.
@@ -52,6 +53,10 @@ function commandName(patterns: bool, subscribe: bool): string {
   return subscribe ? "SUBSCRIBE" : "UNSUBSCRIBE";
 }
 
+function messageOf(channel: Text, message: Text, pattern: string | null): RedisMessage {
+  return new RedisMessage(channel.text, message.text, pattern, channel.raw, message.raw);
+}
+
 /** Routes one push to `events` or `acks`; anything unexpected is ignored. */
 export function dispatch(r: RawReply, events: Channel<Event>, acks: Channel<Ack>) {
   if (r.tags[0] == ERROR) {
@@ -62,11 +67,11 @@ export function dispatch(r: RawReply, events: Channel<Event>, acks: Channel<Ack>
     return;
   }
   const kind = r.strs[1].toLowerCase();
-  const at = (i: usize): string => (i < r.strs.length ? r.strs[i] : "");
+  const at = (i: usize): Text => (i < r.strs.length ? textAt(r, i) : { text: "", raw: null });
   if (kind == "message") {
-    events.trySend({ failure: null, message: new RedisMessage(at(2), at(3), null) });
+    events.trySend({ failure: null, message: messageOf(at(2), at(3), null) });
   } else if (kind == "pmessage") {
-    events.trySend({ failure: null, message: new RedisMessage(at(3), at(4), at(2)) });
+    events.trySend({ failure: null, message: messageOf(at(3), at(4), at(2).text) });
   } else if (
     kind == "subscribe" || kind == "psubscribe" || kind == "unsubscribe" || kind == "punsubscribe"
   ) {
@@ -121,7 +126,7 @@ async function change(
     throw closedHandle();
   }
   const out = new StringBuilder();
-  encodeCommand(out, [command, ...names], 0, names.length + 1);
+  encodeCommand(out, [command, ...names]);
   let failed: Failure | null = null;
   try {
     await h.stream.write(out.toString());

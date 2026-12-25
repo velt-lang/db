@@ -5,6 +5,7 @@
 import { TcpStream } from "velt/net";
 import { IoError } from "velt/io";
 import { Channel, channel } from "velt/sync";
+import { Payload, payloadOf } from "./encoder";
 import { Endpoint } from "./endpoint";
 import { closedFailure, Failure, ioFailure } from "./failure";
 import { Outcome } from "./outcome";
@@ -85,7 +86,7 @@ export class Line {
     this.stream = stream;
   }
 
-  submit(payload: string, want: i64, kind: u8): Submitted {
+  submit<P extends Payload>(payload: P, want: i64, kind: u8): Submitted {
     const done = this.free.pop() ?? channel<Outcome>(1);
     const status = this.queue(payload, want, kind, done);
     return {
@@ -95,7 +96,7 @@ export class Line {
     };
   }
 
-  private queue(payload: string, want: i64, kind: u8, done: Channel<Outcome>): u8 {
+  private queue<P extends Payload>(payload: P, want: i64, kind: u8, done: Channel<Outcome>): u8 {
     if (this.closed) {
       return CLOSED;
     }
@@ -107,7 +108,7 @@ export class Line {
     if (s != null && this.write(s, payload, want, kind, done)) {
       return SENT;
     }
-    this.waiting.push({ payload: payload, want: want, kind: kind, done: done });
+    this.waiting.push({ payload: payloadOf(payload), want: want, kind: kind, done: done });
     if (s != null || this.reconnecting) {
       return WAITS;
     }
@@ -126,9 +127,18 @@ export class Line {
 
   // Queues the bytes, and the slot their replies complete; false if the socket takes no more: it
   // is aborted, so the reader ends it and whoever waits goes to the next connection.
-  private write(s: TcpStream, payload: string, want: i64, kind: u8, done: Channel<Outcome>): bool {
+  private write<P extends Payload>(
+    s: TcpStream,
+    payload: P,
+    want: i64,
+    kind: u8,
+    done: Channel<Outcome>,
+  ): bool {
     try {
-      this.queued = s.writeLater(payload);
+      this.queued =
+        typeof payload === "string"
+          ? s.writeLater(payload as string)
+          : s.writeBytesLater(payload as u8[]);
     } catch (e) {
       if (this.sendFailure == null) {
         this.sendFailure = e instanceof IoError ? ioFailure(e.code, e.message) : closedFailure();

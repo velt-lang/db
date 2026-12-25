@@ -45,7 +45,7 @@ async function codeOf(p: Promise<string, RedisError>): Promise<string> {
 }
 
 export function test_a_transaction_is_exec_s_array() {
-  const ok = transaction({ tags: [5, 3], nums: [1, 3], strs: ["", ""] }, null);
+  const ok = transaction({ tags: [5, 3], nums: [1, 3], strs: ["", ""], raws: null }, null);
   assert(ok.failure == null, "it committed");
   assertEq(ok.reply.nums[1], 3);
 }
@@ -53,7 +53,7 @@ export function test_a_transaction_is_exec_s_array() {
 export function test_an_aborted_transaction_names_the_rejected_command() {
   const f =
     transaction(
-      { tags: [2], nums: [0], strs: ["EXECABORT Transaction discarded"] },
+      { tags: [2], nums: [0], strs: ["EXECABORT Transaction discarded"], raws: null },
       "ERR unknown command 'NOPE'",
     ).failure;
   if (f == null) {
@@ -61,7 +61,7 @@ export function test_an_aborted_transaction_names_the_rejected_command() {
   }
   assertEq(f.code, "EXECABORT");
   assert(f.message.includes("NOPE"), f.message);
-  const watched = transaction({ tags: [0], nums: [0], strs: [""] }, null).failure;
+  const watched = transaction({ tags: [0], nums: [0], strs: [""], raws: null }, null).failure;
   if (watched == null) {
     panic("a watched key changed");
   }

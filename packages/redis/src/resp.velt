@@ -5,7 +5,7 @@
 // still wait for, so a large reply arriving in many reads is parsed once, in linear time: an
 // incomplete frame's bytes stay in the caller's buffer until more arrive.
 
-import { utf8Length } from "velt/encoding";
+import { isAscii, utf8Length } from "velt/encoding";
 import { RawReply } from "./raw_reply";
 
 // Node kinds (`RawReply.tags`, reply.velt).
@@ -15,6 +15,8 @@ export const ERROR: u8 = 2;
 export const INT: u8 = 3;
 export const STRING: u8 = 4;
 export const ARRAY: u8 = 5;
+/** A bulk string that is not UTF-8: its bytes are `raws[nums[i]]`. */
+export const BYTES: u8 = 6;
 
 // Bulk strings and arrays larger than Redis' own 512 MiB limit are protocol errors.
 const MAX_LEN: i64 = 512 * 1024 * 1024;
@@ -26,24 +28,27 @@ const MAX_DEPTH: usize = 1024;
 const CR: u8 = 13;
 const LF: u8 = 10;
 
-/** Appends the RESP encoding of the command `args[from..to]` (its name first) to `out`. */
-export function encodeCommand(out: StringBuilder, args: string[], from: usize, to: usize) {
+/** Appends the RESP encoding of the command `args` (its name first) to `out`. */
+export function encodeCommand(out: StringBuilder, args: string[]) {
   out.append("*");
-  out.appendInt((to - from) as i64);
-  out.append("\r\n");
-  for (let i = from; i < to; i++) {
-    const arg = args[i];
-    out.append("$");
-    out.appendInt(utf8Length(arg) as i64);
-    out.append("\r\n");
-    out.append(arg);
-    out.append("\r\n");
+  out.appendInt(args.length as i64);
+  for (const arg of args) {
+    encodeArg(out, arg);
   }
+  out.append("\r\n");
+}
+
+/** Appends one argument, after the line end that what came before still lacks: one append less. */
+export function encodeArg(out: StringBuilder, arg: string) {
+  out.append("\r\n$");
+  out.appendInt(utf8Length(arg) as i64);
+  out.append("\r\n");
+  out.append(arg);
 }
 
 /** An empty reply. */
 export function emptyReply(): RawReply {
-  return { tags: [], nums: [], strs: [] };
+  return { tags: [], nums: [], strs: [], raws: null };
 }
 
 /** Incremental reply parser (see the module header). */
@@ -139,8 +144,27 @@ export class Parser {
     if (buf[stop] != CR || buf[stop + 1] != LF) {
       return this.fail("bulk string not terminated by CRLF");
     }
-    this.scalar(STRING, 0, buf.utf8Slice(start, stop));
+    const text = buf.utf8Slice(start, stop);
+    if (isAscii(text)) {
+      this.scalar(STRING, 0, text);
+    } else {
+      this.notAscii(buf, start, stop, text);
+    }
     return stop + 2 - pos;
+  }
+
+  // The bulk string `buf[start..stop]`, which `utf8Slice` reads as `text`: that puts U+FFFD where the
+  // bytes are not UTF-8, so then they are kept instead.
+  private notAscii(buf: u8[], start: i64, stop: i64, text: string) {
+    if (buf.utf8Equals(text, start, stop)) {
+      this.scalar(STRING, 0, text);
+      return;
+    }
+    const r = this.reply;
+    const raws = r.raws ?? [];
+    raws.push(buf.slice(start, stop));
+    this.reply = { tags: r.tags, nums: r.nums, strs: r.strs, raws: raws };
+    this.scalar(BYTES, (raws.length - 1) as i64, "");
   }
 
   // The digits in `buf[from..to]`, as Rust's `i64::from_str` reads them.

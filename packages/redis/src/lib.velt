@@ -9,6 +9,9 @@
 // with backoff (for up to 10 s, then they throw the connect error, e.g. "ECONNREFUSED").
 // Subscribers do not reconnect.
 //
+// Values are text or bytes: `set(key, bytes)`, `getBytes(key)`. Reading bytes that are not UTF-8 as
+// text throws "ENOTUTF8" rather than changing them.
+//
 // Every failure throws `RedisError` with a `code`: the server's error code for error replies
 // ("WRONGTYPE", "ERR", "NOAUTH", …) or an I/O code ("ECONNREFUSED", "ECONNRESET", "EINVAL").
 
