@@ -194,6 +194,6 @@ export async function test_a_connection_back_after_the_pool_ended_is_closed() {
   const pool = poolOf(fakeUrl(await serve([])));
   const conn = await borrow(pool);
   pool.with((p) => p.end());
-  assert(pool.with((p) => p.arrived(conn)) == null, "nobody waits");
+  assert(pool.with((p) => p.arrived(conn)).waiter == null, "nobody waits");
   assert(conn.with((l) => l.isLost), "closed");
 }

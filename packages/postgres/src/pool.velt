@@ -20,6 +20,7 @@ import {
   selectAll,
   selectFirst,
 } from "./ops";
+import { limitsOf } from "./pool_limits";
 import { PoolOptions } from "./pool_options";
 import {
   connectionGone,
@@ -30,12 +31,17 @@ import {
   TAKE_ENDED,
   TAKE_IDLE,
   TAKE_OPEN,
+  TAKE_STALE,
 } from "./pool_state";
 import { simple } from "./connection";
 import { openConnection } from "./startup";
 import { Lent } from "./lent";
 import { TcpStream } from "velt/net";
 import { Opening } from "./opening";
+import { AbortController, AbortSignal } from "velt/task";
+import { Channel } from "velt/sync";
+import { Grant } from "./grant";
+import { sleepUnless } from "./reaper";
 import { WaitingForPool } from "./waiting_for_pool";
 
 // Opens a connection under the leave `take` or a waiter's grant gave.
@@ -45,8 +51,10 @@ async function open(pool: PoolHandle): Promise<Conn> throws PgError {
   const conn = await openConnection(config);
   opening.released = true;
   const owner = pool;
+  const life = pool.with((p) => p.limits.life);
   conn.with((l) => {
     l.pool = owner;
+    l.expiresAt = life > 0 ? performance.now() + (life as f64) : 0.0;
   });
   return conn;
 }
@@ -64,6 +72,17 @@ async function settled(pool: PoolHandle, conn: Conn, socket: TcpStream) {
     // `stillAlive`'s read reports it.
   }
   lent.released = true;
+}
+
+// Ends the wait on `ch` after `ms`, unless `served` is aborted before. A grant that came first is
+// still received; one that comes later goes to the next waiter.
+async function expire(ch: Channel<Grant>, ms: i64, served: AbortSignal) {
+  await sleepUnless(ms, served);
+  ch.close();
+}
+
+function tooLong(ms: i64): PgError {
+  return new PgError("ETIMEDOUT", `all of the pool's connections were busy for ${ms} ms`);
 }
 
 /**
@@ -89,6 +108,11 @@ export async function borrow(pool: PoolHandle): Promise<Conn> throws PgError {
       }
       continue;
     }
+    if (t.status == TAKE_STALE) {
+      t.conn?.with((l) => l.shutDownWhenIdle());
+      connectionGone(pool);
+      continue;
+    }
     if (t.status == TAKE_OPEN) {
       return await open(pool);
     }
@@ -98,13 +122,23 @@ export async function borrow(pool: PoolHandle): Promise<Conn> throws PgError {
     const ch = t.wait;
     if (ch != null) {
       const waiting = new WaitingForPool(pool, ch);
+      const limit = t.limit;
+      const served = limit > 0 ? new AbortController() : null;
+      if (served != null) {
+        waiting.timer = served;
+        spawn(expire(ch, limit, served.signal));
+      }
       const g = await ch.receive();
       waiting.released = true;
+      served?.abort();
       if (g == null) {
-        // The pool ended, which closed the channel.
-        throw poolClosed();
+        // The pool ended or the time is up: either closed the channel.
+        throw pool.with((p) => p.gaveUpWaiting()) ? tooLong(limit) : poolClosed();
       }
-      pool.with((p) => p.reuse(ch));
+      if (served == null) {
+        // (With a limit, its task closes the channel.)
+        pool.with((p) => p.reuse(ch));
+      }
       const conn = g.conn;
       if (conn != null) {
         return conn;
@@ -124,7 +158,7 @@ export struct Pool {
   /** A pool for `opts.url`: what `createPool(opts)` does. */
   static create(opts: PoolOptions): Pool {
     const max = opts.max ?? 10;
-    const state = new PoolState(parseConfig(opts.url), max == 0 ? 10 : max);
+    const state = new PoolState(parseConfig(opts.url), max == 0 ? 10 : max, limitsOf(opts));
     return { handle: shared(new Mutex<PoolState>(state)) };
   }
 

@@ -1,0 +1,30 @@
+// postgres (internal): `reap`, the task that closes a pool's idle connections when their time is up.
+//
+// It runs only while a pool with such a limit has an idle connection, and sleeps until the first of
+// them is due. `end()` wakes it, so that a program that ended its pools ends.
+
+import { AbortSignal } from "velt/task";
+import { PoolHandle } from "./pool_state";
+
+/** Closes `pool`'s idle connections as they get due, until none is left. */
+export async function reap(pool: PoolHandle) {
+  while (true) {
+    const round = pool.with((p) => p.dropStale(performance.now()));
+    for (const conn of round.conns) {
+      conn.with((l) => l.shutDownWhenIdle());
+    }
+    const wake = round.wake;
+    if (wake == null) {
+      return;
+    }
+    await sleepUnless(round.sleep, wake);
+    // Whoever still waits for the signal of this round is let go.
+    pool.with((p) => p.wakeReaper());
+  }
+}
+
+/** Sleeps for `ms`, or until `signal` is aborted. */
+export async function sleepUnless(ms: i64, signal: AbortSignal) {
+  // timing: a limit the program asked for
+  await Promise.race([sleep(ms), signal.whenAborted()]);
+}

@@ -7,9 +7,11 @@ import { closed } from "./failure";
 import { errorOf, PgError } from "./errors";
 import { PgConfig } from "./config";
 import { Channel, channel } from "velt/sync";
-import { currentWorker } from "velt/task";
+import { AbortController, AbortSignal, currentWorker } from "velt/task";
 import { Conn } from "./line";
 import { Grant } from "./grant";
+import { noLimits, PoolLimits } from "./pool_limits";
+import { reap } from "./reaper";
 import { Taken } from "./taken";
 import { WaiterLine } from "./waiter_line";
 
@@ -24,11 +26,34 @@ export const TAKE_IDLE: u8 = 0;
 export const TAKE_OPEN: u8 = 1;
 export const TAKE_WAIT: u8 = 2;
 export const TAKE_ENDED: u8 = 3;
+/** An idle connection whose time is up: it is to be closed. */
+export const TAKE_STALE: u8 = 4;
 
-// A connection, and the worker that last read it.
+// How many waiters that gave up may be left in line before it is looked through.
+const GONE_FROM: i64 = 64;
+
+// A connection, the worker that last read it, and when it is to be closed (0: never).
 struct Idle {
   conn: Conn;
   worker: i64;
+  until: f64;
+}
+
+/** Where a connection that came back goes. */
+export struct Arrived {
+  /** The waiter to hand it to; null if it is idle now. */
+  waiter: Channel<Grant> | null;
+  /** The caller starts `reap`. */
+  reaps: bool;
+}
+
+/** What `reap` has to do now. */
+export struct Round {
+  /** Connections to close. */
+  conns: Conn[];
+  /** How long to sleep then, in milliseconds, unless `wake` is aborted; null if nothing is idle. */
+  sleep: i64;
+  wake: AbortSignal | null;
 }
 
 /** The state behind a pool's lock. */
@@ -45,10 +70,19 @@ export class PoolState {
   // `workerCount()` doesn't bound `currentWorker()`, which helper threads go past.
   private connsOn: i64[] = [];
   private ended: bool = false;
+  /** How long things may last. */
+  limits: PoolLimits;
+  // Ends the sleep of `reap`; null while that doesn't run.
+  private reaper: AbortController | null = null;
+  // When `reap` wakes.
+  private reapsAt: f64 = 0;
+  // Waiters that gave up and are still in line, roughly.
+  private gone: i64 = 0;
 
-  constructor(config: PgConfig, max: i64) {
+  constructor(config: PgConfig, max: i64, limits: PoolLimits = noLimits()) {
     this.config = config;
     this.max = max;
+    this.limits = limits;
   }
 
   private heldOn(worker: i64): i64 {
@@ -65,21 +99,22 @@ export class PoolState {
   /** What a task may have now. */
   take(): Taken {
     if (this.ended) {
-      return { status: TAKE_ENDED, conn: null, wait: null };
+      return { status: TAKE_ENDED, conn: null, wait: null, limit: 0 };
     }
     const n = this.idle.length as usize;
     if (n > 0) {
       const i = this.takeIdle(n);
-      return { status: TAKE_IDLE, conn: i.conn, wait: null };
+      const stale = i.until > 0 && performance.now() >= i.until;
+      return { status: stale ? TAKE_STALE : TAKE_IDLE, conn: i.conn, wait: null, limit: 0 };
     }
     if (this.open < this.max) {
       this.open++;
       this.addTo(currentWorker(), 1);
-      return { status: TAKE_OPEN, conn: null, wait: null };
+      return { status: TAKE_OPEN, conn: null, wait: null, limit: 0 };
     }
     const ch = this.spare.pop() ?? channel<Grant>(1);
     this.waiters.add(ch, currentWorker());
-    return { status: TAKE_WAIT, conn: null, wait: ch };
+    return { status: TAKE_WAIT, conn: null, wait: ch, limit: this.limits.wait };
   }
 
   // A socket follows the task that reads it, which costs system calls and wakes other threads, so a
@@ -107,7 +142,14 @@ export class PoolState {
       return null;
     }
     const here = currentWorker();
-    const w = this.waiters.next(here, this.connsOn);
+    let w = this.waiters.next(here, this.connsOn);
+    if (this.limits.wait > 0) {
+      // Those that gave up are passed.
+      while (w != null && w.ch.closed) {
+        w = this.waiters.next(here, this.connsOn);
+        this.gone--;
+      }
+    }
     if (w == null) {
       return null;
     }
@@ -119,21 +161,94 @@ export class PoolState {
   }
 
   /**
-   * A connection comes back: to the waiter returned, or to the idle stack if that's null. If the pool
+   * A connection comes back: to a waiter, or to the idle stack if nobody waits. If the pool
    * has ended, it is closed here, under the same lock as `end()`, so it can't be left neither idle
    * nor closed.
    */
-  arrived(conn: Conn): Channel<Grant> | null {
+  arrived(conn: Conn): Arrived {
     if (this.ended) {
       this.open--;
       conn.with((l) => l.shutDownWhenIdle());
-      return null;
+      return { waiter: null, reaps: false };
     }
     const w = this.nextWaiter();
-    if (w == null) {
-      this.idle.push({ conn: conn, worker: currentWorker() });
+    if (w != null) {
+      return { waiter: w, reaps: false };
     }
-    return w;
+    const until = this.limits.idle > 0 || this.limits.life > 0 ? this.staleAt(conn) : 0.0;
+    this.idle.push({ conn: conn, worker: currentWorker(), until: until });
+    const reaps = until > 0 && this.reaper == null;
+    if (reaps) {
+      this.reaper = new AbortController();
+      this.reapsAt = until;
+    } else if (until > 0 && until < this.reapsAt) {
+      // Due before the others.
+      this.wakeReaper();
+    }
+    return { waiter: null, reaps: reaps };
+  }
+
+  // When a connection that is idle from now on is to be closed.
+  private staleAt(conn: Conn): f64 {
+    const expires = conn.with((l) => l.expiresAt);
+    if (this.limits.idle == 0) {
+      return expires;
+    }
+    const unused = performance.now() + (this.limits.idle as f64);
+    return expires > 0 && expires < unused ? expires : unused;
+  }
+
+  /** Takes out the idle connections whose time is up; nobody waits while there are idle ones. */
+  dropStale(now: f64): Round {
+    const conns: Conn[] = [];
+    const kept: Idle[] = [];
+    let first: f64 = 0;
+    const all = this.idle;
+    this.idle = [];
+    for (const i of all) {
+      if (i.until > 0 && now >= i.until) {
+        conns.push(i.conn);
+        this.open--;
+        this.addTo(i.worker, -1);
+        continue;
+      }
+      kept.push(i);
+      if (i.until > 0 && (first == 0 || i.until < first)) {
+        first = i.until;
+      }
+    }
+    this.idle = kept;
+    if (first == 0) {
+      this.reaper = null;
+      return { conns: conns, sleep: 0, wake: null };
+    }
+    const c = new AbortController();
+    this.reaper = c;
+    this.reapsAt = first;
+    return { conns: conns, sleep: Math.ceil(first - now) as i64, wake: c.signal };
+  }
+
+  /** Ends the sleep of `reap`. */
+  wakeReaper() {
+    this.reaper?.abort();
+  }
+
+  /** Why a waiter was handed nothing: true if it waited too long, false if the pool ended. */
+  gaveUpWaiting(): bool {
+    if (this.ended) {
+      return false;
+    }
+    this.gone++;
+    // It is still in line, where the next connection passes it. If none comes, they would pile up.
+    if (this.gone >= GONE_FROM && this.gone * 2 >= this.waiters.length) {
+      for (const w of this.waiters.takeAll()) {
+        if (!w.ch.closed) {
+          this.waiters.add(w.ch, w.worker);
+        }
+      }
+      this.gone = 0;
+    }
+    return true;
   }
 
   /** A connection is gone, or was never opened: the waiter returned may open another. */
@@ -160,6 +275,11 @@ export class PoolState {
     this.spare.push(ch);
   }
 
+  /** How long the line of waiters is, those that gave up included. */
+  get waiting(): i64 {
+    return this.waiters.length;
+  }
+
   /** Connections waiting idle. */
   get idleCount(): i64 {
     return this.idle.length as i64;
@@ -171,12 +291,13 @@ export class PoolState {
       return;
     }
     this.ended = true;
+    this.wakeReaper();
     for (const i of this.idle) {
       i.conn.with((l) => l.shutDownWhenIdle());
     }
     this.idle = [];
-    for (const ch of this.waiters.takeAll()) {
-      ch.close();
+    for (const w of this.waiters.takeAll()) {
+      w.ch.close();
     }
     for (const ch of this.spare) {
       ch.close();
@@ -206,8 +327,11 @@ export function putBack(pool: PoolHandle, conn: Conn, reusable: bool) {
   // An ended pool closes it in `arrived`.
   if (reusable) {
     while (true) {
-      const w = pool.with((p) => p.arrived(conn));
-      if (w == null || w.trySend({ conn: conn })) {
+      const a = pool.with((p) => p.arrived(conn));
+      if (a.reaps) {
+        spawn(reap(pool));
+      }
+      if (a.waiter?.trySend({ conn: conn }) ?? true) {
         return;
       }
     }

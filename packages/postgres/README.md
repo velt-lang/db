@@ -94,8 +94,12 @@ The full guide: https://veltlang.com/docs/packages/postgres/.
   `AsyncIterable<string, PgError>`: `for await (const chunk of r)` reads the text chunks to the
   end (leaving the loop early keeps the copy open: `close()` it). The connection is busy until the
   copy ends; a failed copy counts against an enclosing `transaction`.
-- `createPool({ url, max? }): Pool` (default `max` 10; a bad connection string throws here,
-  connections open on first use). A `Pool` has the same `query`/`queryOne`/`execute`/`select`/
+- `createPool({ url, max?, waitTimeout?, idleTimeout?, maxLifetime? }): Pool` (default `max` 10; a
+  bad connection string throws here, connections open on first use). The times are in
+  milliseconds, and without them there is no limit: `waitTimeout` is how long an operation waits
+  for a connection while all `max` are busy before it throws `"ETIMEDOUT"`; a connection nobody
+  used for `idleTimeout` is closed; one older than `maxLifetime` is closed once nobody uses it. A
+  `Pool` has the same `query`/`queryOne`/`execute`/`select`/
   `selectOne`/`run`/`batch`/`batchQuery`/`batchQueryOne`/`batchExecute` methods, each running on
   a free connection (waiting when all `max` are busy), plus `connect(): Client` (a dedicated
   connection; its `close()` returns it to the pool), `transaction(fn)` on a dedicated
@@ -104,7 +108,8 @@ The full guide: https://veltlang.com/docs/packages/postgres/.
   example `"23505"` unique violation, `"42P01"` undefined table, `"42601"` syntax error,
   `"25P02"` statement in an aborted transaction). Failures outside the server use names:
   `"ECONNREFUSED"` (and the other velt/io names), `"ECONNRESET"` (connection lost),
-  `"ECLOSED"` (closed client or ended pool), `"EINVAL"` (connection string or parameters),
+  `"ETIMEDOUT"` (also: no free connection within `waitTimeout`), `"ECLOSED"` (closed client or
+  ended pool), `"EINVAL"` (connection string or parameters),
   `"ETLS"`, `"ENOTSUP"` (a column type that can't be decoded) and `"EMISMATCH"` (a row that
   doesn't fit `T`).
 - **TLS**, as libpq has it, through `velt/net`:
