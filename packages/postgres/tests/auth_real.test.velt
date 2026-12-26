@@ -4,7 +4,7 @@
 // `sslrootcert` in it),
 // VELT_TEST_PG_TLS_UNTRUSTED_URL (a server with TLS whose certificate nothing verifies, without
 // `sslmode`), VELT_TEST_PG_PLAIN_URL (a server without TLS, without `sslmode`).
-import { connect, createPool } from "../src/lib";
+import { connect, createPool, PgError } from "../src/lib";
 import { writeFileSync } from "velt/fs";
 import { tmpdir } from "velt/os";
 import { uuidv4 } from "velt/random/uuid";
@@ -39,7 +39,7 @@ async function refusesBadPassword(url: string) {
     const db = await connect(`${url.slice(0, colon)}:wrong${url.slice(at)}`);
     db.close();
   } catch (e) {
-    code = e.code.clone();
+    code = (e as PgError).code.clone();
   }
   assertEq(code, "28P01");
 }
@@ -109,7 +109,7 @@ async function outcome(url: string): Promise<string> {
     db.close();
     return s?.ssl == true ? "tls" : "plain";
   } catch (e) {
-    return e.code.clone();
+    return (e as PgError).code.clone();
   }
 }
 
@@ -120,7 +120,7 @@ async function failureOf(url: string): Promise<string> {
     db.close();
     return "connected";
   } catch (e) {
-    return `${e.code} ${e.message}`;
+    return `${(e as PgError).code} ${e.message}`;
   }
 }
 

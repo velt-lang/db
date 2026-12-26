@@ -37,7 +37,7 @@ async function outcome(p: Promise<void, PgError>): Promise<string> {
     await p;
     return "ok";
   } catch (e) {
-    return e.code.clone();
+    return (e as PgError).code.clone();
   }
 }
 
@@ -254,7 +254,7 @@ async function lostReply(how: string) {
       await pool.execute(`INSERT INTO ${t} VALUES ($1::int)`, [1]);
     }
   } catch (e) {
-    code = e.code.clone();
+    code = (e as PgError).code.clone();
   }
   pool.end();
   l.close();

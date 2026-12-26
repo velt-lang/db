@@ -33,7 +33,7 @@ async function codeOf(p: Promise<i64, RedisError>): Promise<string> {
   try {
     return `${await p}`;
   } catch (e) {
-    return e.code;
+    return (e as RedisError).code;
   }
 }
 
@@ -107,7 +107,7 @@ export async function test_values_that_are_bytes() {
   try {
     await c.xrange(s, "-", "+");
   } catch (e) {
-    error = `${e.code}: ${e.message}`;
+    error = `${(e as RedisError).code}: ${e.message}`;
   }
   assertEq(error, "ENOTUTF8: the value is not UTF-8 text: read it with xrangeBytes");
 
@@ -117,7 +117,7 @@ export async function test_values_that_are_bytes() {
   try {
     await c.xreadgroup("g", "me", one(s, ">"));
   } catch (e) {
-    code = e.code.clone();
+    code = (e as RedisError).code.clone();
   }
   assertEq(code, "ENOTUTF8");
   const again = await c.xreadgroupBytes("g", "me", one(s, "0"));
@@ -172,7 +172,7 @@ export async function test_a_group() {
   try {
     await c.xreadgroup("g", "a", one(s, ">"));
   } catch (e) {
-    code = e.code.clone();
+    code = (e as RedisError).code.clone();
   }
   assertEq(code, "NOGROUP");
   assertEq(await cleanup(c, p), 1);

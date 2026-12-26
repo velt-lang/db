@@ -3,7 +3,7 @@
 // surfaces, nothing of the batch stays), empty and single-set batches, batches mixed with
 // ordinary queries on one connection, inside a transaction, after a COPY, and on a pool.
 // Needs VELT_TEST_PG_URL (tests/support/pg.velt).
-import { connect, createPool, Client } from "../src/lib";
+import { connect, createPool, Client, PgError } from "../src/lib";
 import { pgUrl } from "./support/pg";
 
 class Item {
@@ -148,7 +148,7 @@ export async function test_failures() {
     ]);
     what = "no error";
   } catch (e) {
-    what = `${e.code} ${e.constraint}`;
+    what = `${(e as PgError).code} ${(e as PgError).constraint}`;
   }
   assertEq(what, "23505 items_pkey");
   assertEq(await total(db), 4);
@@ -156,7 +156,7 @@ export async function test_failures() {
     const quotients: Count[][] = await db.batchQuery("SELECT 10 / $1 AS n", [[5], [0], [2]]);
     what = `${quotients.length} sets`;
   } catch (e) {
-    what = `${e.code} ${e.message}`;
+    what = `${(e as PgError).code} ${e.message}`;
   }
   assertEq(what, "22012 division by zero");
   try {
@@ -166,14 +166,14 @@ export async function test_failures() {
     ]);
     what = `${wrong.length} sets`;
   } catch (e) {
-    what = `${e.code} ${e.message}`;
+    what = `${(e as PgError).code} ${e.message}`;
   }
   assertEq(what, "EINVAL the statement takes 1 parameter(s) but 2 were given");
   try {
     const bad: Item[][] = await db.batchQuery("SELEC $1", [[1]]);
     what = `${bad.length} sets`;
   } catch (e) {
-    what = e.code.clone();
+    what = (e as PgError).code.clone();
   }
   assertEq(what, "42601");
   // The connection and the statement are still fine.
@@ -249,7 +249,7 @@ export async function test_closed_client() {
     const rows: Count[][] = await db.batchQuery("SELECT 1 AS n", none);
     code = `${rows.length} sets`;
   } catch (e) {
-    code = e.code.clone();
+    code = (e as PgError).code.clone();
   }
   assertEq(code, "ECLOSED");
 }

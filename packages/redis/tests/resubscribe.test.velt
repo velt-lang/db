@@ -46,7 +46,7 @@ async function outcome(p: Promise<void, RedisError>): Promise<string> {
     await p;
     return "ok";
   } catch (e) {
-    return e.code;
+    return (e as RedisError).code;
   }
 }
 
@@ -55,7 +55,7 @@ async function nextOf(sub: RedisSubscriber): Promise<string> {
     const m = await sub.next();
     return m == null ? "null" : `${m.channel} ${m.message}${m.afterGap ? " after a gap" : ""}`;
   } catch (e) {
-    return e.code;
+    return (e as RedisError).code;
   }
 }
 
@@ -436,7 +436,7 @@ async function nextWithin(sub: RedisSubscriber, ms: i64): Promise<string> {
   try {
     return (await sub.next(ms))?.message ?? "null";
   } catch (e) {
-    return e.code;
+    return (e as RedisError).code;
   }
 }
 

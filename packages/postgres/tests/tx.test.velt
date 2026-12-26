@@ -2,7 +2,7 @@
 // failure, not the "transaction is aborted" ones after it), nests with savepoints, and
 // begin()/commit()/rollback() give explicit control. Needs VELT_TEST_PG_URL
 // (tests/support/pg.velt).
-import { connect, Client } from "../src/lib";
+import { connect, Client, PgError } from "../src/lib";
 import { pgUrl } from "./support/pg";
 
 class Count {
@@ -31,7 +31,7 @@ async function add(db: Client, n: i64, failed: string[]) {
   try {
     await db.execute("INSERT INTO t VALUES ($1)", [n]);
   } catch (e) {
-    failed.push(e.code.clone());
+    failed.push((e as PgError).code.clone());
   }
 }
 
@@ -74,7 +74,7 @@ export async function test_failure_rolls_back_and_throws() {
       return 0;
     });
   } catch (e) {
-    what = `${e.code} ${e.constraint}`;
+    what = `${(e as PgError).code} ${(e as PgError).constraint}`;
   }
   assertEq(failed, ["23505", "25P02"]);
   assertEq(what, "23505 t_pkey");
@@ -101,7 +101,7 @@ export async function test_nested_failure_undoes_its_savepoint() {
         return 0;
       });
     } catch (e) {
-      inner.push(`${e.code} ${tx.inTransaction}`);
+      inner.push(`${(e as PgError).code} ${tx.inTransaction}`);
     }
     await add(tx, 302, failed);
     return 0;
@@ -136,7 +136,7 @@ export async function test_explicit_begin_commit_rollback() {
   try {
     await tx2.commit();
   } catch (e) {
-    what = `${e.code} ${e.message}`;
+    what = `${(e as PgError).code} ${e.message}`;
   }
   assertEq(what, "EINVAL an inner transaction is still open; end it first");
   await inner.rollback();
@@ -145,7 +145,7 @@ export async function test_explicit_begin_commit_rollback() {
   try {
     await tx2.commit();
   } catch (e) {
-    what = `${e.code} ${e.message}`;
+    what = `${(e as PgError).code} ${e.message}`;
   }
   assertEq(what, "EINVAL the transaction has already ended");
   const last: Count[] = await db.select("SELECT n FROM t WHERE n >= 400");

@@ -215,7 +215,7 @@ async function outcome(p: Promise<void, PgError>): Promise<string> {
     await p;
     return "done";
   } catch (e) {
-    return `${e.code} ${e.message}`;
+    return `${(e as PgError).code} ${e.message}`;
   }
 }
 
@@ -306,7 +306,7 @@ async function listenRefused(url: string): Promise<string> {
     (await listen(url, ["a"])).close();
     return "none";
   } catch (e) {
-    return e.code;
+    return (e as PgError).code;
   }
 }
 

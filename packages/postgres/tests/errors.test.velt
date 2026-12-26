@@ -2,7 +2,7 @@
 // Node-style codes for failures outside the server (connection, parameters, decoding, closed
 // handles). The connection stays usable after each of them. Needs VELT_TEST_PG_URL
 // (tests/support/pg.velt).
-import { connect, createPool, Client } from "../src/lib";
+import { connect, createPool, Client, PgError } from "../src/lib";
 import { pgUrl } from "./support/pg";
 
 class Item {
@@ -36,7 +36,7 @@ async function attempt(db: Client, sql: string): Promise<string> {
   try {
     await db.run(sql);
   } catch (e) {
-    return `${e.code} ${e.message}`;
+    return `${(e as PgError).code} ${e.message}`;
   }
   return "ok";
 }
@@ -46,7 +46,7 @@ async function executeError<P>(db: Client, sql: string, params: P): Promise<stri
   try {
     await db.execute(sql, params);
   } catch (e) {
-    return `${e.code} ${e.message}`;
+    return `${(e as PgError).code} ${e.message}`;
   }
   return "ok";
 }
@@ -57,7 +57,7 @@ async function connectError(url: string): Promise<string> {
     const c = await connect(url);
     c.close();
   } catch (e) {
-    return e.code.clone();
+    return (e as PgError).code.clone();
   }
   return "connected";
 }
@@ -84,7 +84,7 @@ export async function test_server_errors() {
   try {
     await db.execute("INSERT INTO items VALUES ($1, $2)", ["1", "dup"]);
   } catch (e) {
-    unique = `${e.code} ${e.constraint} ${e.detail}`;
+    unique = `${(e as PgError).code} ${(e as PgError).constraint} ${(e as PgError).detail}`;
   }
   assertEq(unique, "23505 items_pkey Key (id)=(1) already exists.");
   assertEq(
@@ -127,7 +127,7 @@ export async function test_parameter_problems() {
   try {
     await db.execute("SELECT :a + $1", { a: 1 });
   } catch (e) {
-    mixed = e.code.clone();
+    mixed = (e as PgError).code.clone();
   }
   assertEq(mixed, "EINVAL");
   assertEq(await itemCount(db), 1);
@@ -146,7 +146,7 @@ export async function test_decoding_problems() {
     const s: Span[] = await db.select("SELECT point '(1,2)' AS d");
     unsupported = `${s.length} rows`;
   } catch (e) {
-    unsupported = `${e.code} ${e.message}`;
+    unsupported = `${(e as PgError).code} ${e.message}`;
   }
   assertEq(
     unsupported,
@@ -159,7 +159,7 @@ export async function test_decoding_problems() {
     const wrong: Item[] = await db.select("SELECT id, 5 AS name FROM items");
     mismatch = `${wrong.length} rows`;
   } catch (e) {
-    mismatch = `${e.code} ${e.message}`;
+    mismatch = `${(e as PgError).code} ${e.message}`;
   }
   assertEq(
     mismatch,
@@ -189,7 +189,7 @@ export async function test_connection_failures() {
     p.end();
     pool = "created";
   } catch (e) {
-    pool = e.code.clone();
+    pool = (e as PgError).code.clone();
   }
   assertEq(pool, "EINVAL");
 }

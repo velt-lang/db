@@ -130,14 +130,14 @@ export async function test_scans_with_bytes() {
       errors.push(m);
     }
   } catch (e) {
-    errors.push(`${e.code}: ${e.message}`);
+    errors.push(`${(e as RedisError).code}: ${e.message}`);
   }
   try {
     for await (const [field] of c.hscan(`${p}h`)) {
       errors.push(field);
     }
   } catch (e) {
-    errors.push(`${e.code}: ${e.message}`);
+    errors.push(`${(e as RedisError).code}: ${e.message}`);
   }
   assertEq(errors, [
     "ENOTUTF8: the value is not UTF-8 text: read it with sscanBytes",
@@ -156,7 +156,7 @@ async function ending(c: RedisClient, key: string): Promise<string> {
       n++;
     }
   } catch (e) {
-    return `${n} ${e.code}`;
+    return `${n} ${(e as RedisError).code}`;
   }
   return `${n}`;
 }

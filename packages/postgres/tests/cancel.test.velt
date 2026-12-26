@@ -55,7 +55,7 @@ async function codeOf<T>(p: Promise<T, PgError>): Promise<string> {
     await p;
     return "no error";
   } catch (e) {
-    return e.code;
+    return (e as PgError).code;
   }
 }
 

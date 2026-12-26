@@ -62,7 +62,7 @@ async function outcome(c: Client): Promise<string> {
     const rows: Item[] = await c.query(SQL, [1]);
     return `${rows.length} rows`;
   } catch (e) {
-    return `${e.code} ${e.message}`;
+    return `${(e as PgError).code} ${e.message}`;
   }
 }
 
@@ -386,7 +386,7 @@ async function connectAs(port: number, mode: string): Promise<string> {
     db.close();
     return "connected";
   } catch (e) {
-    return e.code.clone();
+    return (e as PgError).code.clone();
   }
 }
 
@@ -405,7 +405,7 @@ export async function test_prefer_never_goes_on_in_plain_text_when_tls_fails() {
     const db = await connect(`postgres://fake@127.0.0.1:${port}/db?sslmode=prefer`);
     db.close();
   } catch (e) {
-    code = e.code.clone();
+    code = (e as PgError).code.clone();
     message = e.message.clone();
   }
   assertEq(code, "ETLS");
@@ -449,7 +449,7 @@ export async function test_direct_negotiation_says_what_it_needs() {
       );
       db.close();
     } catch (e) {
-      message = `${e.code} ${e.message}`;
+      message = `${(e as PgError).code} ${e.message}`;
     }
     assert(message.startsWith("ETLS TLS to 127.0.0.1 failed: "), message);
     assert(message.includes("did not take a direct TLS connection"), message);
@@ -485,7 +485,7 @@ async function connectTo(text: string): Promise<string> {
     db.close();
     return "connected";
   } catch (e) {
-    return e.code.clone();
+    return (e as PgError).code.clone();
   }
 }
 
@@ -543,7 +543,7 @@ async function docOutcome(c: Client): Promise<string> {
     const rows: Doc[] = await c.query("SELECT v FROM docs WHERE id = $1", [1]);
     return rows[0].v.join(",");
   } catch (e) {
-    return `${e.code} ${e.message}`;
+    return `${(e as PgError).code} ${e.message}`;
   }
 }
 

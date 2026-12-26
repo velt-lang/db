@@ -213,7 +213,7 @@ function useDamaged(bytes: u8[]): string {
     opened.exec("INSERT INTO t VALUES (5, 'new'); DELETE FROM t WHERE n < 100; VACUUM");
     opened.serialize();
   } catch (e) {
-    code = e.code;
+    code = (e as SqliteError).code;
   }
   db?.close();
   return code;

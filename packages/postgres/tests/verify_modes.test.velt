@@ -1,7 +1,7 @@
 // verify-ca and verify-full against a server that has TLS as PostgreSQL has it (`SSLRequest`,
 // "S", then the handshake), with a certificate for the name "localhost" under a test CA: what
 // each mode trusts and whether it checks the name. No PostgreSQL is needed.
-import { connect } from "../src/lib";
+import { connect, PgError } from "../src/lib";
 import { writeFileSync } from "velt/fs";
 import { tmpdir } from "velt/os";
 import { uuidv4 } from "velt/random/uuid";
@@ -29,7 +29,7 @@ async function outcome(host: string, port: number, options: string): Promise<str
     db.close();
     return "connected";
   } catch (e) {
-    return `${e.code}: ${e.message}`;
+    return `${(e as PgError).code}: ${e.message}`;
   }
 }
 

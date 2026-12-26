@@ -21,7 +21,7 @@ async function outcome(p: Promise<ListElement<string> | null, RedisError>): Prom
   try {
     return shown(await p);
   } catch (e) {
-    return `${e.code}: ${e.message}`;
+    return `${(e as RedisError).code}: ${e.message}`;
   }
 }
 

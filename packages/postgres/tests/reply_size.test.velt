@@ -128,7 +128,7 @@ export async function test_a_reply_nobody_waits_for() {
     await simple(conn, conn.with((l) => l.lease()), "next");
     seen = "it went on";
   } catch (e) {
-    seen = e.code;
+    seen = (e as PgError).code;
   }
   assertEq(seen, "ECONNRESET");
 }

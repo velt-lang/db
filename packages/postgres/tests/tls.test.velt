@@ -1,7 +1,7 @@
 // What a connection does over the TLS `prefer` and `require` give it, on a real server: reads in
 // whichever task holds the `Input`, writes under the connection's lock, both through one TLS
 // connection. Needs VELT_TEST_PG_TLS_UNTRUSTED_URL (a server with TLS, without `sslmode`).
-import { connect, createPool } from "../src/lib";
+import { connect, createPool, PgError } from "../src/lib";
 import { simple, takeTurn } from "../src/connection";
 import { parseConfig } from "../src/config";
 import { Input } from "../src/input";
@@ -122,7 +122,7 @@ export async function test_the_server_ending_a_session_fails_its_connection() {
       await db.run("SELECT 1");
     }
   } catch (e) {
-    code = e.code.clone();
+    code = (e as PgError).code.clone();
   }
   assert(code.length > 0, "the next request fails");
   const still: Num | null = await other.selectOne("SELECT 2::int8 AS n");

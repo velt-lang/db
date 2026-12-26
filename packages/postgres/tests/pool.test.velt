@@ -137,12 +137,12 @@ export async function test_pool_transaction_is_all_or_nothing() {
       try {
         await tx.run("SELECT 1 / 0");
       } catch (e) {
-        inside.push(e.code.clone());
+        inside.push((e as PgError).code.clone());
       }
       return 0;
     });
   } catch (e) {
-    rolledBack = e.code.clone();
+    rolledBack = (e as PgError).code.clone();
   }
   assertEq(inside, ["22012"]);
   assertEq(rolledBack, "22012");
@@ -180,7 +180,7 @@ export async function test_ended_pool_fails() {
   try {
     await pool.run("SELECT 1");
   } catch (e) {
-    code = e.code.clone();
+    code = (e as PgError).code.clone();
   }
   assertEq(code, "ECLOSED");
 }
@@ -293,7 +293,7 @@ export async function test_a_statement_that_ends_its_session_is_not_run_again() 
   try {
     await pool.run("SELECT pg_terminate_backend(pg_backend_pid())");
   } catch (e) {
-    code = e.code.clone();
+    code = (e as PgError).code.clone();
   }
   assertEq(code, "57P01");
   const next = await backendOf(pool);

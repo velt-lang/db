@@ -42,7 +42,7 @@ function codeOf(db: Database, path: string, opts: BackupOptions = {}): string {
   try {
     db.backup(path, opts);
   } catch (e) {
-    return e.code;
+    return (e as SqliteError).code;
   }
   return "no error";
 }
@@ -214,7 +214,7 @@ export function test_a_failure_rolls_the_transaction_back() {
       return added.changes;
     });
   } catch (e) {
-    code = e.code;
+    code = (e as SqliteError).code;
   }
   assertEq(code, "SQLITE_MISMATCH");
   assertEq(counted(db).n, 2000);

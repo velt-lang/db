@@ -1,6 +1,6 @@
 // Arrays read element by element, points in time as `Date`, and floats that are no number. The array
 // format is tested here on bytes alone too, broken ones included. The rest needs VELT_TEST_PG_URL.
-import { connect } from "../src/lib";
+import { connect, PgError } from "../src/lib";
 import { C_INT4, C_TEXT, C_TIMESTAMPTZ } from "../src/pg_type";
 import { ArrayCell } from "../src/rows/array_cell";
 import { K_INTEGER, K_NULL } from "../src/rows/kinds";
@@ -106,7 +106,7 @@ export async function test_dates() {
     try {
       await db.selectOne<At>(`SELECT ${wrong} AS at`);
     } catch (e) {
-      found = `${e.code} ${e.message}`;
+      found = `${(e as PgError).code} ${e.message}`;
     }
     assertEq(found, 'EMISMATCH row does not match the requested type: column "at": expected Date');
   }

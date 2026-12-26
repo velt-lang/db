@@ -42,7 +42,7 @@ async function codeOf(p: Promise<string, RedisError>): Promise<string> {
   try {
     return await p;
   } catch (e) {
-    return e.code;
+    return (e as RedisError).code;
   }
 }
 
@@ -85,14 +85,14 @@ export async function test_a_closed_client_fails_with_ebadf_through_every_copy()
   try {
     await copy.duplicate();
   } catch (e) {
-    duplicate = e.code.clone();
+    duplicate = (e as RedisError).code.clone();
   }
   assertEq(duplicate, "EBADF");
   let pipeline = "no error";
   try {
     await copy.pipeline().exec();
   } catch (e) {
-    pipeline = e.code.clone();
+    pipeline = (e as RedisError).code.clone();
   }
   assertEq(pipeline, "EBADF");
 }
@@ -187,7 +187,7 @@ export async function test_a_subscriber_routes_pushes() {
   try {
     await s.subscribe(["b"]);
   } catch (e) {
-    again = e.code.clone();
+    again = (e as RedisError).code.clone();
   }
   assertEq(again, "EBADF");
 }
@@ -197,7 +197,7 @@ export async function test_a_rejected_subscribe_fails_with_the_server_s_error() 
   try {
     await psubscribe(`redis://127.0.0.1:${await replies(["-NOPERM no\r\n"])}`, ["a*"]);
   } catch (e) {
-    code = e.code.clone();
+    code = (e as RedisError).code.clone();
   }
   assertEq(code, "NOPERM");
 }
@@ -222,7 +222,7 @@ export async function test_a_reply_nested_too_deep_fails_the_command() {
   try {
     await c.call(["GET", "a"]);
   } catch (e) {
-    code = e.code.clone();
+    code = (e as RedisError).code.clone();
   }
   assertEq(code, "EILSEQ");
   c.close();
@@ -473,7 +473,7 @@ export async function test_exec_abort_names_the_rejected_command() {
   try {
     await m.exec();
   } catch (e) {
-    got = `${e.code}: ${e.message}`;
+    got = `${(e as RedisError).code}: ${e.message}`;
   }
   assert(got.startsWith("EXECABORT"), got);
   assert(got.includes("NOPE"), got);
@@ -495,7 +495,7 @@ export async function test_a_silent_handshake_times_out() {
     const c = await connect(`redis://secret@127.0.0.1:${l.port}`);
     c.close();
   } catch (e) {
-    code = e.code.clone();
+    code = (e as RedisError).code.clone();
   }
   assertEq(code, "ETIMEDOUT");
 }
