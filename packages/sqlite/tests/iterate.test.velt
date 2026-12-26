@@ -83,7 +83,7 @@ function locked(db: Database): bool {
     db.exec("DROP TABLE items");
     return false;
   } catch (e) {
-    assertEq(e.code, "SQLITE_LOCKED");
+    assertEq((e as SqliteError).code, "SQLITE_LOCKED");
     return true;
   }
 }
@@ -149,7 +149,7 @@ function codeOf(rows: RowIterator<Item>): string {
   try {
     while (!rows.next().done) {}
   } catch (e) {
-    return e.code;
+    return (e as SqliteError).code;
   }
   return "none";
 }
@@ -174,7 +174,7 @@ function thrown(run: () => void throws SqliteError): string {
   try {
     run();
   } catch (e) {
-    return e.code;
+    return (e as SqliteError).code;
   }
   return "none";
 }

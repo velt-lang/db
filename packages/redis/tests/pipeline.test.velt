@@ -99,7 +99,7 @@ export async function test_transactions() {
   try {
     await bad.exec();
   } catch (e) {
-    aborted = e.code.clone();
+    aborted = (e as RedisError).code.clone();
   }
   assertEq(aborted, "EXECABORT");
   assertEq(await c.get(`${p}counter`), "2");

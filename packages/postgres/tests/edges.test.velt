@@ -89,14 +89,14 @@ export async function test_a_client_whose_session_was_ended_says_so() {
   try {
     await c.run("SELECT 1");
   } catch (e) {
-    first = e.code.clone();
+    first = (e as PgError).code.clone();
   }
   assert(first == "57P01" || first == "ECONNRESET", first);
   let second = "";
   try {
     await c.run("SELECT 1");
   } catch (e) {
-    second = e.code.clone();
+    second = (e as PgError).code.clone();
   }
   assertEq(second, "ECONNRESET");
   c.close();
@@ -181,7 +181,7 @@ export async function test_a_closed_pooled_client_fails_on_the_same_connection()
   try {
     await a.run("SELECT 1");
   } catch (e) {
-    code = e.code.clone();
+    code = (e as PgError).code.clone();
   }
   assertEq(code, "ECLOSED");
   assertEq(await b.run("SELECT 1"), 1);
@@ -222,7 +222,7 @@ export async function test_a_stale_plan_is_prepared_again() {
   try {
     await db.run(sql);
   } catch (e) {
-    code = e.code.clone();
+    code = (e as PgError).code.clone();
   }
   assertEq(code, "0A000");
   assertEq(await db.run(sql), 1);
@@ -240,7 +240,7 @@ export async function test_a_script_with_copy_from_stdin_fails_and_the_connectio
   try {
     await db.batch("COPY c FROM STDIN");
   } catch (e) {
-    code = e.code.clone();
+    code = (e as PgError).code.clone();
   }
   assertEq(code, "57014");
   assertEq(await db.run("SELECT 1"), 1);

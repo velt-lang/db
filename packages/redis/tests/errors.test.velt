@@ -9,7 +9,7 @@ async function tryConnect(url: string): Promise<string> {
     c.close();
     return "connected";
   } catch (e) {
-    return e.code;
+    return (e as RedisError).code;
   }
 }
 
@@ -17,7 +17,7 @@ async function tryGet(c: RedisClient, key: string): Promise<string> {
   try {
     return (await c.get(key)) ?? "null";
   } catch (e) {
-    return `${e.code}: ${e.message.slice(0, 40)}`;
+    return `${(e as RedisError).code}: ${e.message.slice(0, 40)}`;
   }
 }
 
@@ -36,7 +36,7 @@ export async function test_error_replies() {
   try {
     await c.call(["NOSUCHCOMMAND", "x"]);
   } catch (e) {
-    unknown = `${e.code} ${e instanceof RedisError}`;
+    unknown = `${(e as RedisError).code} ${e instanceof RedisError}`;
   }
   assertEq(unknown, "ERR true");
   await c.set(`${p}text`, "abc");
@@ -44,14 +44,14 @@ export async function test_error_replies() {
   try {
     await c.incr(`${p}text`);
   } catch (e) {
-    incr = `${e.code} | ${e.message}`;
+    incr = `${(e as RedisError).code} | ${e.message}`;
   }
   assertEq(incr, "ERR | ERR value is not an integer or out of range");
   let empty = "no error";
   try {
     await c.call([]);
   } catch (e) {
-    empty = e.code.clone();
+    empty = (e as RedisError).code.clone();
   }
   assertEq(empty, "EINVAL");
   // The connection stays usable after error replies.

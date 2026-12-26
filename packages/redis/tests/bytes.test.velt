@@ -22,7 +22,7 @@ async function outcome(p: Promise<string | null, RedisError>): Promise<string> {
   try {
     return (await p) ?? "null";
   } catch (e) {
-    return `${e.code}: ${e.message}`;
+    return `${(e as RedisError).code}: ${e.message}`;
   }
 }
 
@@ -189,7 +189,7 @@ export async function test_bytes_read_as_text_fail() {
   try {
     await c.mget([`${p}b`, `${p}a`]);
   } catch (e) {
-    mget = `${e.code}: ${e.message}`;
+    mget = `${(e as RedisError).code}: ${e.message}`;
   }
   assertEq(mget, notText("mgetBytes"));
 
@@ -200,7 +200,7 @@ export async function test_bytes_read_as_text_fail() {
   try {
     await c.hgetallBytes(`${p}h2`);
   } catch (e) {
-    fields = `${e.code}: ${e.message}`;
+    fields = `${(e as RedisError).code}: ${e.message}`;
   }
   assertEq(fields, notText('call(["HGETALL", …]) and asBytes()'));
   const key: u8[] = Buffer.from(`${p}k`).concat([255u8]);
@@ -219,13 +219,13 @@ export async function test_bytes_read_as_text_fail() {
   try {
     reply.items[1].asString();
   } catch (e) {
-    assertEq(`${e.code}: ${e.message}`, notText("asBytes()"));
+    assertEq(`${(e as RedisError).code}: ${e.message}`, notText("asBytes()"));
     failed++;
   }
   try {
     reply.asStrings();
   } catch (e) {
-    assertEq(e.code, "ENOTUTF8");
+    assertEq((e as RedisError).code, "ENOTUTF8");
     failed++;
   }
   assertEq(failed, 2);
@@ -257,7 +257,7 @@ export async function test_messages() {
   try {
     first.message;
   } catch (e) {
-    code = `${e.code}: ${e.message}`;
+    code = `${(e as RedisError).code}: ${e.message}`;
   }
   assertEq(code, notText("messageBytes()"));
   // The subscriber goes on.
@@ -282,7 +282,7 @@ export async function test_messages() {
   try {
     name = m.channel;
   } catch (e) {
-    name = e.code.clone();
+    name = (e as RedisError).code.clone();
   }
   assertEq(name, "ENOTUTF8");
   patterns.close();
@@ -388,7 +388,7 @@ export async function test_bytes_wait_for_the_next_connection() {
   try {
     await c.set("a", [255u8]);
   } catch (e) {
-    lost = e.code.clone();
+    lost = (e as RedisError).code.clone();
   }
   assertEq(lost, "ECONNRESET");
   assertEq(await c.set("b", [254u8, 0u8]), true);

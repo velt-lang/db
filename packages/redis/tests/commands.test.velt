@@ -8,7 +8,7 @@ async function codeOf(p: Promise<void, RedisError>): Promise<string> {
     await p;
     return "ok";
   } catch (e) {
-    return e.code;
+    return (e as RedisError).code;
   }
 }
 

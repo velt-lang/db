@@ -1,6 +1,6 @@
 // sqlite transactions: transaction(fn) commits or rolls back, nests with savepoints, and
 // begin()/commit()/rollback() for explicit control.
-import { open, Database, Statement } from "../src/lib";
+import { open, Database, Statement, SqliteError } from "../src/lib";
 
 class Count {
   n: i64;
@@ -21,7 +21,7 @@ function add(ins: Statement, n: i64, failed: string[]) {
   try {
     ins.runWith([n]);
   } catch (e) {
-    failed.push(e.code.clone());
+    failed.push((e as SqliteError).code.clone());
   }
 }
 
@@ -79,7 +79,7 @@ export function test_failure_rolls_back() {
       return 0;
     });
   } catch (e) {
-    code = e.code.clone();
+    code = (e as SqliteError).code.clone();
   }
   assertEq(failed, ["SQLITE_CONSTRAINT_PRIMARYKEY"]);
   assertEq(code, "SQLITE_CONSTRAINT_PRIMARYKEY");

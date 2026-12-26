@@ -129,7 +129,7 @@ export function test_open_failures() {
   try {
     open(missing, { fileMustExist: true });
   } catch (e) {
-    code = e.code.clone();
+    code = (e as SqliteError).code.clone();
   }
   assertEq(code, "SQLITE_CANTOPEN");
   const ro = open(":memory:", { readonly: true });
@@ -137,7 +137,7 @@ export function test_open_failures() {
   try {
     ro.exec("CREATE TABLE x (a)");
   } catch (e) {
-    code = e.code.clone();
+    code = (e as SqliteError).code.clone();
   }
   assertEq(code, "SQLITE_READONLY");
   ro.close();

@@ -13,7 +13,7 @@ async function outcome(p: Promise<string | null, RedisError>): Promise<string> {
   try {
     return (await p) ?? "null";
   } catch (e) {
-    return e.code;
+    return (e as RedisError).code;
   }
 }
 
@@ -23,7 +23,7 @@ async function connecting(to: string, ms: number): Promise<string> {
     c.close();
     return "connected";
   } catch (e) {
-    return e.code;
+    return (e as RedisError).code;
   }
 }
 
@@ -55,7 +55,7 @@ export async function test_limits_must_be_positive() {
       const c = await connect("redis://127.0.0.1:1", { commandTimeout: ms });
       c.close();
     } catch (e) {
-      code = e.code.clone();
+      code = (e as RedisError).code.clone();
     }
     assertEq(code, "EINVAL");
   }
@@ -222,7 +222,7 @@ export async function test_a_pipeline_has_the_limit_too() {
   try {
     await p.exec();
   } catch (e) {
-    code = e.code.clone();
+    code = (e as RedisError).code.clone();
   }
   assertEq(code, "ETIMEDOUT");
   c.close();

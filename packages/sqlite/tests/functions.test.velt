@@ -36,7 +36,7 @@ function nextOf(rows: shared<Mutex<RowIterator<[i64]>>>): string {
       const n = r.next().value;
       return n == null ? "end" : `${n[0]}`;
     } catch (e) {
-      return `${e.code}: ${e.message}`;
+      return `${(e as SqliteError).code}: ${e.message}`;
     }
   });
 }
@@ -302,7 +302,7 @@ export function test_statements_of_the_connection_are_refused_too() {
       try {
         return `${s.get<[i64]>()?.[0]}`;
       } catch (e) {
-        return `${e.code}: ${e.message}`;
+        return `${(e as SqliteError).code}: ${e.message}`;
       }
     }),
   );

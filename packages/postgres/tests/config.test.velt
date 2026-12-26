@@ -1,4 +1,5 @@
 // Connection strings on their own, no server.
+import { PgError } from "../src/lib";
 import {
   parseConfig,
   SSL_DISABLE,
@@ -12,7 +13,7 @@ function rejected(s: string): string {
   try {
     parseConfig(s);
   } catch (e) {
-    return e.code.clone();
+    return (e as PgError).code.clone();
   }
   return "accepted";
 }

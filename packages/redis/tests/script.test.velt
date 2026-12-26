@@ -21,7 +21,7 @@ async function outcome(p: Promise<RedisReply, RedisError>): Promise<string> {
     const r = await p;
     return `${r.kind} ${r.kind == "int" ? `${r.int}` : r.asString() ?? ""}`;
   } catch (e) {
-    return e.code;
+    return (e as RedisError).code;
   }
 }
 

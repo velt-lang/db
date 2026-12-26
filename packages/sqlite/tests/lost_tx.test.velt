@@ -30,7 +30,7 @@ function codeOf(fn: () => void throws SqliteError): string {
     fn();
     return "ok";
   } catch (e) {
-    return `${e.code}: ${e.message}`;
+    return `${(e as SqliteError).code}: ${e.message}`;
   }
 }
 

@@ -2,7 +2,7 @@
 // them back as they arrive (with read() and with for await); abort() cancels a copy, a bad row
 // fails end() and a transaction. Needs VELT_TEST_PG_URL (tests/support/pg.velt).
 import { uuidv4 } from "velt/random/uuid";
-import { Client, connect } from "../src/lib";
+import { Client, connect, PgError } from "../src/lib";
 import { pgUrl } from "./support/pg";
 
 class Count {
@@ -65,7 +65,7 @@ export async function test_copy_in_and_out() {
   try {
     await r.read();
   } catch (e) {
-    code = e.code.clone();
+    code = (e as PgError).code.clone();
   }
   assertEq(code, "ECLOSED");
   assertEq(await count(db, t), 1000);
@@ -93,7 +93,7 @@ export async function test_abort_and_bad_rows() {
   try {
     await bad.end();
   } catch (e) {
-    code = e.code.clone();
+    code = (e as PgError).code.clone();
   }
   assertEq(code, "22P02");
   // A released writer fails with ECLOSED.
@@ -101,7 +101,7 @@ export async function test_abort_and_bad_rows() {
   try {
     await bad.write("1,a,1\n");
   } catch (e) {
-    code = e.code.clone();
+    code = (e as PgError).code.clone();
   }
   assertEq(code, "ECLOSED");
   assertEq(await count(db, t), 1000);
