@@ -42,8 +42,7 @@ grep -qx "answer ECONNREFUSED" "$work/run.txt"
 "$work/app.exe" | tee "$work/release.txt"
 grep -qx "answer ECONNREFUSED" "$work/release.txt"
 
-# As they were unpacked for the program. velt 5628510e38 takes only package.velt and src/ along, so the
-# licence texts are missed there: make that an error once the pinned velt distributes them.
+# As they were unpacked for the program, the licence texts among them.
 echo "the files of $name $version:"
 root=
 while IFS= read -r file; do
@@ -52,6 +51,6 @@ done < <(find "$work/home" -name package.velt)
 [ -n "$root" ] || { echo "error: no copy of $name in VELT_HOME" >&2; exit 1; }
 (cd "$root" && find . -type f | sort)
 for file in LICENSE-MIT LICENSE-APACHE; do
-    [ -f "$root/$file" ] || echo "warning: the published package has no $file"
+    [ -f "$root/$file" ] || { echo "error: the published package has no $file" >&2; exit 1; }
 done
 echo "ok: $name $version"
