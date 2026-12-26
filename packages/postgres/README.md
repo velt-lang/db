@@ -74,6 +74,7 @@ The full guide: https://veltlang.com/docs/packages/postgres/.
   | `bytea` | `u8[]` |
   | arrays of the above | `T[]`, `T[][]` (NULL elements need `(T \| null)[]`) |
   | domains | as their base type |
+  | any of these | `JsonValue`, as `JSON.stringify` would write it: an `int8` beyond 2^53 is rounded, NaN and ±Infinity are null |
   | NULL | `T \| null`; a field `a?: T` is left out |
 
   A row that doesn't fit `T` throws `EMISMATCH`, and the message names the column:

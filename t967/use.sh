@@ -31,6 +31,7 @@ function main() {
 V
 export VELT_NATIVE_FROM_SOURCE=0
 echo "== run"; "$VELT" run
+for f in LICENSE-MIT LICENSE-APACHE; do [ -n "$(find "$w/home" -name "$f" -print -quit)" ] || { echo "BAD: no $f"; exit 1; }; done; echo "== licences there"
 echo "== release build"; "$VELT" build --release -o "$w/app.exe"; "$w/app.exe"
 echo "== files asked for"; grep GET "$w/http.log" || true
 echo "== a changed file, with an empty cache: must stop"
