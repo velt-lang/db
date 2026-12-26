@@ -23,7 +23,7 @@ env:
   # each OS. It is the oldest one the packages work with (README.md): change both together. Once
   # 0.7.0 is released, a release can take its place, except for the leak check, which needs a debug
   # build.
-  VELT_COMMIT: 5628510e387482ee5f40cd0fe062a58a46a47a6a
+  VELT_COMMIT: 42aada81d1ccb940f98b8a0c5057e6e47facca12
 
 jobs:
   changes:
