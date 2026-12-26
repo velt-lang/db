@@ -67,6 +67,8 @@ jobs:
             echo "${file//'{triple}'/$triple}"
           done | sort > "$RUNNER_TEMP/files.txt"
           cat "$RUNNER_TEMP/files.txt"
+      - name: does it fit the registry?
+        run: scripts/release-size.sh sqlite
       # Before the long part.
       - name: may it be published?
         if: inputs.publish
