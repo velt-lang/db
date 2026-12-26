@@ -29,7 +29,10 @@ function failure(f: () => void throws SqliteError): string {
   try {
     f();
   } catch (e) {
-    return report(e);
+    if (e instanceof SqliteError) {
+      return report(e);
+    }
+    throw e;
   }
   return "no error";
 }

@@ -6,7 +6,7 @@
 // opened again by the next command.
 
 import { waitOf } from "./endpoint";
-import { closedHandle } from "./errors";
+import { closedHandle, RedisError } from "./errors";
 import { Client } from "./line";
 import { abortClient, endpointOf, isClosed, openClient } from "./multiplex";
 import { RawReply } from "./raw_reply";
@@ -64,7 +64,7 @@ export async function runBlocking(client: Client, args: string[], ms: f64): Prom
   } catch (e) {
     // After a time limit the command may still wait there: the connection is not given back, so it
     // is closed as `borrowed` goes.
-    if (e.code != "ETIMEDOUT") {
+    if (e instanceof RedisError && e.code != "ETIMEDOUT") {
       borrowed.giveBack();
     }
     // `close()` ended it.
