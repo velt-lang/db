@@ -690,7 +690,7 @@ export struct RedisClient {
       await run(this.handle, args);
       return true;
     } catch (e) {
-      if (e.code == "BUSYGROUP") {
+      if (e instanceof RedisError && e.code == "BUSYGROUP") {
         return false;
       }
       throw e;

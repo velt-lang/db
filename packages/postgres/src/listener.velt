@@ -118,9 +118,11 @@ class Arrivals {
       try {
         input = await opened(h.with((l) => l.config));
       } catch (e) {
-        why = { code: e.code, message: e.message, detail: e.detail, constraint: e.constraint };
-        if (isFinal(e.code)) {
-          break;
+        if (e instanceof PgError) {
+          why = { code: e.code, message: e.message, detail: e.detail, constraint: e.constraint };
+          if (isFinal(e.code)) {
+            break;
+          }
         }
       }
       if (input == null) {

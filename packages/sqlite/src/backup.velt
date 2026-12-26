@@ -109,7 +109,10 @@ function start(s: shared<State>, path: string): Copying | SqliteError {
     // It never waits for a lock itself: that would keep the source's gate shut.
     to = openState(path, false, true, 0);
   } catch (e) {
-    return e;
+    if (e instanceof SqliteError) {
+      return e;
+    }
+    throw e;
   }
   s.enter();
   if (!s.open) {

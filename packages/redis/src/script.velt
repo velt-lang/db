@@ -35,7 +35,7 @@ export class RedisScript {
       return await client.evalsha(this.sha, keys, args);
     } catch (e) {
       // The server doesn't have it, so nothing ran, and sending it again can't run it twice.
-      if (e.code != "NOSCRIPT") {
+      if (!(e instanceof RedisError) || e.code != "NOSCRIPT") {
         throw e;
       }
     }
