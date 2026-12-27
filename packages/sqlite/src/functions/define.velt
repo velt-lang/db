@@ -209,8 +209,13 @@ export function defineAggregate<S, P extends any[], R>(
 }
 
 // `name` as SQLite tells names apart: the case of A to Z doesn't matter, that of other letters does.
+// No regular expression: the compiler would check std's whole engine for them in every importer.
 function folded(name: string): string {
-  return name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  let out = "";
+  for (const letter of name) {
+    out += letter >= "A" && letter <= "Z" ? letter.toLowerCase() : letter;
+  }
+  return out;
 }
 
 // Tells SQLite of a function, and keeps its callback.
