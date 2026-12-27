@@ -149,7 +149,7 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   or `"SQLITE_MISUSE"` (closed handle, several statements passed to `prepare`).
 
 ```ts
-import { Database, open } from "velt/db/sqlite";
+import { Database, open, SqliteError } from "velt/db/sqlite";
 
 struct Total {
   n: i64;
@@ -162,7 +162,7 @@ function count(db: Database): i64 | null {
     const total: Total | null = s.get();
     return total?.n ?? null;
   } catch (e) {
-    if (e.code == "SQLITE_INTERRUPT") {
+    if (e instanceof SqliteError && e.code == "SQLITE_INTERRUPT") {
       return null;
     }
     throw e;
@@ -248,7 +248,7 @@ function main() {
 ```
 
 ```ts
-import { open } from "velt/db/sqlite";
+import { open, SqliteError } from "velt/db/sqlite";
 
 class User {
   id: i64;
@@ -269,7 +269,9 @@ async function main() {
       try {
         insert.runWith({ name: name });
       } catch (e) {
-        console.log(e.code); // any failure here rolls the whole transaction back
+        if (e instanceof SqliteError) {
+          console.log(e.code); // any failure here rolls the whole transaction back
+        }
       }
     }
     return 0;
