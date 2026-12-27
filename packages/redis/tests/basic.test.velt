@@ -172,7 +172,7 @@ export async function test_many_tasks_on_one_client() {
   }
   const c = await connect(url);
   const prefix = freshPrefix();
-  const tasks: Promise<i64, RedisError>[] = [];
+  const tasks: Promise<i64>[] = [];
   for (let t: i64 = 0; t < 100; t++) {
     tasks.push(spawn(ownValues(c, prefix, t)));
   }

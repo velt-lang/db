@@ -75,7 +75,7 @@ export async function test_spawned_tasks_share_max_connections() {
   const table = `${schema}.hits`;
 
   // 16 tasks share 4 connections.
-  const tasks: Promise<i64[], PgError>[] = [];
+  const tasks: Promise<i64[]>[] = [];
   for (let w = 0; w < 16; w++) {
     tasks.push(spawn(worker(pool, table, w, 25)));
   }
@@ -160,7 +160,7 @@ export async function test_shared_client_pipelines_spawned_queries() {
   }
   // One client shared by spawned tasks pipelines their queries on its connection.
   const shared = await connect(url);
-  const squares: Promise<i64, PgError>[] = [];
+  const squares: Promise<i64>[] = [];
   for (let n = 1; n <= 8; n++) {
     squares.push(spawn(square(shared, n)));
   }
@@ -206,7 +206,7 @@ export async function test_waiters_for_one_connection_each_get_their_turns() {
     return;
   }
   const pool = createPool({ url: url, max: 1 });
-  const tasks: Promise<i64, PgError>[] = [];
+  const tasks: Promise<i64>[] = [];
   for (let t: i64 = 0; t < 20; t++) {
     tasks.push(spawn(turns(pool, t, 25)));
   }
@@ -217,7 +217,7 @@ export async function test_waiters_for_one_connection_each_get_their_turns() {
   assertEq(right, 500);
 
   // Waiters when the pool ends: they fail, none hangs.
-  const limited: Promise<i64, PgError | TimeoutError>[] = [];
+  const limited: Promise<i64>[] = [];
   for (let t: i64 = 0; t < 8; t++) {
     limited.push(spawn(timeout(spawn(turns(pool, t, 25)), 20000)));
   }
@@ -298,5 +298,30 @@ export async function test_a_statement_that_ends_its_session_is_not_run_again() 
   assertEq(code, "57P01");
   const next = await backendOf(pool);
   assert(next > 0 && next != pid, `${next} after ${pid}`);
+  pool.end();
+}
+
+class Mine extends Error {}
+
+export async function test_an_error_of_the_program_comes_out_of_a_pools_transaction() {
+  const url = pgUrl();
+  if (url == null) {
+    return;
+  }
+  const pool = createPool({ url: url, max: 1 });
+  const thrown = new Mine("mine");
+  let same = false;
+  try {
+    await pool.transaction(async (tx) => {
+      await tx.run("SELECT 1");
+      throw thrown;
+    });
+  } catch (e) {
+    same = e === thrown && e instanceof Mine;
+  }
+  assert(same, "the very error");
+  // The connection went back: the pool has only this one.
+  await pool.run("SELECT 1");
+  assertEq(pool.idleCount, 1);
   pool.end();
 }

@@ -14,7 +14,7 @@ class Mine extends Error {
   }
 }
 
-function failure(body: () => void throws Error): string {
+function failure(body: () => void): string {
   try {
     body();
   } catch (e) {
@@ -224,7 +224,7 @@ export function test_the_same_connection_is_refused() {
   const db = open(":memory:");
   db.exec("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1), (2)");
   const same = db;
-  const uses: [string, () => void throws Error][] = [
+  const uses: [string, () => void][] = [
     [
       "prepare",
       () => {

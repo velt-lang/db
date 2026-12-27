@@ -41,7 +41,7 @@ async function drain(s: TcpStream) {
   s.close();
 }
 
-async function outcome(p: Promise<void, RedisError>): Promise<string> {
+async function outcome(p: Promise<void>): Promise<string> {
   try {
     await p;
     return "ok";
@@ -331,7 +331,7 @@ export async function test_many_names_survive_a_killed_connection() {
   const p = freshPrefix();
   const c = await connect(real);
   const sub = await subscribe(c, [`${p}first`]);
-  const tasks: Promise<void, RedisError>[] = [];
+  const tasks: Promise<void>[] = [];
   for (let t: i64 = 0; t < 30; t++) {
     tasks.push(spawn(manyChanges(sub, p, t)));
   }

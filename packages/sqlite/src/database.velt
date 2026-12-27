@@ -117,7 +117,7 @@ export struct Database {
    * limit, a full disk) fails the outer ones too. Use `begin()` to decide about commit or rollback
    * yourself.
    */
-  transaction<T, E>(fn: () => T throws E): T throws SqliteError | E {
+  transaction<T>(fn: () => T): T {
     const s = this.handle;
     const tx = this.begin();
     const failures = s.errorCount;
@@ -177,11 +177,7 @@ export struct Database {
    * `fn` runs in the middle of a statement: an error it throws ends that, and is thrown there. It
    * can't use this connection ("SQLITE_MISUSE").
    */
-  function<P extends any[], R>(
-    name: string,
-    fn: (...args: P) => R throws Error,
-    opts: FunctionOptions = {},
-  ) {
+  function<P extends any[], R>(name: string, fn: (...args: P) => R, opts: FunctionOptions = {}) {
     const e = defineFunction<P, R>(this.handle, name, fn, opts);
     if (e != null) {
       throw e;

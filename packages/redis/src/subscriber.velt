@@ -248,7 +248,7 @@ async function change(
 }
 
 /** A subscribed connection (a Copy handle like `RedisClient`; release it with `close()`). */
-export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError> {
+export struct RedisSubscriber implements AsyncIterable<RedisMessage> {
   private handle: Handle;
 
   /** The package's own: subscribes on a new connection to `ep`. */
@@ -338,7 +338,7 @@ export struct RedisSubscriber implements AsyncIterable<RedisMessage, RedisError>
    * `for await (const m of sub)`: the messages until `close()` is called. Leaving the loop
    * early keeps the subscription (call `close()` to end it).
    */
-  async *[Symbol.asyncIterator](): AsyncIterator<RedisMessage, RedisError> {
+  async *[Symbol.asyncIterator](): AsyncIterator<RedisMessage> {
     while (true) {
       const m = await this.next();
       if (m == null) {

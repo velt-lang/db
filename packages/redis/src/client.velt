@@ -240,7 +240,7 @@ export struct RedisClient {
    * size. A key that is there from start to end comes at least once, sometimes twice; one that is
    * added or removed meanwhile may come or not. The loop may be left at any time.
    */
-  scan(opts: ScanOptions = {}): AsyncGenerator<string, RedisError> {
+  scan(opts: ScanOptions = {}): AsyncGenerator<string> {
     return scanTexts(this.handle, ["SCAN"], opts, 'call(["SCAN", …]) and asBytes()');
   }
 
@@ -307,12 +307,12 @@ export struct RedisClient {
   }
 
   /** Every field and value of a hash, a page at a time (as `scan`): `[field, value]`. */
-  hscan(key: string, opts: ScanOptions = {}): AsyncGenerator<[string, string], RedisError> {
+  hscan(key: string, opts: ScanOptions = {}): AsyncGenerator<[string, string]> {
     return scanPairs(this.handle, key, opts);
   }
 
   /** `hscan` with the values as the bytes that are stored (the fields are text). */
-  hscanBytes(key: string, opts: ScanOptions = {}): AsyncGenerator<[string, u8[]], RedisError> {
+  hscanBytes(key: string, opts: ScanOptions = {}): AsyncGenerator<[string, u8[]]> {
     return scanBytesPairs(this.handle, key, opts);
   }
 
@@ -443,12 +443,12 @@ export struct RedisClient {
   }
 
   /** Every member of a set, a page at a time (as `scan`). */
-  sscan(key: string, opts: ScanOptions = {}): AsyncGenerator<string, RedisError> {
+  sscan(key: string, opts: ScanOptions = {}): AsyncGenerator<string> {
     return scanTexts(this.handle, ["SSCAN", key], opts, "sscanBytes");
   }
 
   /** `sscan` as the bytes that are stored. */
-  sscanBytes(key: string, opts: ScanOptions = {}): AsyncGenerator<u8[], RedisError> {
+  sscanBytes(key: string, opts: ScanOptions = {}): AsyncGenerator<u8[]> {
     return scanBytes(this.handle, ["SSCAN", key], opts);
   }
 
@@ -542,7 +542,7 @@ export struct RedisClient {
   }
 
   /** Every member of a sorted set with its score, a page at a time (as `scan`), in no order. */
-  zscan(key: string, opts: ScanOptions = {}): AsyncGenerator<ZMember, RedisError> {
+  zscan(key: string, opts: ScanOptions = {}): AsyncGenerator<ZMember> {
     return scanMembers(this.handle, key, opts);
   }
 

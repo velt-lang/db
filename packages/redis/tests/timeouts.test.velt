@@ -9,7 +9,7 @@ function url(l: TcpListener): string {
   return `redis://127.0.0.1:${l.port}`;
 }
 
-async function outcome(p: Promise<string | null, RedisError>): Promise<string> {
+async function outcome(p: Promise<string | null>): Promise<string> {
   try {
     return (await p) ?? "null";
   } catch (e) {
@@ -283,7 +283,7 @@ export async function test_many_tasks_with_a_limit() {
   }
   const p = freshPrefix();
   const c = await connect(real, { commandTimeout: 30000 });
-  const tasks: Promise<i64, RedisError>[] = [];
+  const tasks: Promise<i64>[] = [];
   for (let t: i64 = 0; t < 100; t++) {
     tasks.push(spawn(work(c, p, t)));
   }

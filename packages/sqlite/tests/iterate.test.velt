@@ -170,7 +170,7 @@ export function test_failures_while_stepping_and_reading() {
   db.close();
 }
 
-function thrown(run: () => void throws SqliteError): string {
+function thrown(run: () => void): string {
   try {
     run();
   } catch (e) {

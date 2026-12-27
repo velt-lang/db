@@ -25,7 +25,7 @@ function setup(): Database {
 }
 
 // "code | message" of the error `f` throws, "no error" if it throws none.
-function failure(f: () => void throws SqliteError): string {
+function failure(f: () => void): string {
   try {
     f();
   } catch (e) {

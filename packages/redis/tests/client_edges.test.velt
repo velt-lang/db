@@ -38,7 +38,7 @@ async function answer(s: TcpStream, chunks: string[]) {
   s.close();
 }
 
-async function codeOf(p: Promise<string, RedisError>): Promise<string> {
+async function codeOf(p: Promise<string>): Promise<string> {
   try {
     return await p;
   } catch (e) {

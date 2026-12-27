@@ -18,7 +18,7 @@ function allBytes(): u8[] {
 }
 
 // What reading as text failed with, or what it read.
-async function outcome(p: Promise<string | null, RedisError>): Promise<string> {
+async function outcome(p: Promise<string | null>): Promise<string> {
   try {
     return (await p) ?? "null";
   } catch (e) {
@@ -26,11 +26,11 @@ async function outcome(p: Promise<string | null, RedisError>): Promise<string> {
   }
 }
 
-async function counted(p: Promise<string[], RedisError>): Promise<string | null> {
+async function counted(p: Promise<string[]>): Promise<string | null> {
   return `${(await p).length}`;
 }
 
-async function sized(p: Promise<Map<string, string>, RedisError>): Promise<string | null> {
+async function sized(p: Promise<Map<string, string>>): Promise<string | null> {
   return `${(await p).size}`;
 }
 
@@ -328,7 +328,7 @@ function same(a: u8[], b: u8[]): bool {
   return true;
 }
 
-async function settled(p: Promise<bool, RedisError>): Promise<bool> {
+async function settled(p: Promise<bool>): Promise<bool> {
   return await p;
 }
 
@@ -356,7 +356,7 @@ export async function test_many_tasks_with_text_and_bytes() {
   }
   const c = await connect(url);
   const prefix = freshPrefix();
-  const tasks: Promise<i64, RedisError>[] = [];
+  const tasks: Promise<i64>[] = [];
   for (let t: i64 = 0; t < 100; t++) {
     tasks.push(spawn(ownValues(c, prefix, t)));
   }

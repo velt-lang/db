@@ -105,7 +105,7 @@ The full guide: https://veltlang.com/docs/packages/redis/.
   with `ms`, "ENOMSG" if none came in that many milliseconds), `subscribe(channels)`,
   `unsubscribe(channels)`, `psubscribe(patterns)`, `punsubscribe(patterns)`, `resubscribed():
   Promise<bool>`, `close()` (from any task; closing again does nothing). A subscriber is an
-  `AsyncIterable<RedisMessage, RedisError>`: `for await (const m of sub)` receives messages until
+  `AsyncIterable<RedisMessage>`: `for await (const m of sub)` receives messages until
   `close()`; leaving the loop early keeps the subscription. Tasks may share one: each message goes
   to one of them. To stop waiting use `next(ms)`: a `timeout(sub.next(), ms)` goes on waiting unseen
   and takes the next message with it. A call whose task is dropped, such as a request whose client

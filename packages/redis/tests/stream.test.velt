@@ -29,7 +29,7 @@ function shown(es: StreamEntry<string>[] | undefined): string {
     .join("; ");
 }
 
-async function codeOf(p: Promise<i64, RedisError>): Promise<string> {
+async function codeOf(p: Promise<i64>): Promise<string> {
   try {
     return `${await p}`;
   } catch (e) {
@@ -37,7 +37,7 @@ async function codeOf(p: Promise<i64, RedisError>): Promise<string> {
   }
 }
 
-async function sizeOf(p: Promise<Map<string, StreamEntry<string>[]>, RedisError>): Promise<i64> {
+async function sizeOf(p: Promise<Map<string, StreamEntry<string>[]>>): Promise<i64> {
   return (await p).size as i64;
 }
 
@@ -217,7 +217,7 @@ export async function test_many_consumers_share_a_stream() {
   const c = await connect(url);
   const s = `${p}s`;
   await c.xgroupCreate(s, "g", "0", true);
-  const tasks: Promise<i64, RedisError>[] = [];
+  const tasks: Promise<i64>[] = [];
   for (let i = 0; i < 10; i++) {
     tasks.push(spawn(consumer(c, s, `c${i}`)));
   }

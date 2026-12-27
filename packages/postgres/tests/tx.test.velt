@@ -13,6 +13,16 @@ class Count {
   }
 }
 
+// An error of the program's own.
+class Mine extends Error {
+  reason: string;
+
+  constructor(reason: string) {
+    super("mine");
+    this.reason = reason;
+  }
+}
+
 // A connection with an empty TEMP table `t` of unique numbers.
 async function numbers(url: string): Promise<Client> {
   const db = await connect(url);
@@ -151,5 +161,36 @@ export async function test_explicit_begin_commit_rollback() {
   const last: Count[] = await db.select("SELECT n FROM t WHERE n >= 400");
   assertEq(last.map((c) => c.n), [401]);
   assertEq(db.inTransaction, false);
+  db.close();
+}
+
+export async function test_an_error_of_the_program_comes_out_as_it_is() {
+  const url = pgUrl();
+  if (url == null) {
+    return;
+  }
+  const db = await numbers(url);
+  const thrown = new Mine("no more");
+  let inner = false;
+  let outer = false;
+  try {
+    await db.transaction(async (tx) => {
+      await tx.execute("INSERT INTO t VALUES ($1)", [1]);
+      try {
+        await tx.transaction(async (nested) => {
+          await nested.execute("INSERT INTO t VALUES ($1)", [2]);
+          throw thrown;
+        });
+      } catch (e) {
+        inner = e === thrown;
+      }
+      throw thrown;
+    });
+  } catch (e) {
+    outer = e === thrown && e instanceof Mine && e.reason == "no more";
+  }
+  assert(inner, "the nested one throws the very error");
+  assert(outer, "the outer one throws the very error");
+  assertEq(await count(db), 0);
   db.close();
 }

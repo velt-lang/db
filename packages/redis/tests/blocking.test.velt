@@ -17,7 +17,7 @@ function shown(e: ListElement<string> | null): string {
   return e == null ? "null" : `${e.key}: ${e.value}`;
 }
 
-async function outcome(p: Promise<ListElement<string> | null, RedisError>): Promise<string> {
+async function outcome(p: Promise<ListElement<string> | null>): Promise<string> {
   try {
     return shown(await p);
   } catch (e) {
@@ -295,7 +295,7 @@ export async function test_many_workers_share_a_queue() {
   }
   const p = freshPrefix();
   const c = await connect(url);
-  const workers: Promise<i64, RedisError>[] = [];
+  const workers: Promise<i64>[] = [];
   for (let i = 0; i < 20; i++) {
     workers.push(spawn(worker(c, `${p}jobs`)));
   }

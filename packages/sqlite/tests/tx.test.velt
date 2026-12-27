@@ -10,6 +10,16 @@ class Count {
   }
 }
 
+// An error of the program's own.
+class Mine extends Error {
+  reason: string;
+
+  constructor(reason: string) {
+    super("mine");
+    this.reason = reason;
+  }
+}
+
 function count(db: Database): i64 {
   const c: Count | null = db.prepare("SELECT count(*) AS n FROM t").get();
   return c?.n ?? -1;
@@ -142,5 +152,23 @@ export function test_explicit_begin_commit_rollback() {
   assertEq(last.map((c) => c.n), [401]);
   assertEq(db.inTransaction, false);
   ins.close();
+  db.close();
+}
+
+export function test_an_error_of_the_program_comes_out_as_it_is() {
+  const db = open(":memory:");
+  db.exec("CREATE TABLE t (n INTEGER PRIMARY KEY)");
+  const thrown = new Mine("no more");
+  let same = false;
+  try {
+    db.transaction(() => {
+      db.exec("INSERT INTO t VALUES (1)");
+      throw thrown;
+    });
+  } catch (e) {
+    same = e === thrown && e instanceof Mine && e.reason == "no more";
+  }
+  assert(same, "the very error");
+  assertEq(count(db), 0);
   db.close();
 }

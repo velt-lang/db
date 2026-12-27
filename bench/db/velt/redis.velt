@@ -87,7 +87,7 @@ async function getWorker(c: RedisClient, p: string, t: i64, n: i64, keys: i64): 
 // TASKS concurrent tasks issuing GETs over the one multiplexed client.
 async function concurrentGet(c: RedisClient, p: string, n: i64, keys: i64) {
   const t0 = performance.now();
-  const tasks: Promise<i64, RedisError>[] = [];
+  const tasks: Promise<i64>[] = [];
   for (let t: i64 = 0; t < TASKS; t++) {
     tasks.push(spawn(getWorker(c, p, t, n, keys)));
   }

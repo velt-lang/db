@@ -54,7 +54,7 @@ export struct Client {
    * server keeps the rows for. The client is free in between: the loop may run other statements on it.
    * It may be left at any time.
    */
-  iterate<T, P>(sql: string, params: P, page: i64 = PAGE_ROWS): AsyncGenerator<T, PgError> {
+  iterate<T, P>(sql: string, params: P, page: i64 = PAGE_ROWS): AsyncGenerator<T> {
     return clientRows<T, P>(this.handle, this.generation, sql, params, page);
   }
 
@@ -134,7 +134,7 @@ export struct Client {
    * one continues if `fn` catches its error. Use `begin()` to decide about commit or rollback
    * yourself.
    */
-  async transaction<T, E>(fn: (tx: Client) => Promise<T, E>): Promise<T> throws PgError | E {
+  async transaction<T>(fn: (tx: Client) => Promise<T>): Promise<T> {
     const conn = this.handle;
     const tx = await this.begin();
     const failures = conn.with((l) => l.failures.count);

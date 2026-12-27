@@ -4,7 +4,7 @@ import { existsSync, readFileBytesSync, removeSync, writeFileSync } from "velt/f
 import { tmpdir } from "velt/os";
 import { uuidv4 } from "velt/random/uuid";
 
-function failure(body: () => void throws Error): string {
+function failure(body: () => void): string {
   try {
     body();
   } catch (e) {

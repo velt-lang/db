@@ -123,7 +123,7 @@ function asSqliteError(e: Error): SqliteError {
 export function defineFunction<P extends any[], R>(
   s: shared<State>,
   name: string,
-  fn: (...args: P) => R throws Error,
+  fn: (...args: P) => R,
   opts: FunctionOptions,
 ): SqliteError | null {
   const site = shared(new Site(s));

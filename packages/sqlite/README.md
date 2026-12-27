@@ -88,7 +88,7 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   `column`, `table`, `database` (where the values come from) and `type` (as declared), which are
   `null` for an expression. It is empty for a statement that returns no rows. It shows the tables as
   they are now; what another connection changed shows after the next call that runs something.
-- `transaction(fn)` (`fn: () => T throws E`) commits after `fn` returns and returns its result. If
+- `transaction(fn)` (`fn: () => T`) commits after `fn` returns and returns its result. If
   `fn` throws, or any operation on the connection failed in the meantime (even one `fn` caught), it
   rolls back and throws that error: the transaction is all-or-nothing. Nested calls use savepoints:
   a failed inner transaction undoes only its own work. Only a failure that makes SQLite undo

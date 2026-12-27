@@ -14,7 +14,7 @@ import { readRow } from "./rows/read";
  * `Statement.iterate()`. The run ends, and what it holds in the database is released, after the
  * last row, when a loop over it is left early, on an error, with `close()`, and when it is dropped.
  */
-export class RowIterator<T> implements IterableIterator<T, SqliteError> {
+export class RowIterator<T> implements IterableIterator<T> {
   #state: shared<State>;
   #compiled: Compiled;
   // Milliseconds one `next()` may take; 0 for no limit.

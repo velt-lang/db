@@ -292,7 +292,7 @@ async function change(h: Handle, names: string[], listen: bool): Promise<void> t
 }
 
 /** A connection that listens to channels (a Copy handle like `Client`; release it with `close()`). */
-export struct Listener implements AsyncIterable<PgNotification, PgError> {
+export struct Listener implements AsyncIterable<PgNotification> {
   private handle: Handle;
 
   /** What `listen(url, channels)` does. */
@@ -359,7 +359,7 @@ export struct Listener implements AsyncIterable<PgNotification, PgError> {
    * `for await (const n of listener)`: the notifications until `close()` is called. Leaving the loop
    * early keeps the connection (call `close()` to end it).
    */
-  async *[Symbol.asyncIterator](): AsyncIterator<PgNotification, PgError> {
+  async *[Symbol.asyncIterator](): AsyncIterator<PgNotification> {
     while (true) {
       const n = await this.next();
       if (n == null) {

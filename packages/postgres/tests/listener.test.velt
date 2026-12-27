@@ -210,7 +210,7 @@ export async function test_channels_can_change() {
   s.listener.close();
 }
 
-async function outcome(p: Promise<void, PgError>): Promise<string> {
+async function outcome(p: Promise<void>): Promise<string> {
   try {
     await p;
     return "done";

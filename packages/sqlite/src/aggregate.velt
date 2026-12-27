@@ -6,7 +6,7 @@
  * return it.
  */
 export struct Aggregate<S, P extends any[], R> {
-  start: () => S throws Error;
-  step: (state: S, ...args: P) => S throws Error;
-  result: (state: S) => R throws Error;
+  start: () => S;
+  step: (state: S, ...args: P) => S;
+  result: (state: S) => R;
 }

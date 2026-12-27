@@ -95,7 +95,7 @@ async function poolWorker(
 async function poolSelect(pool: Pool, table: string, tasks: i64, n: i64, rows: i64) {
   const sql = `SELECT id, name, score FROM ${table} WHERE id = $1`;
   const t0 = performance.now();
-  const workers: Promise<i64, PgError>[] = [];
+  const workers: Promise<i64>[] = [];
   for (let t: i64 = 0; t < tasks; t++) {
     workers.push(spawn(poolWorker(pool, sql, t, tasks, n, rows)));
   }

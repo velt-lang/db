@@ -7,7 +7,7 @@ import { PgError } from "./errors";
  * The data side of `client.copyTo(sql)`, as it arrives: each `read()` returns what has been
  * received so far (whole rows in the text and CSV formats), null at the end.
  */
-export struct CopyReader implements AsyncIterable<string, PgError> {
+export struct CopyReader implements AsyncIterable<string> {
   private handle: CopyHandle;
 
   /** The package's own: the reader of a started copy. */
@@ -28,7 +28,7 @@ export struct CopyReader implements AsyncIterable<string, PgError> {
    * `for await (const chunk of r)`: the text chunks `read()` returns, until the end. Leaving
    * the loop early keeps the reader open: `close()` it.
    */
-  async *[Symbol.asyncIterator](): AsyncIterator<string, PgError> {
+  async *[Symbol.asyncIterator](): AsyncIterator<string> {
     while (true) {
       const chunk = await this.read();
       if (chunk == null) {

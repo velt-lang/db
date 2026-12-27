@@ -4,24 +4,24 @@
 
 /** What `Database.function` was given. */
 export class Program<P extends any[], R> {
-  fn: (...args: P) => R throws Error;
-  constructor(fn: (...args: P) => R throws Error) {
+  fn: (...args: P) => R;
+  constructor(fn: (...args: P) => R) {
     this.fn = fn;
   }
 }
 
 /** The step of an aggregate. */
 export class Step<P extends any[], S> {
-  fn: (state: S, ...args: P) => S throws Error;
-  constructor(fn: (state: S, ...args: P) => S throws Error) {
+  fn: (state: S, ...args: P) => S;
+  constructor(fn: (state: S, ...args: P) => S) {
     this.fn = fn;
   }
 }
 
 /** The result of an aggregate. */
 export class Finish<S, R> {
-  fn: (state: S) => R throws Error;
-  constructor(fn: (state: S) => R throws Error) {
+  fn: (state: S) => R;
+  constructor(fn: (state: S) => R) {
     this.fn = fn;
   }
 }

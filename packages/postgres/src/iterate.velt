@@ -26,7 +26,7 @@ export async function* clientRows<T, P>(
   sql: string,
   params: P,
   page: i64,
-): AsyncGenerator<T, PgError> {
+): AsyncGenerator<T> {
   const bad = badPage(page);
   if (bad != null) {
     throw errorOf(bad);
@@ -105,7 +105,7 @@ export async function* poolRows<T, P>(
   sql: string,
   params: P,
   page: i64,
-): AsyncGenerator<T, PgError> {
+): AsyncGenerator<T> {
   const bad = badPage(page);
   if (bad != null) {
     throw errorOf(bad);
