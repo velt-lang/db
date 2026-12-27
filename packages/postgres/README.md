@@ -156,7 +156,7 @@ The full guide: https://veltlang.com/docs/packages/postgres/.
   socket options, and a socket made in Velt with `declare c` can't become a `TcpStream`.
 
 ```ts
-import { connect, createPool } from "velt/db/postgres";
+import { connect, createPool, PgError } from "velt/db/postgres";
 
 class User {
   id: i64;
@@ -180,12 +180,14 @@ async function main() {
       try {
         await tx.execute("INSERT INTO users (name) VALUES ($1)", ["Ann"]);
       } catch (e) {
-        console.log(e.code, e.constraint); // 23505 users_name_key
+        if (e instanceof PgError) {
+          console.log(e.code, e.constraint); // 23505 users_name_key
+        }
       }
       return 0;
     });
   } catch (e) {
-    console.log("rolled back:", e.code); // Bob was not inserted either
+    console.log("rolled back:", e.message); // Bob was not inserted either
   }
   db.close();
 

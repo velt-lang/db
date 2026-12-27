@@ -158,7 +158,7 @@ available on WebAssembly.
 ## Time limits
 
 ```ts
-import { connect } from "velt/db/redis";
+import { connect, RedisError } from "velt/db/redis";
 
 async function main() {
   const redis = await connect("redis://127.0.0.1:6379", {
@@ -168,7 +168,9 @@ async function main() {
   try {
     console.log(await redis.get("greeting"));
   } catch (e) {
-    console.log(e.code); // "ETIMEDOUT": no reply in half a second
+    if (e instanceof RedisError) {
+      console.log(e.code); // "ETIMEDOUT": no reply in half a second
+    }
   }
   redis.close();
 }
