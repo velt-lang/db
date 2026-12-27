@@ -16,7 +16,7 @@ const ADD_UP_TO = new RedisScript(`
   return n
 `);
 
-async function outcome(p: Promise<RedisReply, RedisError>): Promise<string> {
+async function outcome(p: Promise<RedisReply>): Promise<string> {
   try {
     const r = await p;
     return `${r.kind} ${r.kind == "int" ? `${r.int}` : r.asString() ?? ""}`;
@@ -171,7 +171,7 @@ export async function test_many_tasks_share_a_script() {
   }
   const p = freshPrefix();
   const c = await connect(url);
-  const tasks: Promise<i64, RedisError>[] = [];
+  const tasks: Promise<i64>[] = [];
   for (let t = 0; t < 40; t++) {
     tasks.push(spawn(adds(c, `${p}n`)));
   }

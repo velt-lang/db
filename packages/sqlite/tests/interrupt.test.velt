@@ -14,7 +14,7 @@ const ENDLESS: string =
 const ONE_THEN_ENDLESS: string =
   "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT i AS n FROM c WHERE i < 2";
 
-function codeOf(fn: () => void throws SqliteError): string {
+function codeOf(fn: () => void): string {
   try {
     fn();
     return "ok";
@@ -31,7 +31,7 @@ async function interruptUntil(db: Database, done: shared<Atomic<bool>>) {
   }
 }
 
-async function interrupted(db: Database, fn: () => void throws SqliteError): Promise<string> {
+async function interrupted(db: Database, fn: () => void): Promise<string> {
   const done = shared(new Atomic<bool>(false));
   const other = spawn(interruptUntil(db, done));
   const code = codeOf(fn);

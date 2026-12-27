@@ -3,7 +3,7 @@
 import { connect, RedisError, RedisReply, ZMember } from "../src/lib";
 import { redisUrl, freshPrefix, cleanup } from "./support/redis";
 
-async function codeOf(p: Promise<void, RedisError>): Promise<string> {
+async function codeOf(p: Promise<void>): Promise<string> {
   try {
     await p;
     return "ok";

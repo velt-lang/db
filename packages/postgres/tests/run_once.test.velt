@@ -32,7 +32,7 @@ async function rowsAndDrop(url: string, t: string): Promise<i64> {
 }
 
 // "ok", or the failure's code.
-async function outcome(p: Promise<void, PgError>): Promise<string> {
+async function outcome(p: Promise<void>): Promise<string> {
   try {
     await p;
     return "ok";
@@ -59,7 +59,7 @@ async function rowsNow(admin: Pool, t: string): Promise<i64> {
 async function killedAfterCommit(
   url: string,
   t: string,
-  job: (pool: Pool) => Promise<void, PgError>,
+  job: (pool: Pool) => Promise<void>,
 ): Promise<string> {
   const pool = createPool({ url: url, max: 1 });
   const admin = createPool({ url: url, max: 1 });

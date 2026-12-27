@@ -49,7 +49,7 @@ async function onPool(pool: Pool, t: i64, n: i64): Promise<i64> throws PgError {
 }
 
 // How many of `tasks` got their value back, within the time a hang is given.
-async function total(tasks: Promise<i64, PgError>[]): Promise<i64> {
+async function total(tasks: Promise<i64>[]): Promise<i64> {
   let right: i64 = 0;
   for (const n of await timeout(Promise.all(tasks), 60000)) {
     right += n;
@@ -65,7 +65,7 @@ export async function test_tasks_sharing_a_client_each_find_its_reading_end() {
     return;
   }
   const c = await connect(url);
-  const tasks: Promise<i64, PgError>[] = [];
+  const tasks: Promise<i64>[] = [];
   for (let t: i64 = 0; t < 16; t++) {
     tasks.push(spawn(onClient(c, t, 50)));
   }
@@ -86,7 +86,7 @@ export async function test_an_idle_check_leaves_the_reading_end_for_the_next_que
   for (let round: i64 = 0; round < 3; round++) {
     // timing: the connection waits idle between the rounds
     await sleep(150);
-    const tasks: Promise<i64, PgError>[] = [];
+    const tasks: Promise<i64>[] = [];
     for (let t: i64 = 0; t < 8; t++) {
       tasks.push(spawn(onPool(pool, t, 10)));
     }
@@ -103,7 +103,7 @@ export async function test_a_copy_among_queries_on_one_client() {
     return;
   }
   const c = await connect(url);
-  const tasks: Promise<i64, PgError>[] = [];
+  const tasks: Promise<i64>[] = [];
   for (let t: i64 = 0; t < 4; t++) {
     tasks.push(spawn(onClient(c, t, 20)));
   }
@@ -131,7 +131,7 @@ export async function test_a_new_connection_and_a_reopened_one_are_ready() {
     return;
   }
   const c = await connect(url);
-  const tasks: Promise<i64, PgError>[] = [];
+  const tasks: Promise<i64>[] = [];
   for (let t: i64 = 0; t < 8; t++) {
     tasks.push(spawn(onClient(c, t, 5)));
   }
@@ -147,7 +147,7 @@ export async function test_a_new_connection_and_a_reopened_one_are_ready() {
   killer.close();
   // timing: longer than the pool's wait before it looks at an idle socket
   await sleep(300);
-  const again: Promise<i64, PgError>[] = [];
+  const again: Promise<i64>[] = [];
   for (let t: i64 = 0; t < 8; t++) {
     again.push(spawn(onPool(pool, t, 5)));
   }

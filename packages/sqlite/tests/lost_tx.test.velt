@@ -25,7 +25,7 @@ function endless(db: Database): Statement {
   );
 }
 
-function codeOf(fn: () => void throws SqliteError): string {
+function codeOf(fn: () => void): string {
   try {
     fn();
     return "ok";

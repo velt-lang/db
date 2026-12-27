@@ -37,7 +37,7 @@ async function kill(c: RedisClient, admin: RedisClient, p: string): Promise<i64>
 }
 
 // Whether `reply` fails.
-async function failed(reply: Promise<RedisReply, RedisError>): Promise<bool> {
+async function failed(reply: Promise<RedisReply>): Promise<bool> {
   try {
     await reply;
     return false;

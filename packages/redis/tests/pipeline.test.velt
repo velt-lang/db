@@ -115,7 +115,7 @@ export async function test_one_client_shared_by_many_tasks() {
   }
   const p = freshPrefix();
   const c = await connect(url);
-  const tasks: Promise<i64, RedisError>[] = [];
+  const tasks: Promise<i64>[] = [];
   for (let t = 0; t < 8; t++) {
     tasks.push(spawn(bump(c, `${p}shared`, 25)));
   }

@@ -40,7 +40,7 @@ function numbered(from: i64, to: i64): string {
   return parts.join(", ");
 }
 
-function failure(body: () => void throws Error): string {
+function failure(body: () => void): string {
   try {
     body();
   } catch (e) {

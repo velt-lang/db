@@ -66,7 +66,7 @@ export async function* scanTexts(
   head: string[],
   opts: ScanOptions,
   use: string,
-): AsyncGenerator<string, RedisError> {
+): AsyncGenerator<string> {
   const pages = new Pages(handle, head, opts);
   let r = await pages.next();
   while (r != null) {
@@ -82,7 +82,7 @@ export async function* scanBytes(
   handle: Client,
   head: string[],
   opts: ScanOptions,
-): AsyncGenerator<u8[], RedisError> {
+): AsyncGenerator<u8[]> {
   const pages = new Pages(handle, head, opts);
   let r = await pages.next();
   while (r != null) {
@@ -98,7 +98,7 @@ export async function* scanPairs(
   handle: Client,
   key: string,
   opts: ScanOptions,
-): AsyncGenerator<[string, string], RedisError> {
+): AsyncGenerator<[string, string]> {
   const pages = new Pages(handle, ["HSCAN", key], opts);
   let r = await pages.next();
   while (r != null) {
@@ -114,7 +114,7 @@ export async function* scanBytesPairs(
   handle: Client,
   key: string,
   opts: ScanOptions,
-): AsyncGenerator<[string, u8[]], RedisError> {
+): AsyncGenerator<[string, u8[]]> {
   const pages = new Pages(handle, ["HSCAN", key], opts);
   let r = await pages.next();
   while (r != null) {
@@ -131,7 +131,7 @@ export async function* scanMembers(
   handle: Client,
   key: string,
   opts: ScanOptions,
-): AsyncGenerator<ZMember, RedisError> {
+): AsyncGenerator<ZMember> {
   const pages = new Pages(handle, ["ZSCAN", key], opts);
   let r = await pages.next();
   while (r != null) {

@@ -100,7 +100,7 @@ export function test_parameters_read_back() {
 }
 
 // The message of the error `f` throws, "no error" if it throws none.
-function failure(f: () => void throws Error): string {
+function failure(f: () => void): string {
   try {
     f();
   } catch (e) {

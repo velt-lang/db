@@ -25,7 +25,7 @@ struct Stored {
 }
 
 // `SQLITE_...` and the message of what `f` throws.
-function failure(f: () => void throws Error): string {
+function failure(f: () => void): string {
   try {
     f();
   } catch (e) {
