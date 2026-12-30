@@ -205,9 +205,9 @@ an open `COPY`'s reader or writer then fails with `"ECONNRESET"`.
 
 A task that stops waiting (`timeout`, a lost `Promise.race`) is not dropped in Velt: its statement,
 or `pool.transaction`'s body, runs on to its end, and the connection goes back then. A task that
-panics under `catchPanic` (what `http-server` does with a handler that panics) is abandoned with
-nothing it held dropped, so a connection it held, from `pool.connect()`, `pool.transaction` or a
-one-statement call, never goes back: the pool has one connection less until `end()`. Should the
+panics under `catchPanic` (what `velt/net/http/server` does with a handler that panics) is abandoned
+with nothing it held dropped, so a connection it held, from `pool.connect()`, `pool.transaction` or
+a one-statement call, never goes back: the pool has one connection less until `end()`. Should the
 runtime drop a task (nothing does today), its values are dropped and neither its `catch` nor its
 `finally` runs: a `pool.transaction` connection is then closed, so the server rolls back, and the
 pool may open another; a one-statement call's connection goes back once its reply is read; but a
