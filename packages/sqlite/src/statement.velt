@@ -46,7 +46,9 @@ export class Statement {
       return new SqliteError(codeName(SQLITE_MISUSE), "The statement is not open");
     }
     const s = this.#state;
-    s.enter();
+    if (!s.enter()) {
+      return s.heldError();
+    }
     if (!s.open || s.blocked) {
       const e = s.notReady();
       if (e != null) {
@@ -67,7 +69,9 @@ export class Statement {
     if (!bindValues<P>(to, params)) {
       s.leave();
       const text = JSON.stringify(params);
-      s.enter();
+      if (!s.enter()) {
+        throw s.heldError();
+      }
       if (!s.open) {
         const closed = s.closedError();
         s.leave();

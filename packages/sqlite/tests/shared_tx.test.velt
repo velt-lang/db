@@ -1,0 +1,369 @@
+// `transaction(fn)` on a `Database` that several threads share: it holds the connection for its
+// thread, so what the others write is never part of it.
+import { open, Database, RowIterator, SqliteError } from "../src/lib";
+import { existsSync, removeSync } from "velt/fs";
+import { tmpdir } from "velt/os";
+import { uuidv4 } from "velt/random/uuid";
+
+struct N {
+  n: i64;
+}
+
+type Step = shared<Atomic<i32>>;
+
+const BUSY: string = "SQLITE_BUSY: another thread's transaction holds the connection";
+
+// Counts for ever, giving no row.
+const ENDLESS: string =
+  "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT count(*) AS n FROM c";
+
+function newStep(): Step {
+  return shared(new Atomic<i32>(0));
+}
+
+// Keeps this thread until another one has got to `at`.
+function waitFor(step: Step, at: i32) {
+  while (step.load("acquire") < at) {
+    Atomic.spinHint();
+  }
+}
+
+// Keeps this thread for `ms` milliseconds: a callback of `transaction` can't await.
+function stay(ms: f64) {
+  const until = performance.now() + ms;
+  while (performance.now() < until) {
+    Atomic.spinHint();
+  }
+}
+
+function setup(timeout: i64 = 60000): Database {
+  const db = open(":memory:", { timeout: timeout });
+  db.exec("CREATE TABLE t (who TEXT, n INTEGER)");
+  return db;
+}
+
+function count(db: Database, who: string): i64 {
+  const row: N | null = db.prepare("SELECT count(*) AS n FROM t WHERE who = ?").getWith([who]);
+  return row?.n ?? -1;
+}
+
+function outcome(fn: () => void): string {
+  try {
+    fn();
+    return "ok";
+  } catch (e) {
+    return e instanceof SqliteError ? `${e.code}: ${e.message}` : e.message;
+  }
+}
+
+// A transaction that writes, lets the others start, stays a while and is undone.
+async function undone(db: Database, step: Step): Promise<string> {
+  return outcome(() => {
+    db.transaction((): void => {
+      db.prepare("INSERT INTO t VALUES ('mine', ?)").runWith([1]);
+      step.store(1, "release");
+      stay(100); // timing: the other thread's call comes meanwhile
+      db.prepare("INSERT INTO t VALUES ('mine', ?)").runWith([2]);
+      throw new Error("undone");
+    });
+  });
+}
+
+async function writesOnce(db: Database, step: Step): Promise<string> {
+  waitFor(step, 1);
+  return outcome(() => {
+    db.prepare("INSERT INTO t VALUES ('other', ?)").runWith([1]);
+  });
+}
+
+export async function test_a_write_beside_a_transaction_that_is_undone_stays() {
+  const db = setup();
+  for (let i = 1; i <= 5; i++) {
+    const step = newStep();
+    const a = spawn(undone(db, step));
+    const b = spawn(writesOnce(db, step));
+    assertEq(await a, "undone");
+    assertEq(await b, "ok");
+    assertEq(count(db, "mine"), 0);
+    assertEq(count(db, "other"), i);
+  }
+  db.close();
+}
+
+const ROUNDS: i64 = 200;
+
+// Transactions of three rows, every third one undone; between them single writes. What went wrong.
+async function many(db: Database, who: i64): Promise<string[]> {
+  const wrong: string[] = [];
+  for (let i: i64 = 0; i < ROUNDS; i++) {
+    const undo = i % 3 == 0;
+    const got = outcome(() => {
+      db.transaction((): void => {
+        for (let k = 0; k < 3; k++) {
+          db.prepare("INSERT INTO t VALUES ('tx', ?)").runWith([who]);
+        }
+        // Another thread's rows in here would be a transaction inside this one.
+        const open: N | null = db
+          .prepare("SELECT count(*) AS n FROM t WHERE who = 'tx' AND n <> ?")
+          .getWith([who]);
+        if ((open?.n ?? -1) % 3 != 0) {
+          throw new Error("half a transaction of another thread");
+        }
+        if (undo) {
+          throw new Error("undone");
+        }
+      });
+    });
+    if (got != (undo ? "undone" : "ok")) {
+      wrong.push(got);
+    }
+    const single = outcome(() => {
+      db.prepare("INSERT INTO t VALUES ('single', ?)").runWith([who]);
+    });
+    if (single != "ok") {
+      wrong.push(single);
+    }
+  }
+  return wrong;
+}
+
+export async function test_many_transactions_at_once() {
+  const db = setup();
+  const all = [spawn(many(db, 1)), spawn(many(db, 2)), spawn(many(db, 3)), spawn(many(db, 4))];
+  for (const one of all) {
+    assertEq(await one, [] as string[]);
+  }
+  let kept: i64 = 0;
+  for (let i: i64 = 0; i < ROUNDS; i++) {
+    kept += i % 3 == 0 ? 0 : 3;
+  }
+  assertEq(count(db, "tx"), 4 * kept);
+  assertEq(count(db, "single"), 4 * ROUNDS);
+  assertEq(db.inTransaction, false);
+  db.close();
+}
+
+// Every kind of call, each of which waits for the transaction until its time is up.
+async function tries(db: Database, rows: RowIterator<N>, path: string, step: Step) {
+  const select = db.prepare("SELECT 1 AS n");
+  step.store(1, "release");
+  waitFor(step, 2);
+  const got = [
+    outcome(() => db.exec("INSERT INTO t VALUES ('other', 1)")),
+    outcome(() => {
+      db.prepare("SELECT 2");
+    }),
+    outcome(() => {
+      select.get<N>();
+    }),
+    outcome(() => {
+      db.pragma("user_version");
+    }),
+    outcome(() => {
+      const open = db.inTransaction;
+    }),
+    outcome(() => {
+      db.transaction(() => 1);
+    }),
+    outcome(() => {
+      db.begin();
+    }),
+    outcome(() => {
+      db.serialize();
+    }),
+    outcome(() => db.backup(path)),
+    outcome(() => db.function("one", () => 1)),
+    outcome(() => {
+      rows.next();
+    }),
+    outcome(() => db.close()),
+  ];
+  step.store(3, "release");
+  return got;
+}
+
+// The callback waits for a thread that uses the same connection: that one's calls fail, and the
+// transaction is none the worse for it.
+export async function test_a_transaction_that_waits_for_another_thread() {
+  const db = setup(20);
+  const path = `${tmpdir()}/velt-shared-tx-${uuidv4()}.db`;
+  const rows: RowIterator<N> = db.prepare("SELECT 1 AS n UNION ALL SELECT 2").iterate();
+  const step = newStep();
+  const other = spawn(tries(db, rows, path, step));
+  waitFor(step, 1);
+  db.transaction((): void => {
+    db.exec("INSERT INTO t VALUES ('mine', 1)");
+    step.store(2, "release");
+    waitFor(step, 3);
+    db.exec("INSERT INTO t VALUES ('mine', 2)");
+  });
+  const got = await other;
+  assertEq(got.length, 12);
+  for (const one of got) {
+    assertEq(one, BUSY);
+  }
+  assertEq(count(db, "mine"), 2);
+  assertEq(count(db, "other"), 0);
+  assertEq(existsSync(path), false);
+  db.exec("INSERT INTO t VALUES ('later', 1)");
+  assertEq(count(db, "later"), 1);
+  db.close();
+}
+
+async function dropsAnIterator(db: Database, step: Step): Promise<string> {
+  const got = outcome(() => {
+    const rows: RowIterator<N> = db.prepare("SELECT n FROM t").iterate();
+    rows.next();
+    step.store(1, "release");
+    waitFor(step, 2);
+  });
+  step.store(3, "release");
+  return got;
+}
+
+// Dropping an iterator neither waits nor fails; the transaction's thread ends its run, and with it
+// the lock that DROP TABLE would meet.
+export async function test_an_iterator_dropped_beside_a_transaction() {
+  const db = setup();
+  db.exec("INSERT INTO t VALUES ('a', 1), ('b', 2)");
+  const step = newStep();
+  const other = spawn(dropsAnIterator(db, step));
+  waitFor(step, 1);
+  db.transaction((): void => {
+    step.store(2, "release");
+    waitFor(step, 3);
+    db.exec("DROP TABLE t");
+  });
+  assertEq(await other, "ok");
+  db.close();
+}
+
+async function interrupts(db: Database, step: Step) {
+  waitFor(step, 1);
+  while (step.load("acquire") < 2) {
+    db.interrupt();
+    await sleep(1); // timing: one that comes before the statement has started does nothing
+  }
+}
+
+export async function test_interrupt_reaches_a_transaction() {
+  const db = setup();
+  const step = newStep();
+  const other = spawn(interrupts(db, step));
+  const got = outcome(() => {
+    db.transaction((): void => {
+      db.exec("INSERT INTO t VALUES ('mine', 1)");
+      step.store(1, "release");
+      db.prepare(ENDLESS).run();
+    });
+  });
+  step.store(2, "release");
+  await other;
+  assertEq(got, "SQLITE_INTERRUPT: interrupted");
+  assertEq(count(db, "mine"), 0);
+  db.close();
+}
+
+// `interrupt` itself doesn't wait for a transaction between two statements.
+async function interruptsOnce(db: Database, step: Step) {
+  waitFor(step, 1);
+  db.interrupt();
+  step.store(2, "release");
+}
+
+export async function test_interrupt_does_not_wait() {
+  const db = setup();
+  const step = newStep();
+  const other = spawn(interruptsOnce(db, step));
+  db.transaction((): void => {
+    db.exec("INSERT INTO t VALUES ('mine', 1)");
+    step.store(1, "release");
+    waitFor(step, 2);
+  });
+  await other;
+  assertEq(count(db, "mine"), 1);
+  db.close();
+}
+
+export function test_nested_transactions_and_an_iterator_on_one_thread() {
+  const db = setup(0);
+  db.exec("INSERT INTO t VALUES ('a', 1), ('a', 2), ('a', 3)");
+  const seen: i64[] = [];
+  const rows: RowIterator<N> = db.prepare("SELECT n FROM t WHERE who = 'a' ORDER BY n").iterate();
+  seen.push(rows.next().value?.n ?? -1);
+  db.transaction((): void => {
+    seen.push(rows.next().value?.n ?? -1);
+    db.exec("INSERT INTO t VALUES ('outer', 1)");
+    const inner = outcome(() => {
+      db.transaction((): void => {
+        assert(db.inTransaction, "inside");
+        db.exec("INSERT INTO t VALUES ('inner', 1)");
+        seen.push(rows.next().value?.n ?? -1);
+        throw new Error("inner");
+      });
+    });
+    assertEq(inner, "inner");
+    db.transaction(() => db.exec("INSERT INTO t VALUES ('second', 1)"));
+  });
+  assert(rows.next().done, "after the last row");
+  assertEq(seen, [1, 2, 3] as i64[]);
+  assertEq(count(db, "outer"), 1);
+  assertEq(count(db, "inner"), 0);
+  assertEq(count(db, "second"), 1);
+  db.close();
+}
+
+// An SQL function can't use its connection, in a transaction either, nor begin one.
+export function test_a_function_that_uses_its_connection_in_a_transaction() {
+  const db = setup();
+  const same = db;
+  db.function("again", () => {
+    same.transaction(() => 1);
+  });
+  const misuse = "SQLITE_MISUSE: An SQL function can't use the connection that is calling it";
+  assertEq(
+    outcome(() => {
+      db.prepare("SELECT again()").run();
+    }),
+    misuse,
+  );
+  assertEq(
+    outcome(() => {
+      db.transaction((): void => {
+        db.exec("INSERT INTO t VALUES ('mine', 1)");
+        db.prepare("SELECT again()").run();
+      });
+    }),
+    misuse,
+  );
+  assertEq(count(db, "mine"), 0);
+  assertEq(db.inTransaction, false);
+  db.close();
+}
+
+async function transactionsInARow(db: Database, step: Step) {
+  while (step.load("acquire") < 1) {
+    db.transaction((): void => {
+      stay(8); // timing: longer than a waiting thread stays awake
+    });
+  }
+}
+
+// A thread that begins one transaction after another lets the others in between.
+export async function test_transactions_in_a_row_let_others_in() {
+  const db = setup(2000);
+  const step = newStep();
+  const other = spawn(transactionsInARow(db, step));
+  const wrong: string[] = [];
+  for (let i = 0; i < 20; i++) {
+    const got = outcome(() => db.exec("INSERT INTO t VALUES ('between', 1)"));
+    if (got != "ok") {
+      wrong.push(got);
+    }
+  }
+  step.store(1, "release");
+  await other;
+  assertEq(wrong, [] as string[]);
+  assertEq(count(db, "between"), 20);
+  db.close();
+}

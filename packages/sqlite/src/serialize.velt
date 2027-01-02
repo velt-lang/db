@@ -25,7 +25,9 @@ const HEADER: usize = 100;
 
 /** The bytes of the database. */
 export function serialize(s: shared<State>): u8[] | SqliteError {
-  s.enter();
+  if (!s.enter()) {
+    return s.heldError();
+  }
   const result = serializeInside(s);
   s.leave();
   return result;
@@ -62,6 +64,8 @@ function serializeInside(s: shared<State>): u8[] | SqliteError {
 /** A connection to a new in-memory database with the content `bytes`; a failure throws. */
 export function deserialize(bytes: readonly u8[], readonly: bool, timeLimit: f64): State {
   const state = openState(":memory:", false, true, 0, timeLimit);
+  // Nothing else has the file open, but threads may share this connection too.
+  state.patience = 5000;
   const failed = fill(state, bytes, readonly);
   if (failed != null) {
     state.close();

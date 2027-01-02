@@ -5,6 +5,7 @@ import { Ptr } from "velt/ffi";
 import { Callback } from "./functions/callback";
 import { Calling } from "./functions/calling";
 import { Info } from "./info";
+import { Left } from "./left";
 import { sqlite3_finalize, sqlite3_free } from "./sqlite3";
 
 // The SQL texts a connection keeps compiled, beyond those a statement handle uses.
@@ -35,6 +36,8 @@ export class Book {
   // Those nothing calls any more. What they hold may use the connection as it goes, so they are only
   // dropped once this mutex and the gate are open (`State.dropFunctions`).
   gone: Callback[] = [];
+  // What other threads let go of while a transaction held the connection (`State.endLeft`).
+  left: Left[] = [];
   // The deadline of calls with a time limit (time_limit.velt); made for the first one.
   deadline: Ptr<void> | null = null;
 

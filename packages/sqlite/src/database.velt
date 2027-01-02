@@ -95,14 +95,16 @@ export struct Database {
     return r;
   }
 
-  /** Whether a transaction is open. */
+  /** Whether a transaction is open; another thread's `transaction` is waited for. */
   get inTransaction(): bool {
     return inTransactionOn(this.handle);
   }
 
   /**
    * Starts a transaction (a savepoint when one is already open); end it with `commit()` or
-   * `rollback()`.
+   * `rollback()`. It doesn't hold the connection, since the `Transaction` may be carried to another
+   * thread: what other threads write on this connection meanwhile becomes part of it, and is undone
+   * with it. On a `Database` that several threads share, use `transaction(fn)`.
    */
   begin(): Transaction {
     return Transaction.begin(this);
@@ -116,8 +118,26 @@ export struct Database {
    * Only a failure that makes SQLite undo everything (a write stopped by `interrupt` or a time
    * limit, a full disk) fails the outer ones too. Use `begin()` to decide about commit or rollback
    * yourself.
+   *
+   * It holds the connection for this thread until it ends: calls of other threads wait, and are not
+   * part of it. One that waits for longer than the database's `timeout` throws "SQLITE_BUSY"; so `fn`
+   * shouldn't wait for a thread that uses this connection. Only `interrupt` never waits.
    */
   transaction<T>(fn: () => T): T {
+    const s = this.handle;
+    const held = s.hold();
+    if (held != null) {
+      throw held;
+    }
+    try {
+      return this.transactionInside(fn);
+    } finally {
+      s.letGo();
+    }
+  }
+
+  // `transaction`, on a connection this thread holds.
+  private transactionInside<T>(fn: () => T): T {
     const s = this.handle;
     const tx = this.begin();
     const failures = s.errorCount;
@@ -157,7 +177,8 @@ export struct Database {
    * file is replaced. The database stays usable meanwhile: other tasks get their turn on this
    * connection after every `opts.pages` pages. While one of them has a transaction open that has
    * written, the backup waits, as it does for another connection's lock: after the database's
-   * `timeout` it throws "SQLITE_BUSY". So don't call it in a transaction that has written. After an
+   * `timeout` it throws "SQLITE_BUSY". So don't call it in a transaction that has written. It waits
+   * as long for another thread's `transaction`. After an
    * error the file is as it was before.
    */
   backup(path: string, opts: BackupOptions = {}) {

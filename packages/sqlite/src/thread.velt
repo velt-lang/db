@@ -1,0 +1,15 @@
+// sqlite (internal): `thisThread`, a number that tells the program's threads apart. A task moves to
+// another thread only at an `await`, so it stays the same during a callback of `transaction()`.
+
+const TOKENS = new Atomic<u64>(0);
+const TOKEN = new ThreadLocal<u64>(0);
+
+/** This thread's number; never 0. */
+export function thisThread(): u64 {
+  let t = TOKEN.get();
+  if (t == 0) {
+    t = TOKENS.add(1, "relaxed") + 1;
+    TOKEN.set(t);
+  }
+  return t;
+}

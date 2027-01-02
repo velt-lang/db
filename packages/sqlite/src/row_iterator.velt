@@ -6,6 +6,7 @@
 
 import { Compiled } from "./compiled";
 import { finalize, State } from "./connection";
+import { Left } from "./left";
 import { codeName, SQLITE_MISMATCH, SqliteError } from "./errors";
 import { readRow } from "./rows/read";
 
@@ -43,7 +44,9 @@ export class RowIterator<T> implements IterableIterator<T> {
     }
     const s = this.#state;
     const c = this.#compiled;
-    s.enter();
+    if (!s.enter()) {
+      throw s.heldError();
+    }
     if (!s.open) {
       const closed = s.closedError();
       this.end();
@@ -94,9 +97,12 @@ export class RowIterator<T> implements IterableIterator<T> {
   /** Ends the run before its last row; `next()` is then done. Ending it again does nothing. */
   close() {
     if (!this.#ended) {
-      this.#state.enter();
-      this.end();
-      this.#state.leave();
+      // While another thread's transaction holds the connection, that thread ends the run.
+      if (this.#state.enterOrLeave(new Left(this.#compiled.stmt, null))) {
+        this.end();
+        this.#state.leave();
+      }
+      this.#ended = true;
     }
   }
 

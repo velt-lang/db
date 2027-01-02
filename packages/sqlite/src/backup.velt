@@ -8,11 +8,12 @@
 // written, so it is only touched inside the source's gate until the copying has ended.
 
 import { Ptr, readCString } from "velt/ffi";
-import { existsSync, removeSync, statSync } from "velt/fs";
+import { existsSync } from "velt/fs";
 import { Backoff } from "velt/sync";
 import { BackupOptions } from "./backup_options";
 import { cString, errorOf, openState, pragma, State } from "./connection";
 import { SqliteError, sqliteError } from "./errors";
+import { Left, removeEmpty } from "./left";
 import {
   SQLITE_BUSY,
   SQLITE_DONE,
@@ -46,20 +47,26 @@ class Copying {
   #to: State;
   #job: Ptr<sqlite3_backup>;
   #ended: bool = false;
+  // The file if this copy makes it, or "".
+  #made: string;
 
-  constructor(from: shared<State>, to: State, job: Ptr<sqlite3_backup>) {
+  constructor(from: shared<State>, to: State, job: Ptr<sqlite3_backup>, made: string) {
     this.#from = from;
     this.#to = to;
     this.#job = job;
+    this.#made = made;
   }
 
-  // Copies `pages` more pages; null if the source was closed meanwhile.
-  step(pages: i32): Step | null {
+  // Copies `pages` more pages; what is wrong if the source was closed meanwhile, or is held.
+  step(pages: i32): Step | SqliteError {
     const s = this.#from;
-    s.enter();
+    if (!s.enter()) {
+      return s.heldError();
+    }
     if (!s.open) {
+      const closed = s.closedError();
       s.leave();
-      return null;
+      return closed;
     }
     // SAFETY: inside the source's gate, and the job is not finished.
     const rc = unsafe { sqlite3_backup_step(this.#job, pages) };
@@ -72,13 +79,17 @@ class Copying {
   }
 
   // Ends the copy: one that is not complete is taken back. Also right when the source was closed:
-  // SQLite keeps it until this.
+  // SQLite keeps it until this. While another thread's transaction holds the source, that thread
+  // does it: the copy is in the file by then, or given up.
   end(): SqliteError | null {
     if (this.#ended) {
       return null;
     }
     this.#ended = true;
-    this.#from.enter();
+    const left = new Left(null, { job: this.#job, to: this.#to.db, made: this.#made });
+    if (!this.#from.enterOrLeave(left)) {
+      return null;
+    }
     // SAFETY: inside the source's gate, and nothing uses the job after this.
     unsafe {
       sqlite3_backup_finish(this.#job);
@@ -99,7 +110,7 @@ function failed(rc: i32, path: string): SqliteError {
   return sqliteError(rc, `backup to ${path}: ${why}`);
 }
 
-function start(s: shared<State>, path: string): Copying | SqliteError {
+function start(s: shared<State>, path: string, made: string): Copying | SqliteError {
   const main = cString("main");
   if (main instanceof SqliteError) {
     return main;
@@ -114,7 +125,10 @@ function start(s: shared<State>, path: string): Copying | SqliteError {
     }
     throw e;
   }
-  s.enter();
+  if (!s.enter()) {
+    to.close();
+    return s.heldError();
+  }
   if (!s.open) {
     const closed = s.closedError();
     s.leave();
@@ -129,17 +143,18 @@ function start(s: shared<State>, path: string): Copying | SqliteError {
     to.close();
     return e;
   }
-  return new Copying(s, to, job);
+  return new Copying(s, to, job, made);
 }
 
 // Copies until all is copied; `timeout` is how long to wait for a lock, in milliseconds.
 function copy(
   s: shared<State>,
   path: string,
+  made: string,
   opts: BackupOptions,
   timeout: f64,
 ): SqliteError | null {
-  const job = start(s, path);
+  const job = start(s, path, made);
   if (job instanceof SqliteError) {
     return job;
   }
@@ -149,8 +164,8 @@ function copy(
   let since = performance.now();
   while (true) {
     const step = job.step(pages);
-    if (step == null) {
-      error = s.closedError();
+    if (step instanceof SqliteError) {
+      error = step;
       break;
     }
     const kind = step.rc & 255;
@@ -195,20 +210,17 @@ export function backup(s: shared<State>, path: string, opts: BackupOptions): Sql
   if (timeout instanceof SqliteError) {
     return timeout;
   }
-  const isNew = !existsSync(path);
-  const error = copy(s, path, opts, parseFloat(timeout));
+  const made = existsSync(path) ? "" : path;
+  const error = copy(s, path, made, opts, parseFloat(timeout));
   if (error == null) {
     return null;
   }
-  if (isNew) {
-    // SQLite made the file and took back what it wrote. A file that is not empty is not from here.
-    try {
-      if (statSync(path).size == 0) {
-        removeSync(path);
-      }
-    } catch (e) {
-      // Not made after all, or not to be removed: the backup's own error says more.
-    }
+  removeEmpty(made);
+  // It counts against a transaction this thread is in, but not against another thread's.
+  if (!s.enterOrLeave(null)) {
+    return error;
   }
-  return s.note(error);
+  const counted = s.note(error);
+  s.leave();
+  return counted;
 }

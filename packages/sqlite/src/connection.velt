@@ -7,6 +7,13 @@
 // waits only that long, and never for a task. What a statement's run needs belongs to its
 // `Statement` (compiled.velt), so that nothing is moved or copied between threads for a query.
 //
+// `Database.transaction` holds the connection (`hold`, `letGo`): the gate stays shut from before its
+// BEGIN until after its COMMIT or ROLLBACK, and only the thread that holds it still gets in. So a
+// call outside of a transaction costs what it did, and one of another thread can't become part of
+// the transaction. That one waits, but not for ever: the callback may itself be waiting for that
+// thread. After the database's `timeout` it fails, which `enter` says and is not counted, as it is no
+// failure of the transaction.
+//
 // The connection counts failed operations and keeps the last one: `Database.transaction` compares
 // the count before and after its callback, so a failure the callback caught still rolls the
 // transaction back. A nested transaction that rolled back resets the count, so its failure only
@@ -17,6 +24,8 @@ import { Backoff } from "velt/sync";
 import { codeName, SQLITE_MISMATCH, SQLITE_MISUSE, SqliteError } from "./errors";
 import { Book } from "./book";
 import { Info } from "./info";
+import { Left } from "./left";
+import { thisThread } from "./thread";
 import { Callback } from "./functions/callback";
 import { Calling } from "./functions/calling";
 import { INSTRUCTIONS, newDeadline, progress, startDeadline, wasStopped } from "./time_limit";
@@ -52,6 +61,7 @@ import {
   sqlite3_limit,
   sqlite3_next_stmt,
   sqlite3_reset,
+  sqlite3_sleep,
   sqlite3_get_autocommit,
   sqlite3_interrupt,
   sqlite3_open_v2,
@@ -71,6 +81,16 @@ const UNDO_TRIES: number = 10;
 // The parts of `State.held`.
 const OWED: i64 = 1;
 const AGAIN: i64 = 2;
+const HOLD: i64 = 4294967296;
+
+// How long a thread that waits for another one's transaction keeps asking for the gate before it
+// sleeps in between, and how long it then sleeps, in milliseconds.
+const AWAKE: f64 = 5;
+const NAP: i32 = 1;
+
+// How long a transaction that has ended lets a waiting thread go first, in milliseconds: longer than
+// a nap, which takes up to 16 on Windows.
+const WAY: f64 = 20;
 
 // The longest busy timeout SQLite can take, in milliseconds.
 const LONGEST_WAIT: i64 = 2147483647;
@@ -89,8 +109,19 @@ export class State {
   private lost: Atomic<bool> = new Atomic<bool>(false);
   // What keeps calls from running, 0 for nothing: `OWED` while a transaction that is over for the
   // program has yet to be rolled back (see `rollBack`), and `AGAIN` for each time the thread inside
-  // the gate has entered once more, out of an SQL function.
+  // the gate has entered once more, out of an SQL function. And `HOLD` for each callback of `transaction()`
+  // that holds the connection, one inside the other; that keeps only other threads' calls away.
   private held: Atomic<i64> = new Atomic<i64>(0);
+  // The thread that holds the connection (`thisThread`), or 0, and whether it is making a call now.
+  private holder: Atomic<u64> = new Atomic<u64>(0);
+  private inside: Atomic<bool> = new Atomic<bool>(false);
+  // How many threads wait for a transaction to end, and how many have got in after such a wait.
+  private waiting: Atomic<i64> = new Atomic<i64>(0);
+  private admitted: Atomic<u64> = new Atomic<u64>(0);
+  // How many things the book has for `endLeft`.
+  private left: Atomic<i64> = new Atomic<i64>(0);
+  /** Milliseconds a call waits for another thread's transaction. */
+  patience: f64 = 5000;
   /** Milliseconds a call may take if its statement doesn't say; 0 for no limit. */
   timeLimit: f64;
   // Its own shared value: one this object holds directly could not be read in place.
@@ -105,31 +136,194 @@ export class State {
   /**
    * Shuts the gate behind this thread, waiting for whoever is inside. Out of an SQL function that is
    * this thread itself: it gets in again, for the bookkeeping, but `notReady` lets nothing run.
+   *
+   * False if another thread's transaction held the connection for too long: then this thread is not
+   * inside, and the call fails with `heldError`.
    */
-  enter() {
-    if (this.gate.exchange(true, "acquire")) {
-      this.enterLater();
-    }
+  enter(): bool {
+    return !this.gate.exchange(true, "acquire") || this.enterLater();
   }
 
-  private enterLater() {
+  private enterLater(): bool {
+    if (this.enterOwn()) {
+      return true;
+    }
+    const wait = Backoff.create();
+    // When this thread first saw a transaction in its way.
+    let since: f64 = -1;
+    while (this.gate.exchange(true, "acquire")) {
+      if (!this.isHeld) {
+        wait.snooze();
+        continue;
+      }
+      const now = performance.now();
+      if (since < 0) {
+        since = now;
+        this.waiting.add(1, "acqrel");
+      } else if (now - since >= this.patience) {
+        this.waiting.sub(1, "acqrel");
+        return false;
+      }
+      if (now - since < AWAKE) {
+        wait.snooze();
+      } else {
+        // SAFETY: it only sleeps.
+        unsafe {
+          sqlite3_sleep(NAP);
+        }
+      }
+    }
+    if (since >= 0) {
+      this.waiting.sub(1, "acqrel");
+      this.admitted.add(1, "acqrel");
+    }
+    return true;
+  }
+
+  // Gets in through the shut gate if it is this thread that shut it: it holds the connection, or is
+  // running an SQL function.
+  private enterOwn(): bool {
+    if (this.holder.load("acquire") == thisThread()) {
+      if (this.inside.load("acquire")) {
+        // Its call has not returned, so this is out of an SQL function.
+        this.held.add(AGAIN, "acqrel");
+        return true;
+      }
+      this.inside.store(true, "release");
+      if (this.left.load("acquire") != 0) {
+        this.endLeft();
+      }
+      return true;
+    }
     if (this.calling.here()) {
       this.held.add(AGAIN, "acqrel");
-      return;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * `enter` for what must not fail and need not wait for a transaction: while another thread's holds
+   * the connection, `left` is kept for that thread to end, if it is given, and the answer is false.
+   */
+  enterOrLeave(left: Left | null): bool {
+    if (!this.gate.exchange(true, "acquire") || this.enterOwn()) {
+      return true;
     }
     const wait = Backoff.create();
     while (this.gate.exchange(true, "acquire")) {
+      if (this.isHeld && this.leaveBehind(left)) {
+        return false;
+      }
       wait.snooze();
     }
+    return true;
+  }
+
+  // Keeps `left` for the transaction's thread; false if the transaction has just ended. `letGo` ends
+  // it with the book locked too, so that nothing is left to nobody.
+  private leaveBehind(left: Left | null): bool {
+    return this.book.with((b) => {
+      if (!this.isHeld) {
+        return false;
+      }
+      if (left != null) {
+        b.left.push(left);
+        this.left.add(1, "acqrel");
+      }
+      return true;
+    });
+  }
+
+  // Ends what other threads left behind; inside the gate.
+  private endLeft() {
+    const all = this.book.with((b) => {
+      const all = b.left;
+      b.left = [];
+      this.left.store(0, "release");
+      return all;
+    });
+    for (const one of all) {
+      one.end();
+    }
+    this.afterIterator();
   }
 
   /** Opens the gate again. */
   leave() {
-    if (this.held.load("acquire") >= AGAIN) {
+    const held = this.held.load("acquire");
+    if (held < AGAIN) {
+      this.gate.store(false, "release");
+    } else if (held % HOLD >= AGAIN) {
       this.held.sub(AGAIN, "acqrel");
+    } else {
+      // The gate stays shut: this thread holds the connection.
+      this.inside.store(false, "release");
+    }
+  }
+
+  // Whether a transaction holds the connection.
+  private get isHeld(): bool {
+    return this.held.load("acquire") >= HOLD;
+  }
+
+  /**
+   * Holds the connection for this thread until it calls `letGo` as often as this; what is wrong if
+   * it can't.
+   */
+  hold(): SqliteError | null {
+    if (!this.enter()) {
+      return this.heldError();
+    }
+    const refused = this.refused();
+    if (refused != null) {
+      this.leave();
+      return refused;
+    }
+    this.holder.store(thisThread(), "release");
+    this.held.add(HOLD, "acqrel");
+    this.inside.store(false, "release");
+    return null;
+  }
+
+  /** Ends a `hold`, on the same thread; the outermost one opens the gate. */
+  letGo() {
+    if (this.held.load("acquire") >= 2 * HOLD) {
+      this.held.sub(HOLD, "acqrel");
       return;
     }
+    this.book.with((b) => {
+      this.held.sub(HOLD, "acqrel");
+    });
+    this.holder.store(0, "release");
+    // The gate is still shut, and now it is as in any call.
+    if (this.left.load("acquire") != 0) {
+      this.endLeft();
+    }
     this.gate.store(false, "release");
+    if (this.waiting.load("acquire") != 0) {
+      this.giveWay();
+    }
+  }
+
+  // Lets a thread that waited for the transaction go first: a program that begins the next one at
+  // once would keep it out until its time is up.
+  private giveWay() {
+    const before = this.admitted.load("acquire");
+    const until = performance.now() + WAY;
+    const wait = Backoff.create();
+    while (
+      this.waiting.load("acquire") != 0 &&
+      this.admitted.load("acquire") == before &&
+      performance.now() < until
+    ) {
+      wait.snooze();
+    }
+  }
+
+  /** The error of a call that waited too long for another thread's transaction; not counted. */
+  heldError(): SqliteError {
+    return new SqliteError("SQLITE_BUSY", "another thread's transaction holds the connection");
   }
 
   /**
@@ -266,7 +460,7 @@ export class State {
    * Rolls back the whole transaction, which is over for the program. An interrupt can stop that
    * too: it stays in effect while an iterator is open, one from before the transaction for example.
    * Then the rollback is owed, and nothing else runs before it is done (`settle`): what is written
-   * in between would be undone with it.
+   * in between would be undone with it. The caller holds the connection.
    */
   rollBack() {
     this.enter();
@@ -287,12 +481,12 @@ export class State {
 
   /** Whether something keeps calls from running, which `notReady` says or clears away. */
   get blocked(): bool {
-    return this.held.load("acquire") != 0;
+    return this.held.load("acquire") % HOLD != 0;
   }
 
   // Whether the thread is inside the gate twice, out of an SQL function.
   private get again(): bool {
-    return this.held.load("acquire") >= AGAIN;
+    return this.held.load("acquire") % HOLD >= AGAIN;
   }
 
   /** The error of a call out of an SQL function that the same connection is running, or null. */
@@ -344,6 +538,7 @@ export class State {
   /**
    * Undoes a nested transaction, whose savepoint is `name`; false if that was stopped. Then the
    * whole transaction can only be rolled back: it counts as lost, and the callbacks around it fail.
+   * The caller holds the connection.
    */
   rollBackTo(name: string): bool {
     this.enter();
@@ -587,12 +782,16 @@ export function openState(
     sqlite3_busy_timeout(db, ms as i32);
     sqlite3_limit(db, SQLITE_LIMIT_LENGTH, MAX_CELL);
   }
-  return new State(db, shared(new Mutex<Book>(new Book())), timeLimit);
+  const state = new State(db, shared(new Mutex<Book>(new Book())), timeLimit);
+  state.patience = timeoutMs as f64;
+  return state;
 }
 
 /** Runs `;`-separated statements without parameters. */
 export function exec(s: shared<State>, sql: string): SqliteError | null {
-  s.enter();
+  if (!s.enter()) {
+    return s.heldError();
+  }
   let error = s.notReady();
   if (error == null) {
     const text = cString(sql);
@@ -700,7 +899,9 @@ export function finalize(stmt: Ptr<sqlite3_stmt>) {
 
 /** The statement of `sql`, compiled now or kept from before, for a new handle. */
 export function prepare(s: shared<State>, sql: string): shared<Info> | SqliteError {
-  s.enter();
+  if (!s.enter()) {
+    return s.heldError();
+  }
   let result: shared<Info> | SqliteError;
   const refused = s.blocked ? s.refused() : null;
   if (!s.open) {
@@ -728,7 +929,9 @@ export function prepare(s: shared<State>, sql: string): shared<Info> | SqliteErr
 
 /** `PRAGMA <source>`: the first column of the first row as text ("" for none, NULL or a blob). */
 export function pragma(s: shared<State>, source: string): string | SqliteError {
-  s.enter();
+  if (!s.enter()) {
+    return s.heldError();
+  }
   let result: string | SqliteError = "";
   const notReady = s.notReady();
   if (notReady != null) {
@@ -780,9 +983,14 @@ export function pragma(s: shared<State>, source: string): string | SqliteError {
   return result;
 }
 
-/** Whether a transaction is open; one that only has yet to be rolled back is not. */
+/**
+ * Whether a transaction is open; one that only has yet to be rolled back is not. Throws when another
+ * thread's holds the connection for too long.
+ */
 export function inTransaction(s: shared<State>): bool {
-  s.enter();
+  if (!s.enter()) {
+    throw s.heldError();
+  }
   // SAFETY: inside the gate, on an open connection.
   const open = s.open && s.settle() && unsafe { sqlite3_get_autocommit(s.db) } == 0;
   s.leave();
@@ -791,7 +999,9 @@ export function inTransaction(s: shared<State>): bool {
 
 /** Closes the connection; closing again does nothing. */
 export function close(s: shared<State>): SqliteError | null {
-  s.enter();
+  if (!s.enter()) {
+    return s.heldError();
+  }
   const e = s.close();
   s.leave();
   s.dropFunctions();
