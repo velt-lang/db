@@ -19,6 +19,7 @@
 // transaction back. A nested transaction that rolled back resets the count, so its failure only
 // undoes its own savepoint.
 
+import { cold } from "velt/compiler";
 import { CString, Out, Ptr, readCString, readUtf8 } from "velt/ffi";
 import { Backoff } from "velt/sync";
 import { codeName, SQLITE_MISMATCH, SQLITE_MISUSE, SqliteError } from "./errors";
@@ -144,10 +145,13 @@ export class State {
     return !this.gate.exchange(true, "acquire") || this.enterLater();
   }
 
+  // Short, as every call of a transaction comes here.
   private enterLater(): bool {
-    if (this.enterOwn()) {
-      return true;
-    }
+    return this.enterOwn() || this.enterAgain() || this.enterAfterWait();
+  }
+
+  @cold
+  private enterAfterWait(): bool {
     const wait = Backoff.create();
     // When this thread first saw a transaction in its way.
     let since: f64 = -1;
@@ -180,21 +184,26 @@ export class State {
     return true;
   }
 
-  // Gets in through the shut gate if it is this thread that shut it: it holds the connection, or is
-  // running an SQL function.
+  // Gets in through the shut gate if this thread holds the connection.
   private enterOwn(): bool {
-    if (this.holder.load("acquire") == thisThread()) {
-      if (this.inside.load("acquire")) {
-        // Its call has not returned, so this is out of an SQL function.
-        this.held.add(AGAIN, "acqrel");
-        return true;
-      }
-      this.inside.store(true, "release");
-      if (this.left.load("acquire") != 0) {
-        this.endLeft();
-      }
+    if (this.holder.load("acquire") != thisThread()) {
+      return false;
+    }
+    if (this.inside.load("acquire")) {
+      // Its call has not returned, so this is out of an SQL function.
+      this.held.add(AGAIN, "acqrel");
       return true;
     }
+    this.inside.store(true, "release");
+    if (this.left.load("acquire") != 0) {
+      this.endLeft();
+    }
+    return true;
+  }
+
+  // The same if this thread is running an SQL function outside of a transaction.
+  @cold
+  private enterAgain(): bool {
     if (this.calling.here()) {
       this.held.add(AGAIN, "acqrel");
       return true;
@@ -207,7 +216,7 @@ export class State {
    * the connection, `left` is kept for that thread to end, if it is given, and the answer is false.
    */
   enterOrLeave(left: Left | null): bool {
-    if (!this.gate.exchange(true, "acquire") || this.enterOwn()) {
+    if (!this.gate.exchange(true, "acquire") || this.enterOwn() || this.enterAgain()) {
       return true;
     }
     const wait = Backoff.create();
@@ -236,6 +245,7 @@ export class State {
   }
 
   // Ends what other threads left behind; inside the gate.
+  @cold
   private endLeft() {
     const all = this.book.with((b) => {
       const all = b.left;
@@ -251,10 +261,15 @@ export class State {
 
   /** Opens the gate again. */
   leave() {
-    const held = this.held.load("acquire");
-    if (held < AGAIN) {
+    if (this.held.load("acquire") < AGAIN) {
       this.gate.store(false, "release");
-    } else if (held % HOLD >= AGAIN) {
+    } else {
+      this.leaveLater();
+    }
+  }
+
+  private leaveLater() {
+    if (this.again) {
       this.held.sub(AGAIN, "acqrel");
     } else {
       // The gate stays shut: this thread holds the connection.
@@ -269,7 +284,7 @@ export class State {
 
   /**
    * Holds the connection for this thread until it calls `letGo` as often as this; what is wrong if
-   * it can't.
+   * it can't. It is inside the gate then, as after `enter`.
    */
   hold(): SqliteError | null {
     if (!this.enter()) {
@@ -282,11 +297,16 @@ export class State {
     }
     this.holder.store(thisThread(), "release");
     this.held.add(HOLD, "acqrel");
-    this.inside.store(false, "release");
+    this.inside.store(true, "release");
     return null;
   }
 
-  /** Ends a `hold`, on the same thread; the outermost one opens the gate. */
+  /** Whether a transaction is open; inside the gate. */
+  nested(): bool {
+    return this.open && this.settle() && !this.autocommit();
+  }
+
+  /** Ends a `hold`, on the same thread and outside the gate; the outermost one opens the gate. */
   letGo() {
     if (this.held.load("acquire") >= 2 * HOLD) {
       this.held.sub(HOLD, "acqrel");
@@ -308,6 +328,7 @@ export class State {
 
   // Lets a thread that waited for the transaction go first: a program that begins the next one at
   // once would keep it out until its time is up.
+  @cold
   private giveWay() {
     const before = this.admitted.load("acquire");
     const until = performance.now() + WAY;
@@ -792,6 +813,13 @@ export function exec(s: shared<State>, sql: string): SqliteError | null {
   if (!s.enter()) {
     return s.heldError();
   }
+  const error = execInside(s, sql);
+  s.leave();
+  return error;
+}
+
+/** `exec`, inside the gate. */
+export function execInside(s: shared<State>, sql: string): SqliteError | null {
   let error = s.notReady();
   if (error == null) {
     const text = cString(sql);
@@ -813,7 +841,6 @@ export function exec(s: shared<State>, sql: string): SqliteError | null {
       }
     }
   }
-  s.leave();
   return error;
 }
 
@@ -991,8 +1018,7 @@ export function inTransaction(s: shared<State>): bool {
   if (!s.enter()) {
     throw s.heldError();
   }
-  // SAFETY: inside the gate, on an open connection.
-  const open = s.open && s.settle() && unsafe { sqlite3_get_autocommit(s.db) } == 0;
+  const open = s.nested();
   s.leave();
   return open;
 }
