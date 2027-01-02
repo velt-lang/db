@@ -8,8 +8,8 @@
 # Needs VELT, a velt with the package commands.
 set -euo pipefail
 case "${1:-}" in
-    postgres) url=postgres://nobody@127.0.0.1:1/none ;;
-    redis) url=redis://127.0.0.1:1 ;;
+    postgres) url=postgres://nobody@127.0.0.1:1/none error=PgError ;;
+    redis) url=redis://127.0.0.1:1 error=RedisError ;;
     *) echo "usage: $0 postgres|redis" >&2; exit 2 ;;
 esac
 cd "$(dirname "$0")/../packages/$1"
@@ -28,12 +28,12 @@ cd "$work/app"
 printf 'export const pkg: Package = { name: "try", version: "0.1.0", dependencies: { "%s": "=%s" } };\n' \
     "$name" "$version" > package.velt
 cat > src/main.velt <<PROGRAM
-import { connect } from "$name";
+import { connect, $error } from "$name";
 try {
   await connect("$url");
   console.log("connected?");
 } catch (e) {
-  console.log(\`answer \${e.code}\`);
+  console.log(e instanceof $error ? \`answer \${e.code}\` : e.message);
 }
 PROGRAM
 "$velt" run | tee "$work/run.txt"
