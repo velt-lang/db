@@ -1,0 +1,69 @@
+// sqlite (internal): `Left`, what a thread let go of while another thread's transaction held the
+// connection: the statement of an iterator, or a backup. Only the thread that holds the connection
+// may end it, and letting go neither waits for that nor fails, so it is left to that thread
+// (`State.endLeft`).
+
+import { Ptr } from "velt/ffi";
+import { existsSync, removeSync, statSync } from "velt/fs";
+import {
+  sqlite3,
+  sqlite3_backup,
+  sqlite3_backup_finish,
+  sqlite3_close_v2,
+  sqlite3_finalize,
+  sqlite3_stmt,
+} from "./sqlite3";
+
+/** A backup that has not been finished: its job, its own connection, and the file. */
+export struct LeftCopy {
+  job: Ptr<sqlite3_backup>;
+  to: Ptr<sqlite3>;
+  /** The file if the backup made it and may have to remove it, or "". */
+  made: string;
+}
+
+/** One thing left; `end` it inside the gate. */
+export class Left {
+  private stmt: Ptr<sqlite3_stmt> | null;
+  private copy: LeftCopy | null;
+
+  constructor(stmt: Ptr<sqlite3_stmt> | null, copy: LeftCopy | null) {
+    this.stmt = stmt;
+    this.copy = copy;
+  }
+
+  end() {
+    const stmt = this.stmt;
+    const copy = this.copy;
+    // SAFETY: inside the gate, and whoever left these uses them no more.
+    unsafe {
+      if (stmt !== null) {
+        sqlite3_finalize(stmt);
+      }
+      if (copy != null) {
+        sqlite3_backup_finish(copy.job);
+        sqlite3_close_v2(copy.to);
+      }
+    }
+    if (copy != null) {
+      removeEmpty(copy.made);
+    }
+  }
+}
+
+/**
+ * Removes the file `path` of a backup that failed: SQLite made it and took back what it wrote. A
+ * file that is not empty is not from there. "" is none.
+ */
+export function removeEmpty(path: string) {
+  if (path == "") {
+    return;
+  }
+  try {
+    if (existsSync(path) && statSync(path).size == 0) {
+      removeSync(path);
+    }
+  } catch (e) {
+    // Not made after all, or not to be removed: the backup's own error says more.
+  }
+}

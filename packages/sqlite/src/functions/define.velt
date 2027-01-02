@@ -227,7 +227,9 @@ function define(
   callback: Callback,
   aggregate: bool,
 ): SqliteError | null {
-  s.enter();
+  if (!s.enter()) {
+    return s.heldError();
+  }
   const e = defineInside(s, name, arity, opts, callback, aggregate);
   s.leave();
   s.dropFunctions();
