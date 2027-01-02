@@ -44,7 +44,8 @@ pool and back would cost. Run a long query inside `spawn(...)`.
 
 - `open(path, opts = {}): Database`. `path` can be a file, `":memory:"` or a `file:` URI.
   Options: `readonly`, `fileMustExist` (throws `SQLITE_CANTOPEN` instead of creating the file),
-  `timeout` (busy timeout in ms, default 5000), `statementTimeout` (below) and `wal`
+  `timeout` (how long to wait for another connection's lock, or another thread's transaction, in ms;
+  default 5000), `statementTimeout` (below) and `wal`
   (`journal_mode = WAL`).
 - `Database` is a handle, so you can pass it around and capture it in handlers and tasks.
   Methods: `exec(sql)` (a script, no parameters), `prepare(sql, opts = {}): Statement`,
@@ -97,6 +98,15 @@ pool and back would cost. Run a long query inside `spawn(...)`.
   returns a `Transaction` with `commit()` and `rollback()` for explicit control. An interrupt stays
   in effect while an iterator is open, and stops `rollback()` too (`SQLITE_INTERRUPT`): repeat it
   once the iterator has ended. (`transaction()` sees to that by itself.)
+- **Transactions and threads**: `transaction(fn)` holds the connection for its thread, so other
+  threads' calls on the same `Database` wait until it has committed or rolled back. One that waits
+  for longer than the database's `timeout` throws `SQLITE_BUSY` ("another thread's transaction holds
+  the connection"), `inTransaction` and `close()` too; the transaction goes on. So keep `fn` short,
+  and don't let it wait for a thread that uses the same connection. `interrupt()` never waits, nor
+  does an iterator that is closed or dropped. `begin()` doesn't hold the connection, as its
+  `Transaction` may be carried to another thread: what other threads write before its `commit()` or
+  `rollback()` is part of it, and is undone with it. On a `Database` that several threads share, use
+  `transaction(fn)`.
 - `backup(path, opts = {})` copies the whole database, in memory or in a file, to the file `path`,
   replacing what it holds. Tasks go on using the database meanwhile: they get their turn after every
   `pages` pages (default 1000; 0 copies all at once), and what they write is in the copy too.
@@ -287,9 +297,10 @@ Notes: SQLite has no boolean type. A column declared `BOOLEAN` decodes into a `b
 0/1 from an expression needs an integer field. `JSON.stringify` writes a whole-number `f64`
 such as `3.0` as `3`, so it is bound as INTEGER. A `REAL` column converts it back, but a column
 with no declared type keeps it as an integer. A connection is one SQLite connection with a lock
-around each call: tasks can share a `Database`, but their statements run one at a time and
-inside any transaction that is open. For parallel readers, open one connection per task with
-`wal: true`. After `close()` through one copy of a `Database`, every copy throws
+around each call: tasks can share a `Database`, but their statements run one at a time, and a
+`transaction(fn)` keeps the connection to its own thread until it ends. What other threads call
+meanwhile waits for that and is never part of the transaction. For parallel readers, open one
+connection per task with `wal: true`. After `close()` through one copy of a `Database`, every copy throws
 `SQLITE_MISUSE` (closing again does nothing). WebAssembly isn't supported (a native library
 can't be used there).
 
@@ -301,7 +312,8 @@ can't be used there).
   `column.velt`, `errors.velt`: one type each; `src/backup.velt`: the copying; `src/serialize.velt`:
   a database as bytes; `src/time_limit.velt`: how long a call may take; `src/sqlite3.velt`: SQLite's
   C functions, the only `declare c`s, with `src/connection.velt` (the handle and its gate),
-  `src/book.velt` (its statement cache), `src/info.velt` (what the cache remembers of a statement),
+  `src/left.velt` (what other threads let go of during a transaction), `src/thread.velt` (which thread
+  this is), `src/book.velt` (its statement cache), `src/info.velt` (what the cache remembers of a statement),
   `src/compiled.velt` (a stepped statement and its current row) and `src/binder.velt` (its
   parameters).
 - `src/functions/`: SQL functions written in Velt: `define.velt` makes them, `calling.velt` knows
@@ -313,4 +325,4 @@ can't be used there).
 - `tests/`: `velt test` in this directory runs them (`scripts/check.sh` runs every package's).
 
 The package uses only public std APIs: velt/ffi, velt/encoding (`utf8ByteAt`, `utf8Length`),
-velt/fs and, at compile time, velt/generate.
+velt/sync (`Backoff`), velt/compiler (`cold`), velt/fs and, at compile time, velt/generate.
