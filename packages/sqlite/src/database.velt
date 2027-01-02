@@ -9,6 +9,7 @@ import { BackupOptions } from "./backup_options";
 import {
   close as closeState,
   exec as execOn,
+  execInside,
   inTransaction as inTransactionOn,
   openState,
   pragma as pragmaOn,
@@ -130,16 +131,21 @@ export struct Database {
       throw held;
     }
     try {
-      return this.transactionInside(fn);
+      const nested = s.nested();
+      const failed = execInside(s, nested ? `SAVEPOINT ${SAVEPOINT}` : "BEGIN");
+      s.leave();
+      if (failed != null) {
+        throw failed;
+      }
+      return this.runInside(nested, fn);
     } finally {
       s.letGo();
     }
   }
 
-  // `transaction`, on a connection this thread holds.
-  private transactionInside<T>(fn: () => T): T {
+  // Runs `fn` in the transaction just begun, or the savepoint if it is `nested`, and ends it.
+  private runInside<T>(nested: bool, fn: () => T): T {
     const s = this.handle;
-    const tx = this.begin();
     const failures = s.errorCount;
     let inside = true;
     let outermost = false;
@@ -151,7 +157,7 @@ export struct Database {
       }
       inside = false;
       outermost = s.leaveTransaction();
-      tx.commit();
+      this.exec(nested ? `RELEASE ${SAVEPOINT}` : "COMMIT");
       return result;
     } catch (e) {
       if (inside) {
@@ -160,7 +166,7 @@ export struct Database {
       // A nested one undoes its own work. If it can't, or SQLite undid everything already, all of
       // it goes: the callbacks around this one fail as well, so the count of failures stays as it
       // is for them, and the outermost one rolls back.
-      const onlyThis = !s.transactionLost && tx.nested && s.rollBackTo(SAVEPOINT);
+      const onlyThis = !s.transactionLost && nested && s.rollBackTo(SAVEPOINT);
       if (!onlyThis) {
         if (!outermost) {
           throw e;
@@ -178,8 +184,7 @@ export struct Database {
    * connection after every `opts.pages` pages. While one of them has a transaction open that has
    * written, the backup waits, as it does for another connection's lock: after the database's
    * `timeout` it throws "SQLITE_BUSY". So don't call it in a transaction that has written. It waits
-   * as long for another thread's `transaction`. After an
-   * error the file is as it was before.
+   * as long for another thread's `transaction`. After an error the file is as it was before.
    */
   backup(path: string, opts: BackupOptions = {}) {
     const e = backupOf(this.handle, path, opts);
