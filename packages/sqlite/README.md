@@ -300,8 +300,8 @@ with no declared type keeps it as an integer. A connection is one SQLite connect
 around each call: tasks can share a `Database`, but their statements run one at a time, and a
 `transaction(fn)` keeps the connection to its own thread until it ends. What other threads call
 meanwhile waits for that and is never part of the transaction. For parallel readers, open one
-connection per task with `wal: true`. After `close()` through one copy of a `Database`, every copy throws
-`SQLITE_MISUSE` (closing again does nothing). WebAssembly isn't supported (a native library
+connection per task with `wal: true`. After `close()` through one copy of a `Database`, every copy
+throws `SQLITE_MISUSE` (closing again does nothing). WebAssembly isn't supported (a native library
 can't be used there).
 
 ## Layout
@@ -313,7 +313,8 @@ can't be used there).
   a database as bytes; `src/time_limit.velt`: how long a call may take; `src/sqlite3.velt`: SQLite's
   C functions, the only `declare c`s, with `src/connection.velt` (the handle and its gate),
   `src/left.velt` (what other threads let go of during a transaction), `src/thread.velt` (which thread
-  this is), `src/book.velt` (its statement cache), `src/info.velt` (what the cache remembers of a statement),
+  this is), `src/book.velt` (its statement cache), `src/info.velt` (what the cache remembers of a
+  statement),
   `src/compiled.velt` (a stepped statement and its current row) and `src/binder.velt` (its
   parameters).
 - `src/functions/`: SQL functions written in Velt: `define.velt` makes them, `calling.velt` knows

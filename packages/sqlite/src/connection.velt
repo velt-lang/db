@@ -110,8 +110,9 @@ export class State {
   private lost: Atomic<bool> = new Atomic<bool>(false);
   // What keeps calls from running, 0 for nothing: `OWED` while a transaction that is over for the
   // program has yet to be rolled back (see `rollBack`), and `AGAIN` for each time the thread inside
-  // the gate has entered once more, out of an SQL function. And `HOLD` for each callback of `transaction()`
-  // that holds the connection, one inside the other; that keeps only other threads' calls away.
+  // the gate has entered once more, out of an SQL function. And `HOLD` for each callback of
+  // `transaction()` that holds the connection, one inside the other; that keeps only other threads'
+  // calls away.
   private held: Atomic<i64> = new Atomic<i64>(0);
   // The thread that holds the connection (`thisThread`), or 0, and whether it is making a call now.
   private holder: Atomic<u64> = new Atomic<u64>(0);
@@ -229,8 +230,8 @@ export class State {
     return true;
   }
 
-  // Keeps `left` for the transaction's thread; false if the transaction has just ended. `letGo` ends
-  // it with the book locked too, so that nothing is left to nobody.
+  // Keeps `left` for the transaction's thread; false if the transaction has just ended. That
+  // gives up its `HOLD` with the book locked too, so nothing is left here after its last look.
   private leaveBehind(left: Left | null): bool {
     return this.book.with((b) => {
       if (!this.isHeld) {
