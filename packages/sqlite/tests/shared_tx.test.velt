@@ -238,6 +238,64 @@ export async function test_an_iterator_dropped_beside_a_transaction() {
   db.close();
 }
 
+// Begins to copy page by page, and once a transaction is open goes on, or gives up with an error.
+async function copies(db: Database, path: string, step: Step, giveUp: bool): Promise<string> {
+  const got = outcome(
+    () => db.backup(path, {
+      pages: 1,
+      progress: (copied, total) => {
+        if (step.load("acquire") == 0) {
+          step.store(1, "release");
+          waitFor(step, 2);
+          if (giveUp) {
+            throw new Error("given up");
+          }
+        }
+      },
+    }),
+  );
+  step.store(3, "release");
+  return got;
+}
+
+export async function test_a_backup_waits_for_a_transaction() {
+  const db = setup();
+  const path = `${tmpdir()}/velt-shared-tx-${uuidv4()}.db`;
+  const step = newStep();
+  const other = spawn(copies(db, path, step, false));
+  waitFor(step, 1);
+  db.transaction((): void => {
+    db.exec("INSERT INTO t VALUES ('mine', 1)");
+    step.store(2, "release");
+    stay(50); // timing: the backup asks for its next page meanwhile
+    db.exec("INSERT INTO t VALUES ('mine', 2)");
+  });
+  assertEq(await other, "ok");
+  db.close();
+  const copy = open(path);
+  assertEq(count(copy, "mine"), 2);
+  copy.close();
+  removeSync(path);
+}
+
+// A backup that is given up doesn't wait: the transaction's thread takes it back and removes its file.
+export async function test_a_backup_given_up_beside_a_transaction() {
+  const db = setup();
+  const path = `${tmpdir()}/velt-shared-tx-${uuidv4()}.db`;
+  const step = newStep();
+  const other = spawn(copies(db, path, step, true));
+  waitFor(step, 1);
+  db.transaction((): void => {
+    step.store(2, "release");
+    waitFor(step, 3);
+    db.exec("INSERT INTO t VALUES ('mine', 1)");
+  });
+  assertEq(await other, "given up");
+  assertEq(existsSync(path), false);
+  assertEq(count(db, "mine"), 1);
+  db.close();
+}
+
 async function interrupts(db: Database, step: Step) {
   waitFor(step, 1);
   while (step.load("acquire") < 2) {
